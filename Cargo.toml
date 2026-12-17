@@ -1,0 +1,47 @@
+[package]
+name = "authgate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Reusable Rust authentication crate with Email+OTP, WebAuthn passkeys, Device Bound Session Credentials (DBSC), short-lived sessions, rotation, and passkey step-up."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jgermade/authgate"
+keywords = ["authentication", "passkeys", "webauthn", "dbsc", "axum"]
+categories = ["authentication", "web-programming"]
+
+[features]
+default = ["axum", "sqlite"]
+axum = ["dep:axum", "dep:cookie", "dep:http", "dep:tower"]
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdsa", "jwk"] }
+rand = "0.8"
+rsa = { version = "0.9", features = ["sha2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2"
+url = "2.5"
+uuid = { version = "1", features = ["v4", "serde"] }
+webauthn-rs = { version = "0.6", features = ["resident-key-support", "conditional-ui"] }
+
+# Optional Axum HTTP adapter
+axum = { version = "0.8", optional = true }
+cookie = { version = "0.18", optional = true }
+http = { version = "1", optional = true }
+tower = { version = "0.5", optional = true }
+
+# Optional SQLite store backend
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+serde_cbor = "0.11"
+tempfile = "3"

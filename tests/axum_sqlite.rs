@@ -1,0 +1,549 @@
+#![cfg(all(feature = "axum", feature = "sqlite"))]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::header::{COOKIE, ORIGIN, SET_COOKIE};
+use axum::http::{Request, StatusCode};
+use axum::routing::post;
+use axum::{Extension, Json, Router, middleware};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http_body_util::BodyExt;
+use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::{DerSignature, Signature as Es256Signature, SigningKey};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde_cbor::Value as Cbor;
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+
+use authgate::axum::{Authenticated, require_step_up, require_user};
+use authgate::{
+    AuthConfig, AuthGate, AuthStore, Clock, MemoryMailer, MockClock, STEP_UP_HEADER, SqliteStore,
+};
+
+const ORIGIN_URL: &str = "https://app.example.com";
+
+#[derive(Default)]
+struct CookieJar {
+    cookies: HashMap<String, String>,
+}
+
+impl CookieJar {
+    fn absorb(&mut self, headers: &axum::http::HeaderMap) {
+        for val in headers.get_all(SET_COOKIE) {
+            let raw = val.to_str().unwrap();
+            let first = raw.split(';').next().unwrap();
+            let (name, value) = first.split_once('=').unwrap();
+            if raw.contains("Max-Age=0") || value.is_empty() {
+                self.cookies.remove(name.trim());
+            } else {
+                self.cookies
+                    .insert(name.trim().to_string(), value.trim().to_string());
+            }
+        }
+    }
+
+    fn header_value(&self) -> String {
+        self.cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.cookies.get(name).map(String::as_str)
+    }
+}
+
+async fn read_json(resp: axum::response::Response) -> serde_json::Value {
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    if bytes.is_empty() {
+        return serde_json::Value::Null;
+    }
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn sign_es256_proof(sk: &SigningKey, challenge: &str, include_jwk: bool, now_unix: i64) -> String {
+    let pt = sk.verifying_key().to_encoded_point(false);
+    let header = if include_jwk {
+        serde_json::json!({
+            "alg": "ES256",
+            "typ": "dbsc+jwt",
+            "jwk": {
+                "kty": "EC",
+                "crv": "P-256",
+                "x": URL_SAFE_NO_PAD.encode(pt.x().unwrap()),
+                "y": URL_SAFE_NO_PAD.encode(pt.y().unwrap()),
+            }
+        })
+    } else {
+        serde_json::json!({ "alg": "ES256", "typ": "dbsc+jwt" })
+    };
+    let payload = serde_json::json!({ "jti": challenge, "iat": now_unix });
+    let hdr_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+    let pay_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+    let input = format!("{hdr_b64}.{pay_b64}");
+    let sig: Es256Signature = sk.sign(input.as_bytes());
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+}
+
+fn extract_quoted(raw: &str, prefix: &str) -> String {
+    let start = raw.find(prefix).expect("prefix") + prefix.len();
+    let end = raw[start..].find('"').expect("closing quote") + start;
+    raw[start..end].to_string()
+}
+
+struct SoftAuth {
+    sk: SigningKey,
+    cred_id: Vec<u8>,
+    user_handle: Vec<u8>,
+    rp_id: String,
+    counter: u32,
+}
+
+impl SoftAuth {
+    fn new() -> Self {
+        let mut cred_id = vec![0u8; 16];
+        OsRng.fill_bytes(&mut cred_id);
+        Self {
+            sk: SigningKey::random(&mut OsRng),
+            cred_id,
+            user_handle: Vec::new(),
+            rp_id: String::new(),
+            counter: 0,
+        }
+    }
+
+    fn auth_data(&self, flags: u8, attested: &[u8]) -> Vec<u8> {
+        let rp_hash: [u8; 32] = Sha256::digest(self.rp_id.as_bytes()).into();
+        let mut out = Vec::with_capacity(37 + attested.len());
+        out.extend_from_slice(&rp_hash);
+        out.push(flags);
+        out.extend_from_slice(&self.counter.to_be_bytes());
+        out.extend_from_slice(attested);
+        out
+    }
+
+    fn create(&mut self, opts: &serde_json::Value) -> serde_json::Value {
+        let pk = &opts["publicKey"];
+        let challenge = pk["challenge"].as_str().unwrap();
+        self.rp_id = pk["rp"]["id"].as_str().unwrap().to_string();
+        self.user_handle = URL_SAFE_NO_PAD
+            .decode(pk["user"]["id"].as_str().unwrap())
+            .unwrap();
+        let pt = self.sk.verifying_key().to_encoded_point(false);
+        let mut cose_map = BTreeMap::new();
+        cose_map.insert(Cbor::Integer(1), Cbor::Integer(2));
+        cose_map.insert(Cbor::Integer(3), Cbor::Integer(-7));
+        cose_map.insert(Cbor::Integer(-1), Cbor::Integer(1));
+        cose_map.insert(Cbor::Integer(-2), Cbor::Bytes(pt.x().unwrap().to_vec()));
+        cose_map.insert(Cbor::Integer(-3), Cbor::Bytes(pt.y().unwrap().to_vec()));
+        let cose = serde_cbor::to_vec(&Cbor::Map(cose_map)).unwrap();
+        let mut attested = Vec::new();
+        attested.extend_from_slice(&[0u8; 16]);
+        attested.extend_from_slice(&(self.cred_id.len() as u16).to_be_bytes());
+        attested.extend_from_slice(&self.cred_id);
+        attested.extend_from_slice(&cose);
+        let mut att_obj = BTreeMap::new();
+        att_obj.insert(Cbor::Text("fmt".into()), Cbor::Text("none".into()));
+        att_obj.insert(Cbor::Text("attStmt".into()), Cbor::Map(BTreeMap::new()));
+        att_obj.insert(
+            Cbor::Text("authData".into()),
+            Cbor::Bytes(self.auth_data(0x45, &attested)),
+        );
+        let att_bytes = serde_cbor::to_vec(&Cbor::Map(att_obj)).unwrap();
+        let client_data = serde_json::to_vec(&serde_json::json!({
+            "type": "webauthn.create",
+            "challenge": challenge,
+            "origin": ORIGIN_URL,
+            "crossOrigin": false,
+        }))
+        .unwrap();
+        let id_b64 = URL_SAFE_NO_PAD.encode(&self.cred_id);
+        serde_json::json!({
+            "id": id_b64,
+            "rawId": id_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
+                "attestationObject": URL_SAFE_NO_PAD.encode(&att_bytes),
+            },
+            "extensions": {},
+        })
+    }
+
+    fn get(&mut self, opts: &serde_json::Value) -> serde_json::Value {
+        self.counter += 1;
+        let challenge = opts["publicKey"]["challenge"].as_str().unwrap();
+        let client_data = serde_json::to_vec(&serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": ORIGIN_URL,
+            "crossOrigin": false,
+        }))
+        .unwrap();
+        let auth_data = self.auth_data(0x05, &[]);
+        let cd_hash: [u8; 32] = Sha256::digest(&client_data).into();
+        let mut to_sign = Vec::with_capacity(auth_data.len() + 32);
+        to_sign.extend_from_slice(&auth_data);
+        to_sign.extend_from_slice(&cd_hash);
+        let sig: DerSignature = self.sk.sign(&to_sign);
+        let id_b64 = URL_SAFE_NO_PAD.encode(&self.cred_id);
+        serde_json::json!({
+            "id": id_b64,
+            "rawId": id_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data),
+                "authenticatorData": URL_SAFE_NO_PAD.encode(&auth_data),
+                "signature": URL_SAFE_NO_PAD.encode(sig.as_bytes()),
+                "userHandle": URL_SAFE_NO_PAD.encode(&self.user_handle),
+            },
+            "extensions": {},
+        })
+    }
+}
+
+async fn custom_sensitive_action(
+    Extension(authed): Extension<Authenticated>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": true, "email": authed.user.email }))
+}
+
+#[tokio::test]
+async fn full_axum_sqlite_flow_dbsc_and_step_up() {
+    let clock = Arc::new(MockClock::now());
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let mailer = Arc::new(MemoryMailer::new());
+    let cfg = AuthConfig::new(ORIGIN_URL, "AuthGate App", vec![0x77; 32]).unwrap();
+    let auth = Arc::new(
+        AuthGate::new(cfg, store.clone(), mailer.clone())
+            .unwrap()
+            .with_clock(clock.clone()),
+    );
+
+    let app_sensitive = Router::new()
+        .route("/api/app/secret-action", post(custom_sensitive_action))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_step_up,
+        ))
+        .layer(middleware::from_fn_with_state(auth.clone(), require_user));
+
+    let app = Router::new()
+        .merge(authgate::axum::router(auth.clone()))
+        .merge(app_sensitive);
+
+    let mut jar = CookieJar::default();
+
+    // 1) Email+OTP login over HTTPS sets __Host- cookies with HttpOnly, Secure, SameSite=Lax, Max-Age.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/login/email")
+                .header(ORIGIN, ORIGIN_URL)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"email":"alice@example.com"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    jar.absorb(resp.headers());
+    assert!(jar.get("__Host-authgate-email").is_some());
+
+    let code = mailer.last().expect("otp sent").code;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/login/code")
+                .header(ORIGIN, ORIGIN_URL)
+                .header(COOKIE, jar.header_value())
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let set_cookies: Vec<String> = resp
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    let sess_set = set_cookies
+        .iter()
+        .find(|s| s.starts_with("__Host-authgate="))
+        .expect("__Host-authgate cookie");
+    assert!(sess_set.contains("HttpOnly"));
+    assert!(sess_set.contains("Secure"));
+    assert!(sess_set.contains("SameSite=Lax"));
+    assert!(sess_set.contains("Path=/"));
+    assert!(sess_set.contains("Max-Age=600"));
+    let reg_hdr = resp
+        .headers()
+        .get("secure-session-registration")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    jar.absorb(resp.headers());
+    let mut csrf = read_json(resp).await["csrf"].as_str().unwrap().to_string();
+
+    // 2) Register DBSC device key at /auth/dbsc/register.
+    let dev_sk = SigningKey::random(&mut OsRng);
+    let reg_ch = extract_quoted(&reg_hdr, "challenge=\"");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/dbsc/register")
+                .header(COOKIE, jar.header_value())
+                .header(
+                    "secure-session-response",
+                    sign_es256_proof(&dev_sk, &reg_ch, true, clock.now_unix()),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    jar.absorb(resp.headers());
+    let inst = read_json(resp).await;
+    let dbsc_id = inst["session_identifier"].as_str().unwrap().to_string();
+    assert_eq!(inst["scope"]["include_site"], false);
+    assert_eq!(inst["credentials"][0]["name"], "__Host-authgate");
+
+    // 3) Register a passkey -> rotates session cookie and X-CSRF-Token.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/account/passkeys/options")
+                .header(ORIGIN, ORIGIN_URL)
+                .header(COOKIE, jar.header_value())
+                .header("X-CSRF-Token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    jar.absorb(resp.headers());
+    let reg_opts = read_json(resp).await;
+
+    let mut soft = SoftAuth::new();
+    let att = soft.create(&reg_opts);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/account/passkeys?name=YubiKey")
+                .header(ORIGIN, ORIGIN_URL)
+                .header(COOKIE, jar.header_value())
+                .header("X-CSRF-Token", &csrf)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&att).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    csrf = resp
+        .headers()
+        .get("x-csrf-token")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    jar.absorb(resp.headers());
+
+    // 4) Custom sensitive route requires step-up now that a passkey is registered.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/app/secret-action")
+                .header(ORIGIN, ORIGIN_URL)
+                .header(COOKIE, jar.header_value())
+                .header("X-CSRF-Token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(read_json(resp).await["step_up_required"], true);
+
+    // Complete passkey step-up and execute the custom sensitive route.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/step-up/options")
+                .header(ORIGIN, ORIGIN_URL)
+                .header(COOKIE, jar.header_value())
+                .header("X-CSRF-Token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    jar.absorb(resp.headers());
+    let su_opts = read_json(resp).await;
+    let assertion = soft.get(&su_opts);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/step-up")
+                .header(ORIGIN, ORIGIN_URL)
+                .header(COOKIE, jar.header_value())
+                .header("X-CSRF-Token", &csrf)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&assertion).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    jar.absorb(resp.headers());
+    let su_body = read_json(resp).await;
+    let step_up_token = su_body["step_up_token"].as_str().unwrap().to_string();
+    csrf = su_body["csrf"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/app/secret-action")
+                .header(ORIGIN, ORIGIN_URL)
+                .header(COOKIE, jar.header_value())
+                .header("X-CSRF-Token", &csrf)
+                .header(STEP_UP_HEADER, &step_up_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["ok"], true);
+
+    // 5) Advance past 10m cookie TTL -> account fails (401), DBSC refresh succeeds (403 challenge -> 200).
+    clock.advance(Duration::from_secs(11 * 60));
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/account")
+                .header(COOKIE, jar.header_value())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/dbsc/refresh")
+                .header("sec-secure-session-id", &dbsc_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let ch_hdr = resp
+        .headers()
+        .get("secure-session-challenge")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let ch = extract_quoted(ch_hdr, "\"");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/dbsc/refresh")
+                .header("sec-secure-session-id", format!("\"{dbsc_id}\""))
+                .header(
+                    "secure-session-response",
+                    format!(
+                        "\"{}\"",
+                        sign_es256_proof(&dev_sk, &ch, false, clock.now_unix())
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    jar.absorb(resp.headers());
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/account")
+                .header(COOKIE, jar.header_value())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let acct = read_json(resp).await;
+    assert_eq!(acct["device_bound"], true);
+
+    // 6) Logout revokes session and deletes stored DBSC public key in SQLite.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/logout")
+                .header(ORIGIN, ORIGIN_URL)
+                .header(COOKIE, jar.header_value())
+                .header("X-CSRF-Token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        store
+            .session_by_dbsc_id(&dbsc_id, clock.now_unix())
+            .await
+            .is_err()
+    );
+}

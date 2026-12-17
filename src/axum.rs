@@ -1,0 +1,813 @@
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::header::{CACHE_CONTROL, COOKIE, ORIGIN, REFERER, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
+use cookie::time::Duration as CookieDuration;
+use cookie::{Cookie, SameSite};
+use serde::{Deserialize, Serialize};
+use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
+
+use crate::crypto::ct_eq;
+use crate::dbsc::DbscInstructions;
+use crate::email::Mailer;
+use crate::error::AuthError;
+use crate::service::{AuthGate, DbscRefreshOutcome};
+use crate::stepup::STEP_UP_HEADER;
+use crate::store::{AuthStore, PasskeyRecord, Session, User};
+
+const CSRF_HEADER: &str = "X-CSRF-Token";
+const CORP_HEADER: &str = "Cross-Origin-Resource-Policy";
+
+/// Authenticated session and user inserted into request extensions by [`require_user`].
+#[derive(Debug, Clone)]
+pub struct Authenticated {
+    pub session: Session,
+    pub user: User,
+}
+
+#[derive(Serialize)]
+struct ApiErrorBody {
+    error: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    expired: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    step_up_required: bool,
+}
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    json_response(
+        status,
+        &ApiErrorBody {
+            error: msg.into(),
+            expired: false,
+            step_up_required: false,
+        },
+    )
+}
+
+fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn map_error(err: AuthError) -> Response {
+    match err {
+        AuthError::InvalidInput(msg) => json_error(StatusCode::BAD_REQUEST, msg),
+        AuthError::Unauthenticated => json_error(
+            StatusCode::UNAUTHORIZED,
+            "Your session has ended. Please sign in again.",
+        ),
+        AuthError::Forbidden(msg) => json_error(StatusCode::FORBIDDEN, msg),
+        AuthError::StepUpRequired => json_response(
+            StatusCode::FORBIDDEN,
+            &ApiErrorBody {
+                error: "Confirm with your passkey to continue.".into(),
+                expired: false,
+                step_up_required: true,
+            },
+        ),
+        AuthError::NotFound => json_error(StatusCode::NOT_FOUND, "Not found."),
+        AuthError::Conflict => json_error(StatusCode::CONFLICT, "Already exists."),
+        AuthError::RateLimited => json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many codes requested. Wait a few minutes and try again.",
+        ),
+        AuthError::CodeExpired => json_response(
+            StatusCode::UNAUTHORIZED,
+            &ApiErrorBody {
+                error: "That code has expired or was tried too many times. Ask for a new one."
+                    .into(),
+                expired: true,
+                step_up_required: false,
+            },
+        ),
+        AuthError::InvalidCode => json_error(
+            StatusCode::UNAUTHORIZED,
+            "That code is not right. Check the email and try again.",
+        ),
+        AuthError::WebAuthn(msg) => json_error(StatusCode::FORBIDDEN, msg),
+        AuthError::DbscFailed(_) => {
+            let mut resp = json_response(StatusCode::FORBIDDEN, &DbscInstructions::terminate());
+            resp.headers_mut().insert(
+                HeaderName::from_static("cross-origin-resource-policy"),
+                HeaderValue::from_static("same-origin"),
+            );
+            resp
+        }
+        AuthError::InvalidConfig(_) | AuthError::Mailer(_) | AuthError::Store(_) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.")
+        }
+    }
+}
+
+fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            if let Ok(c) = Cookie::parse(part.trim())
+                && c.name() == name
+            {
+                return Some(c.value().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn build_set_cookie(name: &str, value: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
+    let cookie = Cookie::build((name.to_string(), value.to_string()))
+        .path("/")
+        .http_only(true)
+        .secure(secure)
+        .same_site(SameSite::Lax)
+        .max_age(CookieDuration::seconds(max_age_secs.max(1)))
+        .build();
+    HeaderValue::from_str(&cookie.to_string()).expect("valid Set-Cookie header")
+}
+
+fn build_clear_cookie(name: &str, secure: bool) -> HeaderValue {
+    let cookie = Cookie::build((name.to_string(), String::new()))
+        .path("/")
+        .http_only(true)
+        .secure(secure)
+        .same_site(SameSite::Lax)
+        .max_age(CookieDuration::seconds(0))
+        .build();
+    HeaderValue::from_str(&cookie.to_string()).expect("valid clear Set-Cookie header")
+}
+
+fn check_same_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
+    if let Some(o) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        return o == expected_origin;
+    }
+    if let Some(r) = headers.get(REFERER).and_then(|v| v.to_str().ok()) {
+        return r == expected_origin
+            || r.strip_prefix(expected_origin)
+                .is_some_and(|rest| rest.starts_with('/'));
+    }
+    false
+}
+
+/// Build an Axum [`Router`] exposing all Email+OTP, WebAuthn passkey, step-up,
+/// and DBSC endpoints.
+pub fn router<S, M>(auth: Arc<AuthGate<S, M>>) -> Router
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    let dbsc_reg_path = auth.config().dbsc_register_path.clone();
+    let dbsc_ref_path = auth.config().dbsc_refresh_path.clone();
+
+    let public_login = Router::new()
+        .route("/api/login/email", post(handle_email_login::<S, M>))
+        .route("/api/login/email", delete(handle_email_cancel::<S, M>))
+        .route("/api/login/code", post(handle_code_login::<S, M>))
+        .route(
+            "/api/login/passkey/options",
+            post(handle_passkey_login_options::<S, M>),
+        )
+        .route("/api/login/passkey", post(handle_passkey_login::<S, M>))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_same_origin::<S, M>,
+        ));
+
+    let sensitive_user = Router::new()
+        .route(
+            "/api/account/passkeys",
+            post(handle_passkey_register::<S, M>),
+        )
+        .route(
+            "/api/account/passkeys/{id}",
+            delete(handle_delete_passkey::<S, M>),
+        )
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_step_up::<S, M>,
+        ));
+
+    let protected_user = Router::new()
+        .route("/api/logout", post(handle_logout::<S, M>))
+        .route("/api/account", get(handle_account::<S, M>))
+        .route(
+            "/api/account/passkeys/options",
+            post(handle_passkey_register_options::<S, M>),
+        )
+        .route(
+            "/api/auth/step-up/options",
+            post(handle_step_up_options::<S, M>),
+        )
+        .route("/api/auth/step-up", post(handle_step_up::<S, M>))
+        .merge(sensitive_user)
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_user::<S, M>,
+        ));
+
+    let dbsc_routes = Router::new()
+        .route(&dbsc_reg_path, post(handle_dbsc_register::<S, M>))
+        .route(&dbsc_ref_path, post(handle_dbsc_refresh::<S, M>));
+
+    Router::new()
+        .merge(public_login)
+        .merge(protected_user)
+        .merge(dbsc_routes)
+        .with_state(auth)
+}
+
+/// Middleware enforcing same-origin (`Origin` or `Referer`) on unauthenticated POST/DELETE endpoints.
+pub async fn require_same_origin<S, M>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    req: Request,
+    next: Next,
+) -> Response
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    if !check_same_origin(req.headers(), &auth.config().origin()) {
+        return json_error(StatusCode::FORBIDDEN, "Cross-origin request blocked.");
+    }
+    next.run(req).await
+}
+
+/// Middleware authenticating the short-lived session cookie, enforcing `Origin` + `X-CSRF-Token`
+/// on state-changing methods, and inserting [`Authenticated`] into request extensions.
+pub async fn require_user<S, M>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    mut req: Request,
+    next: Next,
+) -> Response
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    let names = auth.config().cookie_names();
+    let Some(token) = read_cookie(req.headers(), &names.session) else {
+        return map_error(AuthError::Unauthenticated);
+    };
+    let (session, user) = match auth.authenticate_cookie(&token).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let mut resp = map_error(err);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.session, auth.config().secure()),
+            );
+            return resp;
+        }
+    };
+
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        if !check_same_origin(req.headers(), &auth.config().origin()) {
+            return json_error(StatusCode::FORBIDDEN, "Cross-origin request blocked.");
+        }
+        let csrf = req
+            .headers()
+            .get(CSRF_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if !ct_eq(csrf, &session.csrf_token) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "Invalid request token. Reload the page and try again.",
+            );
+        }
+    }
+
+    req.extensions_mut().insert(Authenticated { session, user });
+    next.run(req).await
+}
+
+/// Middleware enforcing a recent, single-use, user-verified passkey step-up (`X-Step-Up-Token`)
+/// whenever passkeys are enabled and the user has at least one passkey registered.
+///
+/// Must be layered inside [`require_user`]. Mount this on your application's own sensitive routes.
+pub async fn require_step_up<S, M>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    req: Request,
+    next: Next,
+) -> Response
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    let Some(authed) = req.extensions().get::<Authenticated>().cloned() else {
+        return map_error(AuthError::Unauthenticated);
+    };
+    let step_up_tok = req
+        .headers()
+        .get(STEP_UP_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if let Err(err) = auth
+        .verify_step_up(&authed.session, &authed.user, step_up_tok)
+        .await
+    {
+        return map_error(err);
+    }
+    next.run(req).await
+}
+
+#[derive(Deserialize)]
+struct EmailLoginReq {
+    email: String,
+}
+
+async fn handle_email_login<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    headers: HeaderMap,
+    Json(req): Json<EmailLoginReq>,
+) -> Response {
+    let client_ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next_back())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+
+    match auth.start_email_login(&req.email, client_ip).await {
+        Ok((email, flow_cookie)) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.email_login,
+                    &flow_cookie,
+                    auth.config().email_code_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_email_cancel<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    resp.headers_mut().append(
+        SET_COOKIE,
+        build_clear_cookie(&names.email_login, auth.config().secure()),
+    );
+    resp
+}
+
+#[derive(Deserialize)]
+struct CodeLoginReq {
+    code: String,
+}
+
+async fn handle_code_login<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    headers: HeaderMap,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(flow_cookie) = read_cookie(&headers, &names.email_login) else {
+        return map_error(AuthError::CodeExpired);
+    };
+    let prev_session = read_cookie(&headers, &names.session);
+    match auth
+        .finish_email_login(&flow_cookie, &req.code, prev_session.as_deref())
+        .await
+    {
+        Ok(started) => {
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "user": started.user,
+                    "csrf": started.session.csrf_token,
+                }),
+            );
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.email_login, auth.config().secure()),
+            );
+            let max_age = started.session.expires_at - auth.now_unix();
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.session,
+                    &started.cookie_token,
+                    max_age,
+                    auth.config().secure(),
+                ),
+            );
+            if let Some(reg_hdr) = started.dbsc_registration_header
+                && let Ok(val) = HeaderValue::from_str(&reg_hdr)
+            {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("secure-session-registration"), val);
+            }
+            resp
+        }
+        Err(err @ AuthError::CodeExpired) => {
+            let mut resp = map_error(err);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.email_login, auth.config().secure()),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+) -> Response {
+    match auth.begin_passkey_login() {
+        Ok((options, ceremony_cookie)) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(StatusCode::OK, &options);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.passkey,
+                    &ceremony_cookie,
+                    auth.config().passkey_ceremony_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_passkey_login<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    headers: HeaderMap,
+    Json(cred): Json<PublicKeyCredential>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(ceremony_cookie) = read_cookie(&headers, &names.passkey) else {
+        return json_error(StatusCode::BAD_REQUEST, "Sign-in attempt expired.");
+    };
+    let prev_session = read_cookie(&headers, &names.session);
+    let mut resp = match auth
+        .finish_passkey_login(&ceremony_cookie, &cred, prev_session.as_deref())
+        .await
+    {
+        Ok(started) => {
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "user": started.user,
+                    "csrf": started.session.csrf_token,
+                }),
+            );
+            let max_age = started.session.expires_at - auth.now_unix();
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.session,
+                    &started.cookie_token,
+                    max_age,
+                    auth.config().secure(),
+                ),
+            );
+            if let Some(reg_hdr) = started.dbsc_registration_header
+                && let Ok(val) = HeaderValue::from_str(&reg_hdr)
+            {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("secure-session-registration"), val);
+            }
+            resp
+        }
+        Err(err) => map_error(err),
+    };
+    resp.headers_mut().append(
+        SET_COOKIE,
+        build_clear_cookie(&names.passkey, auth.config().secure()),
+    );
+    resp
+}
+
+async fn handle_logout<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    let _ = auth.revoke_session(&authed.session).await;
+    let names = auth.config().cookie_names();
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    resp.headers_mut().append(
+        SET_COOKIE,
+        build_clear_cookie(&names.session, auth.config().secure()),
+    );
+    resp
+}
+
+#[derive(Serialize)]
+struct PasskeyView {
+    id: i64,
+    name: String,
+    created_at: i64,
+    last_used_at: i64,
+}
+
+impl From<PasskeyRecord> for PasskeyView {
+    fn from(p: PasskeyRecord) -> Self {
+        Self {
+            id: p.id,
+            name: p.name,
+            created_at: p.created_at,
+            last_used_at: p.last_used_at,
+        }
+    }
+}
+
+async fn handle_account<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth.list_passkeys(&authed.user).await {
+        Ok(list) => {
+            let passkeys: Vec<PasskeyView> = list.into_iter().map(PasskeyView::from).collect();
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "user": authed.user,
+                    "csrf": authed.session.csrf_token,
+                    "device_bound": authed.session.is_device_bound(),
+                    "passkeys": passkeys,
+                }),
+            )
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_passkey_register_options<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth.begin_passkey_register(&authed.user).await {
+        Ok((options, ceremony_cookie)) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(StatusCode::OK, &options);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.passkey,
+                    &ceremony_cookie,
+                    auth.config().passkey_ceremony_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct PasskeyNameQuery {
+    #[serde(default)]
+    name: String,
+}
+
+async fn handle_passkey_register<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Query(q): Query<PasskeyNameQuery>,
+    headers: HeaderMap,
+    Json(cred): Json<RegisterPublicKeyCredential>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(ceremony_cookie) = read_cookie(&headers, &names.passkey) else {
+        return json_error(StatusCode::BAD_REQUEST, "Registration attempt expired.");
+    };
+    let mut resp = match auth
+        .finish_passkey_register(
+            &authed.session,
+            &authed.user,
+            &ceremony_cookie,
+            &q.name,
+            &cred,
+        )
+        .await
+    {
+        Ok((rec, new_cookie, rotated)) => {
+            let mut resp = json_response(StatusCode::OK, &PasskeyView::from(rec));
+            let max_age = rotated.expires_at - auth.now_unix();
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(&names.session, &new_cookie, max_age, auth.config().secure()),
+            );
+            if let Ok(val) = HeaderValue::from_str(&rotated.csrf_token) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("x-csrf-token"), val);
+            }
+            resp
+        }
+        Err(err) => map_error(err),
+    };
+    resp.headers_mut().append(
+        SET_COOKIE,
+        build_clear_cookie(&names.passkey, auth.config().secure()),
+    );
+    resp
+}
+
+async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Path(id): Path<i64>,
+) -> Response {
+    match auth.delete_passkey(&authed.user, id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_step_up_options<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth.begin_step_up(&authed.user).await {
+        Ok((options, ceremony_cookie)) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(StatusCode::OK, &options);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.step_up,
+                    &ceremony_cookie,
+                    auth.config().passkey_ceremony_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_step_up<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    headers: HeaderMap,
+    Json(cred): Json<PublicKeyCredential>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(ceremony_cookie) = read_cookie(&headers, &names.step_up) else {
+        return json_error(StatusCode::BAD_REQUEST, "Step-up attempt expired.");
+    };
+    let mut resp = match auth
+        .finish_step_up(&authed.session, &authed.user, &ceremony_cookie, &cred)
+        .await
+    {
+        Ok(res) => {
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "step_up_token": res.step_up_token,
+                    "csrf": res.session.csrf_token,
+                }),
+            );
+            let max_age = res.session.expires_at - auth.now_unix();
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.session,
+                    &res.cookie_token,
+                    max_age,
+                    auth.config().secure(),
+                ),
+            );
+            if let Ok(val) = HeaderValue::from_str(&res.session.csrf_token) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("x-csrf-token"), val);
+            }
+            resp
+        }
+        Err(err) => map_error(err),
+    };
+    resp.headers_mut().append(
+        SET_COOKIE,
+        build_clear_cookie(&names.step_up, auth.config().secure()),
+    );
+    resp
+}
+
+async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    headers: HeaderMap,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(session_cookie) = read_cookie(&headers, &names.session) else {
+        let mut resp = json_response(StatusCode::UNAUTHORIZED, &DbscInstructions::terminate());
+        resp.headers_mut().insert(
+            HeaderName::from_lowercase(CORP_HEADER.to_lowercase().as_bytes())
+                .expect("valid header"),
+            HeaderValue::from_static("same-origin"),
+        );
+        return resp;
+    };
+    let proof = headers
+        .get("secure-session-response")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    match auth.dbsc_register(&session_cookie, proof).await {
+        Ok((new_cookie, sess, instructions)) => {
+            let mut resp = json_response(StatusCode::OK, &instructions);
+            resp.headers_mut().insert(
+                HeaderName::from_static("cross-origin-resource-policy"),
+                HeaderValue::from_static("same-origin"),
+            );
+            let max_age = sess.expires_at - auth.now_unix();
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(&names.session, &new_cookie, max_age, auth.config().secure()),
+            );
+            resp
+        }
+        Err(err) => {
+            let mut resp = map_error(err);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.session, auth.config().secure()),
+            );
+            resp
+        }
+    }
+}
+
+async fn handle_dbsc_refresh<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<AuthGate<S, M>>>,
+    headers: HeaderMap,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let raw_id = headers
+        .get("sec-secure-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let proof = headers
+        .get("secure-session-response")
+        .and_then(|v| v.to_str().ok());
+
+    match auth.dbsc_refresh(raw_id, proof).await {
+        Ok(DbscRefreshOutcome::Challenge { header_value }) => {
+            let mut resp = StatusCode::FORBIDDEN.into_response();
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp.headers_mut().insert(
+                HeaderName::from_static("cross-origin-resource-policy"),
+                HeaderValue::from_static("same-origin"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&header_value) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("secure-session-challenge"), val);
+            }
+            resp
+        }
+        Ok(DbscRefreshOutcome::Refreshed {
+            cookie_token,
+            session,
+            instructions,
+        }) => {
+            let mut resp = json_response(StatusCode::OK, &instructions);
+            resp.headers_mut().insert(
+                HeaderName::from_static("cross-origin-resource-policy"),
+                HeaderValue::from_static("same-origin"),
+            );
+            let max_age = session.expires_at - auth.now_unix();
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.session,
+                    &cookie_token,
+                    max_age,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Ok(DbscRefreshOutcome::Terminated { instructions }) => {
+            let mut resp = json_response(StatusCode::FORBIDDEN, &instructions);
+            resp.headers_mut().insert(
+                HeaderName::from_static("cross-origin-resource-policy"),
+                HeaderValue::from_static("same-origin"),
+            );
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.session, auth.config().secure()),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
