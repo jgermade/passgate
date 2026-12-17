@@ -13,6 +13,8 @@ categories = ["authentication", "web-programming"]
 default = ["axum", "sqlite"]
 axum = ["dep:axum", "dep:cookie", "dep:http", "dep:tower"]
 sqlite = ["dep:rusqlite"]
+smtp = ["dep:lettre"]
+mailgun = ["dep:reqwest"]
 
 [dependencies]
 async-trait = "0.1"
@@ -38,6 +40,12 @@ tower = { version = "0.5", optional = true }
 
 # Optional SQLite store backend
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+
+# Optional SMTP mailer (Postfix, STARTTLS, implicit TLS, or plain local relay)
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls-tls"], optional = true }
+
+# Optional Mailgun HTTP API mailer (US & EU regions)
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "form", "charset"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

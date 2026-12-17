@@ -16,6 +16,7 @@ Reusable Rust authentication crate implementing **Email + 6-digit OTP**, **WebAu
 - **Passkey step-up:** `POST /api/auth/step-up/options` + `POST /api/auth/step-up` require user verification, rotate the session, and emit a single-use, short-lived (`2m`) `X-Step-Up-Token`. Mount `authgate::axum::require_step_up` on any sensitive route in your app.
 - **Decoupled architecture:**
   - Core (`--no-default-features`) has zero HTTP framework or SQLite dependencies — implement `AuthStore` and `Mailer` for any backend.
+  - Built-in email providers via `MailerConfig`: `LogMailer` (dev), `SendmailMailer` (local Postfix `/usr/sbin/sendmail`, zero extra deps), `SmtpMailer` *(feature `smtp` — Postfix, STARTTLS, implicit TLS, or plain localhost relay via `lettre` + `rustls`)*, and `MailgunMailer` *(feature `mailgun` — US & EU regions via `reqwest` + `rustls`)*.
   - Feature `sqlite` *(default)*: built-in `SqliteStore` with bundled SQLite and automatic migrations.
   - Feature `axum` *(default)*: ready-to-mount `axum::Router`, `require_user`, `require_step_up`, and `Authenticated` extractor.
 
@@ -25,9 +26,39 @@ Add `authgate` to your `Cargo.toml` (directly from GitHub or once published to c
 
 ```toml
 [dependencies]
+# Default (axum + sqlite + sendmail/log mailers):
 authgate = { git = "https://github.com/jgermade/authgate" }
-# Or core-only without Axum / SQLite:
+
+# Enable SMTP (Postfix/relays) and/or Mailgun HTTP API:
+# authgate = { git = "https://github.com/jgermade/authgate", features = ["smtp", "mailgun"] }
+
+# Core-only without Axum or SQLite:
 # authgate = { git = "https://github.com/jgermade/authgate", default-features = false }
+```
+
+## Email providers (`MailerConfig`)
+
+Pick any provider in code or deserialize `MailerConfig` directly from YAML/TOML/JSON (using `#[serde(tag = "type")]`):
+
+```rust
+use std::sync::Arc;
+use authgate::{EmailTemplate, MailerConfig};
+
+let template = EmailTemplate::new("My App", Some("https://app.example.com".into()));
+
+// Local Postfix via /usr/sbin/sendmail (no open SMTP port or password needed):
+let sendmail_cfg: MailerConfig = serde_json::from_str(r#"{
+    "type": "sendmail",
+    "from": "My App <no-reply@example.com>"
+}"#)?;
+
+// SMTP relay (Postfix localhost:25 with tls="none", or STARTTLS :587 / TLS :465) — requires feature "smtp":
+// { "type": "smtp", "host": "smtp.example.com", "tls": "start_tls", "username": "...", "password": "...", "from": "My App <no-reply@example.com>" }
+
+// Mailgun HTTP API (region: "us" or "eu") — requires feature "mailgun":
+// { "type": "mailgun", "domain": "mg.example.com", "api_key": "key-...", "region": "eu", "from": "My App <no-reply@mg.example.com>" }
+
+let mailer = Arc::new(sendmail_cfg.build(template)?); // Box<dyn Mailer> implements Mailer
 ```
 
 ## Quickstart with Axum + SQLite
