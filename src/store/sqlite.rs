@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use crate::crypto::{hash_token, random_token};
 use crate::error::{AuthError, Result};
-use crate::store::{AuthStore, PasskeyRecord, Session, User, normalize_email};
+use crate::store::{
+    AuthStore, DBSC_ROTATION_GRACE_SECS, PasskeyRecord, Session, User, normalize_email,
+};
 
 /// SQLite-backed [`AuthStore`] with automatic migrations, foreign keys, and WAL mode.
 ///
@@ -18,7 +20,8 @@ pub struct SqliteStore {
     conn: Mutex<Connection>,
 }
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
     CREATE TABLE users (
         id            INTEGER PRIMARY KEY,
         email         TEXT NOT NULL UNIQUE,
@@ -52,7 +55,13 @@ const MIGRATIONS: &[&str] = &[r#"
     );
     CREATE INDEX sessions_user ON sessions(user_id);
     CREATE UNIQUE INDEX sessions_dbsc_id ON sessions(dbsc_id) WHERE dbsc_id IS NOT NULL;
-    "#];
+    "#,
+    r#"
+    ALTER TABLE sessions ADD COLUMN prev_token_hash BLOB;
+    ALTER TABLE sessions ADD COLUMN prev_token_expires_at INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX sessions_prev_token ON sessions(prev_token_hash) WHERE prev_token_hash IS NOT NULL;
+    "#,
+];
 
 fn map_err(err: rusqlite::Error) -> AuthError {
     if let rusqlite::Error::SqliteFailure(ref f, _) = err
@@ -140,6 +149,8 @@ fn scan_session_user(row: &Row<'_>) -> rusqlite::Result<(Session, User)> {
         dbsc_id: row.get(7)?,
         dbsc_public_key: row.get(8)?,
         dbsc_alg: row.get(9)?,
+        prev_token_used: false,
+        cookie_extended: false,
     };
     let user = scan_user(row, 10)?;
     Ok((sess, user))
@@ -365,6 +376,8 @@ impl AuthStore for SqliteStore {
             dbsc_id: None,
             dbsc_public_key: None,
             dbsc_alg: None,
+            prev_token_used: false,
+            cookie_extended: false,
         };
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction().map_err(map_err)?;
@@ -395,7 +408,7 @@ impl AuthStore for SqliteStore {
     async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<(Session, User)> {
         let tok_hash = hash_token(token);
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let (sess, user) = conn
+        if let Some((sess, user)) = conn
             .query_row(
                 &format!("{SESSION_USER_SELECT} WHERE s.token_hash = ?1"),
                 params![tok_hash.as_slice()],
@@ -403,14 +416,32 @@ impl AuthStore for SqliteStore {
             )
             .optional()
             .map_err(map_err)?
+        {
+            if user.disabled
+                || now_unix >= sess.expires_at
+                || now_unix >= sess.idle_expires_at
+                || now_unix >= sess.absolute_expires_at
+            {
+                return Err(AuthError::NotFound);
+            }
+            return Ok((sess, user));
+        }
+        let (mut sess, user) = conn
+            .query_row(
+                &format!(
+                    "{SESSION_USER_SELECT} WHERE s.prev_token_hash = ?1 AND s.prev_token_expires_at > ?2"
+                ),
+                params![tok_hash.as_slice(), now_unix],
+                scan_session_user,
+            )
+            .optional()
+            .map_err(map_err)?
             .ok_or(AuthError::NotFound)?;
-        if user.disabled
-            || now_unix >= sess.expires_at
-            || now_unix >= sess.idle_expires_at
-            || now_unix >= sess.absolute_expires_at
+        if user.disabled || now_unix >= sess.idle_expires_at || now_unix >= sess.absolute_expires_at
         {
             return Err(AuthError::NotFound);
         }
+        sess.prev_token_used = true;
         Ok((sess, user))
     }
 
@@ -494,14 +525,19 @@ impl AuthStore for SqliteStore {
         let dbsc_id = random_token(16);
         let idle_exp = (now_unix + idle_ttl.as_secs() as i64).min(sess.absolute_expires_at);
         let cookie_exp = (now_unix + cookie_ttl.as_secs() as i64).min(idle_exp);
+        let prev_exp = (now_unix + DBSC_ROTATION_GRACE_SECS)
+            .min(sess.expires_at)
+            .min(idle_exp);
 
         let n = tx
             .execute(
                 "UPDATE sessions
-                 SET token_hash = ?1, expires_at = ?2, idle_expires_at = ?3,
-                     dbsc_id = ?4, dbsc_public_key = ?5, dbsc_alg = ?6
-                 WHERE id = ?7 AND dbsc_public_key IS NULL",
+                 SET prev_token_hash = token_hash, prev_token_expires_at = ?1,
+                     token_hash = ?2, expires_at = ?3, idle_expires_at = ?4,
+                     dbsc_id = ?5, dbsc_public_key = ?6, dbsc_alg = ?7
+                 WHERE id = ?8 AND dbsc_public_key IS NULL",
                 params![
+                    prev_exp,
                     tok_hash.as_slice(),
                     cookie_exp,
                     idle_exp,
@@ -554,13 +590,34 @@ impl AuthStore for SqliteStore {
         let idle_exp = (now_unix + idle_ttl.as_secs() as i64).min(sess.absolute_expires_at);
         let cookie_exp = (now_unix + cookie_ttl.as_secs() as i64).min(idle_exp);
 
-        let n = tx
-            .execute(
-                "UPDATE sessions SET token_hash = ?1, expires_at = ?2, idle_expires_at = ?3
+        let n = if now_unix < sess.expires_at {
+            let prev_exp = (now_unix + DBSC_ROTATION_GRACE_SECS)
+                .min(sess.expires_at)
+                .min(idle_exp);
+            tx.execute(
+                "UPDATE sessions
+                 SET prev_token_hash = token_hash, prev_token_expires_at = ?1,
+                     token_hash = ?2, expires_at = ?3, idle_expires_at = ?4
+                 WHERE id = ?5 AND dbsc_public_key IS NOT NULL",
+                params![
+                    prev_exp,
+                    tok_hash.as_slice(),
+                    cookie_exp,
+                    idle_exp,
+                    session_id
+                ],
+            )
+            .map_err(map_err)?
+        } else {
+            tx.execute(
+                "UPDATE sessions
+                 SET prev_token_hash = NULL, prev_token_expires_at = 0,
+                     token_hash = ?1, expires_at = ?2, idle_expires_at = ?3
                  WHERE id = ?4 AND dbsc_public_key IS NOT NULL",
                 params![tok_hash.as_slice(), cookie_exp, idle_exp, session_id],
             )
-            .map_err(map_err)?;
+            .map_err(map_err)?
+        };
         if n == 0 {
             return Err(AuthError::NotFound);
         }
@@ -605,7 +662,8 @@ impl AuthStore for SqliteStore {
         let n = tx
             .execute(
                 "UPDATE sessions
-                 SET id = ?1, token_hash = ?2, csrf_token = ?3, expires_at = ?4, idle_expires_at = ?5
+                 SET id = ?1, token_hash = ?2, prev_token_hash = NULL, prev_token_expires_at = 0,
+                     csrf_token = ?3, expires_at = ?4, idle_expires_at = ?5
                  WHERE id = ?6",
                 params![
                     new_id,
@@ -626,6 +684,35 @@ impl AuthStore for SqliteStore {
         sess.expires_at = cookie_exp;
         sess.idle_expires_at = idle_exp;
         Ok((new_token, sess))
+    }
+
+    async fn extend_unbound_session(
+        &self,
+        session_id: &str,
+        now_unix: i64,
+        cookie_ttl: Duration,
+        idle_ttl: Duration,
+    ) -> Result<Option<i64>> {
+        let new_idle = now_unix + idle_ttl.as_secs() as i64;
+        let new_cookie = now_unix + cookie_ttl.as_secs() as i64;
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let out: Option<i64> = conn
+            .query_row(
+                "UPDATE sessions
+                 SET idle_expires_at = CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END,
+                     expires_at = CASE
+                         WHEN ?2 < (CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END) THEN ?2
+                         ELSE (CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END)
+                     END
+                 WHERE id = ?3 AND dbsc_public_key IS NULL
+                   AND expires_at > ?4 AND idle_expires_at > ?4 AND absolute_expires_at > ?4
+                 RETURNING expires_at",
+                params![new_idle, new_cookie, session_id, now_unix],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_err)?;
+        Ok(out)
     }
 
     async fn touch_session_idle(

@@ -39,6 +39,9 @@ pub struct AuthConfig {
     pub passkeys_enabled: bool,
     /// Whether DBSC scope sets `include_site: true` (default `false` — host-only origin scope).
     pub dbsc_include_site: bool,
+    /// Optional host patterns allowed to initiate cross-origin DBSC refreshes
+    /// (e.g. `["*.example.com"]` or `["*"]`), per W3C DBSC §8.4.
+    pub dbsc_allowed_refresh_initiators: Vec<String>,
     /// Path where DBSC registration is mounted (default `"/auth/dbsc/register"`).
     pub dbsc_register_path: String,
     /// Path where DBSC refresh is mounted (default `"/auth/dbsc/refresh"`).
@@ -74,6 +77,7 @@ impl AuthConfig {
             passkey_ceremony_ttl: Duration::from_secs(5 * 60),
             passkeys_enabled: true,
             dbsc_include_site: false,
+            dbsc_allowed_refresh_initiators: Vec::new(),
             dbsc_register_path: "/auth/dbsc/register".to_string(),
             dbsc_refresh_path: "/auth/dbsc/refresh".to_string(),
         };

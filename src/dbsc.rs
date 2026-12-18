@@ -17,6 +17,20 @@ use crate::error::{AuthError, Result};
 use crate::store::Session;
 
 const DBSC_CLOCK_SKEW_SECS: i64 = 5 * 60;
+/// Maximum consecutive stale/expired-challenge refresh proofs signed by the
+/// valid device key before revoking the session. Real browsers only need 1 retry.
+pub const DBSC_MAX_CHALLENGE_RETRIES: usize = 3;
+
+/// Error classification for DBSC refresh proof verification.
+#[derive(Debug)]
+pub enum RefreshProofError {
+    /// Signature matched the bound device key, but the challenge (`jti`) was
+    /// expired or already consumed (e.g. Chrome's cached challenge on 2nd+ refresh).
+    StaleChallenge,
+    /// Cryptographic or structural failure (wrong key, bad signature, embedded JWK,
+    /// malformed JWT, out-of-range `iat`) -> must revoke session immediately.
+    Terminal(AuthError),
+}
 
 /// Single-use, expiring in-memory DBSC challenge store.
 pub struct DbscStore {
@@ -28,6 +42,7 @@ pub struct DbscStore {
 struct DbscState {
     challenges: HashMap<String, DbscChallenge>,
     by_target: HashMap<String, String>,
+    stale_retries: HashMap<String, usize>,
 }
 
 struct DbscChallenge {
@@ -93,7 +108,24 @@ impl DbscStore {
         if st.by_target.get(&key).map(String::as_str) == Some(nonce) {
             st.by_target.remove(&key);
         }
-        ch.kind == kind && ch.target == target && now_unix < ch.expires_unix
+        if ch.kind == kind && ch.target == target && now_unix < ch.expires_unix {
+            if kind == "ref" {
+                st.stale_retries.remove(target);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Increment and return the consecutive stale-challenge counter for `dbsc_id`.
+    pub fn record_stale_challenge(&self, dbsc_id: &str) -> usize {
+        let mut st = self.inner.lock().expect("dbsc lock poisoned");
+        if st.stale_retries.len() > 2048 {
+            st.stale_retries.clear();
+        }
+        let count = st.stale_retries.entry(dbsc_id.to_string()).or_insert(0);
+        *count += 1;
+        *count
     }
 
     /// Drop any pending challenge for `(kind, target)`.
@@ -102,6 +134,9 @@ impl DbscStore {
         let key = format!("{kind}:{target}");
         if let Some(nonce) = st.by_target.remove(&key) {
             st.challenges.remove(&nonce);
+        }
+        if kind == "ref" {
+            st.stale_retries.remove(target);
         }
     }
 }
@@ -117,6 +152,8 @@ pub struct DbscInstructions {
     pub scope: Option<DbscScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credentials: Option<Vec<DbscCredential>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_refresh_initiators: Vec<String>,
     #[serde(rename = "continue", skip_serializing_if = "Option::is_none")]
     pub continue_session: Option<bool>,
 }
@@ -165,6 +202,7 @@ impl DbscInstructions {
                 name: cfg.cookie_names().session,
                 attributes: attributes.to_string(),
             }]),
+            allowed_refresh_initiators: cfg.dbsc_allowed_refresh_initiators.clone(),
             continue_session: None,
         }
     }
@@ -176,6 +214,7 @@ impl DbscInstructions {
             refresh_url: None,
             scope: None,
             credentials: None,
+            allowed_refresh_initiators: Vec::new(),
             continue_session: Some(false),
         }
     }
@@ -350,7 +389,12 @@ pub fn verify_registration_proof(
         .ok_or_else(|| AuthError::DbscFailed("missing jwk in registration proof".into()))?;
     let parsed = parse_jwk(&hdr.alg, jwk_val)?;
     verify_signature(&parsed, signing_input.as_bytes(), &sig_bytes)?;
-    verify_claims(store, "reg", session_id, &payload_bytes, now_unix)?;
+    verify_claims(store, "reg", session_id, &payload_bytes, now_unix).map_err(|e| match e {
+        RefreshProofError::StaleChallenge => {
+            AuthError::DbscFailed("invalid or expired challenge".into())
+        }
+        RefreshProofError::Terminal(err) => err,
+    })?;
     let canonical_jwk = match parsed {
         ParsedPublicKey::Es256 { canonical_jwk, .. }
         | ParsedPublicKey::Rs256 { canonical_jwk, .. } => canonical_jwk,
@@ -363,6 +407,8 @@ pub fn verify_registration_proof(
 
 /// Verify a DBSC refresh JWT (`Secure-Session-Response`) against the server-stored public key.
 /// Rejects any embedded `jwk`, checks `alg`, signature, `iat`, and single-use refresh `jti`.
+/// Returns `Err(RefreshProofError::StaleChallenge)` ONLY after the cryptographic signature
+/// matched the stored key.
 pub fn verify_refresh_proof(
     store: &DbscStore,
     raw_header: &str,
@@ -370,20 +416,25 @@ pub fn verify_refresh_proof(
     stored_alg: &str,
     stored_jwk: &[u8],
     now_unix: i64,
-) -> Result<()> {
-    let (hdr, signing_input, payload_bytes, sig_bytes) = parse_compact_jws(raw_header)?;
+) -> std::result::Result<(), RefreshProofError> {
+    let (hdr, signing_input, payload_bytes, sig_bytes) =
+        parse_compact_jws(raw_header).map_err(RefreshProofError::Terminal)?;
     if hdr.jwk.is_some() {
-        return Err(AuthError::DbscFailed(
+        return Err(RefreshProofError::Terminal(AuthError::DbscFailed(
             "unexpected jwk in refresh proof".into(),
-        ));
+        )));
     }
     if !stored_alg.is_empty() && hdr.alg != stored_alg {
-        return Err(AuthError::DbscFailed("algorithm mismatch".into()));
+        return Err(RefreshProofError::Terminal(AuthError::DbscFailed(
+            "algorithm mismatch".into(),
+        )));
     }
-    let jwk_val: serde_json::Value = serde_json::from_slice(stored_jwk)
-        .map_err(|_| AuthError::DbscFailed("corrupt stored jwk".into()))?;
-    let parsed = parse_jwk(&hdr.alg, &jwk_val)?;
-    verify_signature(&parsed, signing_input.as_bytes(), &sig_bytes)?;
+    let jwk_val: serde_json::Value = serde_json::from_slice(stored_jwk).map_err(|_| {
+        RefreshProofError::Terminal(AuthError::DbscFailed("corrupt stored jwk".into()))
+    })?;
+    let parsed = parse_jwk(&hdr.alg, &jwk_val).map_err(RefreshProofError::Terminal)?;
+    verify_signature(&parsed, signing_input.as_bytes(), &sig_bytes)
+        .map_err(RefreshProofError::Terminal)?;
     verify_claims(store, "ref", dbsc_id, &payload_bytes, now_unix)
 }
 
@@ -443,16 +494,19 @@ fn verify_claims(
     target: &str,
     payload_bytes: &[u8],
     now_unix: i64,
-) -> Result<()> {
-    let claims: DbscClaims = serde_json::from_slice(payload_bytes)
-        .map_err(|_| AuthError::DbscFailed("invalid claims JSON".into()))?;
+) -> std::result::Result<(), RefreshProofError> {
+    let claims: DbscClaims = serde_json::from_slice(payload_bytes).map_err(|_| {
+        RefreshProofError::Terminal(AuthError::DbscFailed("invalid claims JSON".into()))
+    })?;
     if let Some(iat) = claims.iat
         && (iat > now_unix + DBSC_CLOCK_SKEW_SECS || iat < now_unix - DBSC_CLOCK_SKEW_SECS)
     {
-        return Err(AuthError::DbscFailed("iat out of range".into()));
+        return Err(RefreshProofError::Terminal(AuthError::DbscFailed(
+            "iat out of range".into(),
+        )));
     }
     if !store.consume(kind, target, &claims.jti, now_unix) {
-        return Err(AuthError::DbscFailed("invalid or expired challenge".into()));
+        return Err(RefreshProofError::StaleChallenge);
     }
     Ok(())
 }

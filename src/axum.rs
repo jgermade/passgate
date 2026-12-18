@@ -94,7 +94,7 @@ fn map_error(err: AuthError) -> Response {
         ),
         AuthError::WebAuthn(msg) => json_error(StatusCode::FORBIDDEN, msg),
         AuthError::DbscFailed(_) => {
-            let mut resp = json_response(StatusCode::FORBIDDEN, &DbscInstructions::terminate());
+            let mut resp = json_response(StatusCode::UNAUTHORIZED, &DbscInstructions::terminate());
             resp.headers_mut().insert(
                 HeaderName::from_static("cross-origin-resource-policy"),
                 HeaderValue::from_static("same-origin"),
@@ -282,8 +282,18 @@ where
         }
     }
 
+    let extended_max_age = session
+        .cookie_extended
+        .then(|| session.expires_at - auth.now_unix());
     req.extensions_mut().insert(Authenticated { session, user });
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    if let Some(max_age) = extended_max_age {
+        resp.headers_mut().append(
+            SET_COOKIE,
+            build_set_cookie(&names.session, &token, max_age, auth.config().secure()),
+        );
+    }
+    resp
 }
 
 /// Middleware enforcing a recent, single-use, user-verified passkey step-up (`X-Step-Up-Token`)
@@ -797,7 +807,7 @@ async fn handle_dbsc_refresh<S: AuthStore, M: Mailer>(
             resp
         }
         Ok(DbscRefreshOutcome::Terminated { instructions }) => {
-            let mut resp = json_response(StatusCode::FORBIDDEN, &instructions);
+            let mut resp = json_response(StatusCode::UNAUTHORIZED, &instructions);
             resp.headers_mut().insert(
                 HeaderName::from_static("cross-origin-resource-policy"),
                 HeaderValue::from_static("same-origin"),

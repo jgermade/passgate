@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/jgermade/authgate"
 keywords = ["authentication", "passkeys", "webauthn", "dbsc", "axum"]
 categories = ["authentication", "web-programming"]
+exclude = ["go/", "go.mod", "go.sum"]
 
 [features]
 default = ["axum", "sqlite"]

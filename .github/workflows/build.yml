@@ -1,0 +1,103 @@
+name: Build
+
+# Runs on pushes to main, PRs targeting main, and when called by release.yml.
+# Verifies both the Rust crate and the Go module, and builds release artifacts.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build. Defaults to the caller's ref.
+        type: string
+        default: ""
+      version:
+        description: Version stamped into release artifacts. Defaults to VERSION plus -dev and the commit.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: |
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: Tests
+        run: |
+          cargo test --all-features
+          cargo test --no-default-features
+          cargo test --no-default-features --features smtp
+          cargo test --no-default-features --features mailgun
+      - name: Build & package crate
+        run: |
+          set -euo pipefail
+          cargo build --release --all-features
+          cargo package
+          mkdir -p dist
+          cp target/package/authgate-*.crate dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: authgate-crate
+          path: dist/authgate-*.crate
+          if-no-files-found: error
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Dependencies
+        run: go mod download && go mod verify
+      - name: gofmt
+        run: test -z "$(gofmt -l go)" || (gofmt -l go && exit 1)
+      - name: go vet
+        run: go vet ./...
+      - name: Tests
+        run: go test -race ./...
+      - name: Cross-compile check
+        run: |
+          set -euo pipefail
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            CGO_ENABLED=0 GOOS=${target%/*} GOARCH=${target#*/} go build ./...
+          done
+      - name: Package Go module archive
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          if [ -z "$version" ]; then
+            version="$(cat VERSION)-dev+$(git rev-parse --short HEAD)"
+          fi
+          mkdir -p "dist/authgate-go-$version"
+          cp -r go go.mod go.sum README.md LICENSE-MIT LICENSE-APACHE "dist/authgate-go-$version/"
+          tar -czf "dist/authgate-go-$version.tar.gz" -C dist "authgate-go-$version"
+          (cd dist && zip -qr "authgate-go-$version.zip" "authgate-go-$version")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: authgate-go
+          path: |
+            dist/authgate-go-*.tar.gz
+            dist/authgate-go-*.zip
+          if-no-files-found: error

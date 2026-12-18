@@ -546,4 +546,48 @@ async fn full_axum_sqlite_flow_dbsc_and_step_up() {
             .await
             .is_err()
     );
+
+    // Revoked DBSC refresh returns 401 Unauthorized + {"continue": false}.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/dbsc/refresh")
+                .header("sec-secure-session-id", &dbsc_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(read_json(resp).await["continue"], false);
+
+    // 7) Active non-DBSC browser receives refreshed Set-Cookie past 10m via SQLite.
+    let user = store.user_by_email("alice@example.com").await.unwrap();
+    let plain = auth.start_session(&user, None).await.unwrap();
+    let plain_cookie = format!("__Host-authgate={}", plain.cookie_token);
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(6 * 60));
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/account")
+                    .header(COOKIE, &plain_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let refreshed_hdr = resp
+            .headers()
+            .get(SET_COOKIE)
+            .expect("Set-Cookie emitted to slide active unbound session")
+            .to_str()
+            .unwrap();
+        assert!(refreshed_hdr.contains("Max-Age=600"));
+    }
 }

@@ -41,6 +41,11 @@ pub struct PasskeyRecord {
     pub last_used_at: i64,
 }
 
+/// Duration for which the previous cookie token remains accepted after an
+/// asynchronous DBSC bind or proactive refresh so concurrent SPA requests
+/// do not trigger spurious 401s or clear the freshly issued cookie.
+pub const DBSC_ROTATION_GRACE_SECS: i64 = 30;
+
 /// A server-side browser session with short-lived cookie expiry, idle &
 /// absolute ceilings, and optional DBSC device-key binding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +66,13 @@ pub struct Session {
     pub dbsc_public_key: Option<Vec<u8>>,
     /// JWS algorithm (`"ES256"` or `"RS256"`).
     pub dbsc_alg: Option<String>,
+    /// True when `session_by_token` matched the brief DBSC rotation overlap window.
+    #[serde(default, skip_serializing)]
+    pub prev_token_used: bool,
+    /// True when `authenticate_cookie` slid an active unbound session's cookie
+    /// expiry and the HTTP layer should re-issue `Set-Cookie` with the new `Max-Age`.
+    #[serde(default, skip_serializing)]
+    pub cookie_extended: bool,
 }
 
 impl Session {
@@ -130,8 +142,9 @@ pub trait AuthStore: Send + Sync {
         max_ttl: Duration,
     ) -> Result<(String, Session)>;
 
-    /// Look up a live session by its short-lived cookie token.
-    /// Must reject disabled users and sessions past `expires_at`, `idle_expires_at`, or `absolute_expires_at`.
+    /// Look up a live session by its short-lived cookie token (or previous
+    /// token during the brief DBSC rotation grace window).
+    /// Must reject disabled users and expired sessions.
     async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<(Session, User)>;
 
     /// Look up a live session by its public `id`.
@@ -142,7 +155,8 @@ pub trait AuthStore: Send + Sync {
     async fn session_by_dbsc_id(&self, dbsc_id: &str, now_unix: i64) -> Result<(Session, User)>;
 
     /// Bind a device public key to an unbound live session, assign a `dbsc_id`,
-    /// rotate the cookie token with a fresh short TTL, and return `(new_token, session)`.
+    /// rotate the cookie token with a fresh short TTL (preserving the prior token
+    /// for [`DBSC_ROTATION_GRACE_SECS`]), and return `(new_token, session)`.
     async fn bind_session_dbsc(
         &self,
         session_id: &str,
@@ -155,6 +169,8 @@ pub trait AuthStore: Send + Sync {
 
     /// Rotate the short-lived cookie token of a DBSC-bound session after proof verification
     /// and slide `idle_expires_at` up to `absolute_expires_at`.
+    /// When refreshing proactively (before the previous cookie expired), the previous
+    /// token remains valid for [`DBSC_ROTATION_GRACE_SECS`].
     async fn refresh_session_dbsc(
         &self,
         session_id: &str,
@@ -164,7 +180,8 @@ pub trait AuthStore: Send + Sync {
     ) -> Result<(String, Session)>;
 
     /// Rotate `session.id`, cookie token, and `csrf_token` (e.g. on passkey registration
-    /// or step-up privilege elevation), preserving `absolute_expires_at` and DBSC binding.
+    /// or step-up privilege elevation), preserving `absolute_expires_at` and DBSC binding
+    /// and immediately invalidating any prior token overlap.
     async fn rotate_session(
         &self,
         old_session_id: &str,
@@ -172,6 +189,17 @@ pub trait AuthStore: Send + Sync {
         cookie_ttl: Duration,
         idle_ttl: Duration,
     ) -> Result<(String, Session)>;
+
+    /// Slide both `expires_at` and `idle_expires_at` of an active non-DBSC session
+    /// (never past `absolute_expires_at`). Must be a no-op (`Ok(None)`) for DBSC-bound
+    /// or expired sessions.
+    async fn extend_unbound_session(
+        &self,
+        session_id: &str,
+        now_unix: i64,
+        cookie_ttl: Duration,
+        idle_ttl: Duration,
+    ) -> Result<Option<i64>>;
 
     /// Slide `idle_expires_at` up to `absolute_expires_at` without extending `expires_at`.
     async fn touch_session_idle(
@@ -194,13 +222,19 @@ pub struct MemoryStore {
     inner: Mutex<MemState>,
 }
 
+struct MemSessionEntry {
+    token_hash: [u8; 32],
+    prev_token: Option<([u8; 32], i64)>,
+    session: Session,
+}
+
 #[derive(Default)]
 struct MemState {
     next_user_id: i64,
     next_passkey_id: i64,
     users: HashMap<i64, User>,
     passkeys: HashMap<i64, PasskeyRecord>,
-    sessions: HashMap<String, ([u8; 32], Session)>,
+    sessions: HashMap<String, MemSessionEntry>,
 }
 
 impl MemoryStore {
@@ -259,7 +293,7 @@ impl AuthStore for MemoryStore {
         let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
         u.disabled = disabled;
         if disabled {
-            st.sessions.retain(|_, (_, s)| s.user_id != user_id);
+            st.sessions.retain(|_, e| e.session.user_id != user_id);
         }
         Ok(())
     }
@@ -270,7 +304,7 @@ impl AuthStore for MemoryStore {
             return Err(AuthError::NotFound);
         }
         st.passkeys.retain(|_, p| p.user_id != user_id);
-        st.sessions.retain(|_, (_, s)| s.user_id != user_id);
+        st.sessions.retain(|_, e| e.session.user_id != user_id);
         Ok(())
     }
 
@@ -375,34 +409,61 @@ impl AuthStore for MemoryStore {
             dbsc_id: None,
             dbsc_public_key: None,
             dbsc_alg: None,
+            prev_token_used: false,
+            cookie_extended: false,
         };
-        st.sessions
-            .insert(sess.id.clone(), (hash_token(&token), sess.clone()));
+        st.sessions.insert(
+            sess.id.clone(),
+            MemSessionEntry {
+                token_hash: hash_token(&token),
+                prev_token: None,
+                session: sess.clone(),
+            },
+        );
         Ok((token, sess))
     }
 
     async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<(Session, User)> {
         let target = hash_token(token);
         let st = self.inner.lock().expect("memory store lock poisoned");
-        let (_, sess) = st
+        if let Some(entry) = st.sessions.values().find(|e| e.token_hash == target) {
+            let user = st
+                .users
+                .get(&entry.session.user_id)
+                .ok_or(AuthError::NotFound)?;
+            if user.disabled
+                || now_unix >= entry.session.expires_at
+                || now_unix >= entry.session.idle_expires_at
+                || now_unix >= entry.session.absolute_expires_at
+            {
+                return Err(AuthError::NotFound);
+            }
+            return Ok((entry.session.clone(), user.clone()));
+        }
+        let entry = st
             .sessions
             .values()
-            .find(|(h, _)| *h == target)
+            .find(|e| matches!(e.prev_token, Some((h, exp)) if h == target && now_unix < exp))
             .ok_or(AuthError::NotFound)?;
-        let user = st.users.get(&sess.user_id).ok_or(AuthError::NotFound)?;
+        let user = st
+            .users
+            .get(&entry.session.user_id)
+            .ok_or(AuthError::NotFound)?;
         if user.disabled
-            || now_unix >= sess.expires_at
-            || now_unix >= sess.idle_expires_at
-            || now_unix >= sess.absolute_expires_at
+            || now_unix >= entry.session.idle_expires_at
+            || now_unix >= entry.session.absolute_expires_at
         {
             return Err(AuthError::NotFound);
         }
-        Ok((sess.clone(), user.clone()))
+        let mut sess = entry.session.clone();
+        sess.prev_token_used = true;
+        Ok((sess, user.clone()))
     }
 
     async fn session_by_id(&self, id: &str, now_unix: i64) -> Result<(Session, User)> {
         let st = self.inner.lock().expect("memory store lock poisoned");
-        let (_, sess) = st.sessions.get(id).ok_or(AuthError::NotFound)?;
+        let entry = st.sessions.get(id).ok_or(AuthError::NotFound)?;
+        let sess = &entry.session;
         let user = st.users.get(&sess.user_id).ok_or(AuthError::NotFound)?;
         if user.disabled
             || now_unix >= sess.idle_expires_at
@@ -419,11 +480,12 @@ impl AuthStore for MemoryStore {
             return Err(AuthError::NotFound);
         }
         let st = self.inner.lock().expect("memory store lock poisoned");
-        let (_, sess) = st
+        let entry = st
             .sessions
             .values()
-            .find(|(_, s)| s.dbsc_id.as_deref() == Some(dbsc_id))
+            .find(|e| e.session.dbsc_id.as_deref() == Some(dbsc_id))
             .ok_or(AuthError::NotFound)?;
+        let sess = &entry.session;
         let user = st.users.get(&sess.user_id).ok_or(AuthError::NotFound)?;
         if user.disabled
             || !sess.is_device_bound()
@@ -448,31 +510,36 @@ impl AuthStore for MemoryStore {
         let user_id = st
             .sessions
             .get(session_id)
-            .map(|(_, s)| s.user_id)
+            .map(|e| e.session.user_id)
             .ok_or(AuthError::NotFound)?;
         if st.users.get(&user_id).is_none_or(|u| u.disabled) {
             return Err(AuthError::NotFound);
         }
-        let (tok_hash, sess) = st.sessions.get_mut(session_id).ok_or(AuthError::NotFound)?;
-        if now_unix >= sess.expires_at
-            || now_unix >= sess.idle_expires_at
-            || now_unix >= sess.absolute_expires_at
+        let entry = st.sessions.get_mut(session_id).ok_or(AuthError::NotFound)?;
+        if now_unix >= entry.session.expires_at
+            || now_unix >= entry.session.idle_expires_at
+            || now_unix >= entry.session.absolute_expires_at
         {
             return Err(AuthError::NotFound);
         }
-        if sess.is_device_bound() {
+        if entry.session.is_device_bound() {
             return Err(AuthError::Conflict);
         }
         let new_token = random_token(32);
-        let idle_exp = (now_unix + idle_ttl.as_secs() as i64).min(sess.absolute_expires_at);
+        let idle_exp =
+            (now_unix + idle_ttl.as_secs() as i64).min(entry.session.absolute_expires_at);
         let cookie_exp = (now_unix + cookie_ttl.as_secs() as i64).min(idle_exp);
-        *tok_hash = hash_token(&new_token);
-        sess.expires_at = cookie_exp;
-        sess.idle_expires_at = idle_exp;
-        sess.dbsc_id = Some(random_token(16));
-        sess.dbsc_public_key = Some(pub_key_jwk.to_vec());
-        sess.dbsc_alg = Some(alg.to_string());
-        Ok((new_token, sess.clone()))
+        let prev_exp = (now_unix + DBSC_ROTATION_GRACE_SECS)
+            .min(entry.session.expires_at)
+            .min(idle_exp);
+        entry.prev_token = Some((entry.token_hash, prev_exp));
+        entry.token_hash = hash_token(&new_token);
+        entry.session.expires_at = cookie_exp;
+        entry.session.idle_expires_at = idle_exp;
+        entry.session.dbsc_id = Some(random_token(16));
+        entry.session.dbsc_public_key = Some(pub_key_jwk.to_vec());
+        entry.session.dbsc_alg = Some(alg.to_string());
+        Ok((new_token, entry.session.clone()))
     }
 
     async fn refresh_session_dbsc(
@@ -486,25 +553,34 @@ impl AuthStore for MemoryStore {
         let user_id = st
             .sessions
             .get(session_id)
-            .map(|(_, s)| s.user_id)
+            .map(|e| e.session.user_id)
             .ok_or(AuthError::NotFound)?;
         if st.users.get(&user_id).is_none_or(|u| u.disabled) {
             return Err(AuthError::NotFound);
         }
-        let (tok_hash, sess) = st.sessions.get_mut(session_id).ok_or(AuthError::NotFound)?;
-        if !sess.is_device_bound()
-            || now_unix >= sess.idle_expires_at
-            || now_unix >= sess.absolute_expires_at
+        let entry = st.sessions.get_mut(session_id).ok_or(AuthError::NotFound)?;
+        if !entry.session.is_device_bound()
+            || now_unix >= entry.session.idle_expires_at
+            || now_unix >= entry.session.absolute_expires_at
         {
             return Err(AuthError::NotFound);
         }
         let new_token = random_token(32);
-        let idle_exp = (now_unix + idle_ttl.as_secs() as i64).min(sess.absolute_expires_at);
+        let idle_exp =
+            (now_unix + idle_ttl.as_secs() as i64).min(entry.session.absolute_expires_at);
         let cookie_exp = (now_unix + cookie_ttl.as_secs() as i64).min(idle_exp);
-        *tok_hash = hash_token(&new_token);
-        sess.expires_at = cookie_exp;
-        sess.idle_expires_at = idle_exp;
-        Ok((new_token, sess.clone()))
+        if now_unix < entry.session.expires_at {
+            let prev_exp = (now_unix + DBSC_ROTATION_GRACE_SECS)
+                .min(entry.session.expires_at)
+                .min(idle_exp);
+            entry.prev_token = Some((entry.token_hash, prev_exp));
+        } else {
+            entry.prev_token = None;
+        }
+        entry.token_hash = hash_token(&new_token);
+        entry.session.expires_at = cookie_exp;
+        entry.session.idle_expires_at = idle_exp;
+        Ok((new_token, entry.session.clone()))
     }
 
     async fn rotate_session(
@@ -515,7 +591,11 @@ impl AuthStore for MemoryStore {
         idle_ttl: Duration,
     ) -> Result<(String, Session)> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        let (_, existing) = st.sessions.get(old_session_id).ok_or(AuthError::NotFound)?;
+        let existing = &st
+            .sessions
+            .get(old_session_id)
+            .ok_or(AuthError::NotFound)?
+            .session;
         if st.users.get(&existing.user_id).is_none_or(|u| u.disabled)
             || now_unix >= existing.expires_at
             || now_unix >= existing.idle_expires_at
@@ -523,10 +603,11 @@ impl AuthStore for MemoryStore {
         {
             return Err(AuthError::NotFound);
         }
-        let (_, mut sess) = st
+        let mut sess = st
             .sessions
             .remove(old_session_id)
-            .ok_or(AuthError::NotFound)?;
+            .ok_or(AuthError::NotFound)?
+            .session;
         let new_token = random_token(32);
         let idle_exp = (now_unix + idle_ttl.as_secs() as i64).min(sess.absolute_expires_at);
         let cookie_exp = (now_unix + cookie_ttl.as_secs() as i64).min(idle_exp);
@@ -534,9 +615,41 @@ impl AuthStore for MemoryStore {
         sess.csrf_token = random_token(32);
         sess.expires_at = cookie_exp;
         sess.idle_expires_at = idle_exp;
-        st.sessions
-            .insert(sess.id.clone(), (hash_token(&new_token), sess.clone()));
+        st.sessions.insert(
+            sess.id.clone(),
+            MemSessionEntry {
+                token_hash: hash_token(&new_token),
+                prev_token: None,
+                session: sess.clone(),
+            },
+        );
         Ok((new_token, sess))
+    }
+
+    async fn extend_unbound_session(
+        &self,
+        session_id: &str,
+        now_unix: i64,
+        cookie_ttl: Duration,
+        idle_ttl: Duration,
+    ) -> Result<Option<i64>> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        let Some(entry) = st.sessions.get_mut(session_id) else {
+            return Ok(None);
+        };
+        let sess = &mut entry.session;
+        if sess.is_device_bound()
+            || now_unix >= sess.expires_at
+            || now_unix >= sess.idle_expires_at
+            || now_unix >= sess.absolute_expires_at
+        {
+            return Ok(None);
+        }
+        let new_idle = (now_unix + idle_ttl.as_secs() as i64).min(sess.absolute_expires_at);
+        let new_cookie = (now_unix + cookie_ttl.as_secs() as i64).min(new_idle);
+        sess.idle_expires_at = new_idle;
+        sess.expires_at = new_cookie;
+        Ok(Some(new_cookie))
     }
 
     async fn touch_session_idle(
@@ -546,12 +659,12 @@ impl AuthStore for MemoryStore {
         idle_ttl: Duration,
     ) -> Result<()> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        if let Some((_, sess)) = st.sessions.get_mut(session_id)
-            && now_unix < sess.idle_expires_at
-            && now_unix < sess.absolute_expires_at
+        if let Some(entry) = st.sessions.get_mut(session_id)
+            && now_unix < entry.session.idle_expires_at
+            && now_unix < entry.session.absolute_expires_at
         {
-            sess.idle_expires_at =
-                (now_unix + idle_ttl.as_secs() as i64).min(sess.absolute_expires_at);
+            entry.session.idle_expires_at =
+                (now_unix + idle_ttl.as_secs() as i64).min(entry.session.absolute_expires_at);
         }
         Ok(())
     }
@@ -565,7 +678,8 @@ impl AuthStore for MemoryStore {
     async fn delete_expired_sessions(&self, now_unix: i64) -> Result<usize> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
         let before = st.sessions.len();
-        st.sessions.retain(|_, (_, s)| {
+        st.sessions.retain(|_, e| {
+            let s = &e.session;
             now_unix < s.absolute_expires_at
                 && now_unix < s.idle_expires_at
                 && (s.is_device_bound() || now_unix < s.expires_at)

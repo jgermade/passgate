@@ -9,8 +9,9 @@ use crate::clock::{Clock, SystemClock};
 use crate::config::AuthConfig;
 use crate::crypto::{Signer, random_token, six_digits};
 use crate::dbsc::{
-    DbscInstructions, DbscStore, format_challenge_header, format_registration_header,
-    unquote_sf_string, verify_refresh_proof, verify_registration_proof,
+    DBSC_MAX_CHALLENGE_RETRIES, DbscInstructions, DbscStore, RefreshProofError,
+    format_challenge_header, format_registration_header, unquote_sf_string, verify_refresh_proof,
+    verify_registration_proof,
 };
 use crate::email::{CodeCheck, CodeStore, EmailCode, EmailFlow, Mailer, validate_email};
 use crate::error::{AuthError, Result};
@@ -37,7 +38,8 @@ pub struct StartedSession {
 /// Outcome of `POST /auth/dbsc/refresh`.
 #[derive(Debug, Clone)]
 pub enum DbscRefreshOutcome {
-    /// Step 1 (no proof sent yet): return `403 Forbidden` with `Secure-Session-Challenge`.
+    /// Step 1 (no proof sent yet) or stale cached challenge with valid signature:
+    /// return `403 Forbidden` with `Secure-Session-Challenge` (no cookie issued).
     Challenge { header_value: String },
     /// Step 2 (proof verified): return `200 OK` with fresh short-lived cookie and instructions.
     Refreshed {
@@ -45,7 +47,7 @@ pub enum DbscRefreshOutcome {
         session: Session,
         instructions: DbscInstructions,
     },
-    /// Session missing, expired, or proof failed (session revoked): return `403` + `{"continue": false}`.
+    /// Session missing, expired, or proof failed (session revoked): return `401` + `{"continue": false}`.
     Terminated { instructions: DbscInstructions },
 }
 
@@ -239,23 +241,47 @@ impl<S: AuthStore, M: Mailer> AuthGate<S, M> {
         })
     }
 
-    /// Authenticate a request by its short-lived session cookie token, sliding the
-    /// inactivity deadline (without extending the short cookie expiry).
+    /// Authenticate a request by its short-lived session cookie token.
+    ///
+    /// - For active **non-DBSC** sessions with `< cookie_ttl/2` remaining, slides
+    ///   `expires_at` and `idle_expires_at` (capped by `absolute_expires_at`) and
+    ///   marks `session.cookie_extended = true` so the HTTP layer re-issues `Set-Cookie`.
+    /// - For **DBSC-bound** sessions, only slides `idle_expires_at`; the short
+    ///   cookie expiry is never extended without cryptographic proof at `/auth/dbsc/refresh`.
     pub async fn authenticate_cookie(&self, token: &str) -> Result<(Session, User)> {
         let now = self.now_unix();
-        let (sess, user) = self
-            .store
-            .session_by_token(token, now)
-            .await
-            .map_err(|e| match e {
-                AuthError::NotFound => AuthError::Unauthenticated,
-                other => other,
-            })?;
+        let (mut sess, user) =
+            self.store
+                .session_by_token(token, now)
+                .await
+                .map_err(|e| match e {
+                    AuthError::NotFound => AuthError::Unauthenticated,
+                    other => other,
+                })?;
         if user.disabled || !(self.allow_email)(&user.email) {
             return Err(AuthError::Unauthenticated);
         }
         let idle_secs = self.cfg.session_idle_ttl.as_secs() as i64;
-        if sess.idle_expires_at < sess.absolute_expires_at
+        let cookie_secs = self.cfg.session_cookie_ttl.as_secs() as i64;
+        if !sess.is_device_bound()
+            && !sess.prev_token_used
+            && sess.expires_at < sess.absolute_expires_at
+            && (sess.expires_at - now) < (cookie_secs / 2)
+        {
+            if let Ok(Some(new_exp)) = self
+                .store
+                .extend_unbound_session(
+                    &sess.id,
+                    now,
+                    self.cfg.session_cookie_ttl,
+                    self.cfg.session_idle_ttl,
+                )
+                .await
+            {
+                sess.expires_at = new_exp;
+                sess.cookie_extended = true;
+            }
+        } else if sess.idle_expires_at < sess.absolute_expires_at
             && (sess.idle_expires_at - now) < (idle_secs - 60)
         {
             let _ = self
@@ -318,8 +344,10 @@ impl<S: AuthStore, M: Mailer> AuthGate<S, M> {
 
     /// Handle `POST /auth/dbsc/refresh`.
     /// - Missing `Secure-Session-Response` -> issues single-use challenge (`403` + `Secure-Session-Challenge`).
+    /// - Valid signature with stale/expired cached challenge -> rejects without issuing a cookie
+    ///   and issues a fresh `403` + `Secure-Session-Challenge` (revoking if repeated > 3 times).
     /// - Valid `Secure-Session-Response` -> rotates short-lived cookie and returns `200 OK` + instructions.
-    /// - Invalid/replayed/expired proof -> immediately revokes session and deletes its public key.
+    /// - Invalid cryptographic proof -> immediately revokes session and deletes its public key (`401`).
     pub async fn dbsc_refresh(
         &self,
         raw_dbsc_id: &str,
@@ -358,11 +386,26 @@ impl<S: AuthStore, M: Mailer> AuthGate<S, M> {
 
         let stored_key = sess.dbsc_public_key.as_deref().unwrap_or_default();
         let stored_alg = sess.dbsc_alg.as_deref().unwrap_or_default();
-        if verify_refresh_proof(&self.dbsc, proof, &dbsc_id, stored_alg, stored_key, now).is_err() {
-            let _ = self.revoke_session(&sess).await;
-            return Ok(DbscRefreshOutcome::Terminated {
-                instructions: DbscInstructions::terminate(),
-            });
+        match verify_refresh_proof(&self.dbsc, proof, &dbsc_id, stored_alg, stored_key, now) {
+            Ok(()) => {}
+            Err(RefreshProofError::StaleChallenge) => {
+                if self.dbsc.record_stale_challenge(&dbsc_id) > DBSC_MAX_CHALLENGE_RETRIES {
+                    let _ = self.revoke_session(&sess).await;
+                    return Ok(DbscRefreshOutcome::Terminated {
+                        instructions: DbscInstructions::terminate(),
+                    });
+                }
+                let challenge = self.dbsc.issue("ref", &dbsc_id, now);
+                return Ok(DbscRefreshOutcome::Challenge {
+                    header_value: format_challenge_header(&challenge, &dbsc_id),
+                });
+            }
+            Err(RefreshProofError::Terminal(_)) => {
+                let _ = self.revoke_session(&sess).await;
+                return Ok(DbscRefreshOutcome::Terminated {
+                    instructions: DbscInstructions::terminate(),
+                });
+            }
         }
 
         match self

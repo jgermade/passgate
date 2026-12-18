@@ -1,0 +1,630 @@
+// Package sqlite provides a pure-Go SQLite implementation of authgate.Store
+// backed by modernc.org/sqlite (no CGO required).
+package sqlite
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
+	authgate "github.com/jgermade/authgate/go"
+)
+
+// Store is a SQLite-backed authgate.Store with automatic migrations, WAL mode,
+// and foreign-key cascades (deleting a session or user atomically removes any
+// bound DBSC public key).
+type Store struct {
+	db *sql.DB
+}
+
+var migrations = []string{
+	`CREATE TABLE users (
+		id            INTEGER PRIMARY KEY,
+		email         TEXT NOT NULL UNIQUE,
+		webauthn_id   BLOB NOT NULL UNIQUE,
+		disabled      INTEGER NOT NULL DEFAULT 0,
+		created_at    INTEGER NOT NULL,
+		last_login_at INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE passkeys (
+		id            INTEGER PRIMARY KEY,
+		user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		credential_id BLOB NOT NULL UNIQUE,
+		name          TEXT NOT NULL,
+		credential    BLOB NOT NULL,
+		created_at    INTEGER NOT NULL,
+		last_used_at  INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX passkeys_user ON passkeys(user_id);
+	CREATE TABLE sessions (
+		id                  TEXT PRIMARY KEY,
+		token_hash          BLOB NOT NULL UNIQUE,
+		user_id             INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		csrf_token          TEXT NOT NULL,
+		created_at          INTEGER NOT NULL,
+		expires_at          INTEGER NOT NULL,
+		idle_expires_at     INTEGER NOT NULL,
+		absolute_expires_at INTEGER NOT NULL,
+		dbsc_id             TEXT,
+		dbsc_public_key     BLOB,
+		dbsc_alg            TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX sessions_user ON sessions(user_id);
+	CREATE UNIQUE INDEX sessions_dbsc_id ON sessions(dbsc_id) WHERE dbsc_id IS NOT NULL;`,
+	`ALTER TABLE sessions ADD COLUMN prev_token_hash BLOB;
+	ALTER TABLE sessions ADD COLUMN prev_token_expires_at INTEGER NOT NULL DEFAULT 0;
+	CREATE INDEX sessions_prev_token ON sessions(prev_token_hash) WHERE prev_token_hash IS NOT NULL;`,
+}
+
+// Open opens (creating if needed) a SQLite database at path and runs migrations.
+func Open(path string) (*Store, error) {
+	q := url.Values{}
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	return openDSN("file:" + path + "?" + q.Encode())
+}
+
+// OpenInMemory opens an isolated in-memory SQLite database (useful for tests).
+func OpenInMemory() (*Store, error) {
+	q := url.Values{}
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	s, err := openDSN("file::memory:?" + q.Encode())
+	if err != nil {
+		return nil, err
+	}
+	s.db.SetMaxOpenConns(1)
+	return s, nil
+}
+
+func openDSN(dsn string) (*Store, error) {
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the underlying database connection.
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) migrate(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	for i := version; i < len(migrations); i++ {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("migration %d: %w", i+1, err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isUniqueViolation(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE
+}
+
+func mapNotFound(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return authgate.ErrNotFound
+	}
+	return err
+}
+
+func fromUnix(v int64) time.Time {
+	if v == 0 {
+		return time.Time{}
+	}
+	return time.Unix(v, 0)
+}
+
+func clampTime(t, limit time.Time) time.Time {
+	if t.After(limit) {
+		return limit
+	}
+	return t
+}
+
+func newWebAuthnID() []byte {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic("authgate/sqlite: crypto/rand failed: " + err.Error())
+	}
+	return b
+}
+
+type scanner interface{ Scan(dest ...any) error }
+
+func scanUser(row scanner) (*authgate.User, error) {
+	var u authgate.User
+	var created, lastLogin int64
+	if err := row.Scan(&u.ID, &u.Email, &u.WebAuthnID, &u.Disabled, &created, &lastLogin); err != nil {
+		return nil, mapNotFound(err)
+	}
+	u.CreatedAt, u.LastLoginAt = fromUnix(created), fromUnix(lastLogin)
+	return &u, nil
+}
+
+const sessionUserSelect = `
+	SELECT s.id, s.user_id, s.csrf_token, s.created_at, s.expires_at,
+	       s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg,
+	       u.id, u.email, u.webauthn_id, u.disabled, u.created_at, u.last_login_at
+	FROM sessions s JOIN users u ON u.id = s.user_id `
+
+func scanSessionUser(row scanner) (*authgate.Session, *authgate.User, error) {
+	var sess authgate.Session
+	var u authgate.User
+	var sCreated, sExp, sIdle, sAbs, uCreated, uLogin int64
+	var dbscID sql.NullString
+	if err := row.Scan(
+		&sess.ID, &sess.UserID, &sess.CSRFToken, &sCreated, &sExp,
+		&sIdle, &sAbs, &dbscID, &sess.DBSCPublicKey, &sess.DBSCAlg,
+		&u.ID, &u.Email, &u.WebAuthnID, &u.Disabled, &uCreated, &uLogin,
+	); err != nil {
+		return nil, nil, mapNotFound(err)
+	}
+	sess.CreatedAt = fromUnix(sCreated)
+	sess.ExpiresAt = fromUnix(sExp)
+	sess.IdleExpiresAt = fromUnix(sIdle)
+	sess.AbsoluteExpiresAt = fromUnix(sAbs)
+	if dbscID.Valid {
+		sess.DBSCID = dbscID.String
+	}
+	u.CreatedAt, u.LastLoginAt = fromUnix(uCreated), fromUnix(uLogin)
+	return &sess, &u, nil
+}
+
+func (s *Store) EnsureUser(ctx context.Context, rawEmail string, now time.Time) (*authgate.User, error) {
+	email := authgate.NormalizeEmail(rawEmail)
+	if u, err := s.UserByEmail(ctx, email); err == nil {
+		return u, nil
+	} else if !errors.Is(err, authgate.ErrNotFound) {
+		return nil, err
+	}
+	u, err := scanUser(s.db.QueryRowContext(ctx, `
+		INSERT INTO users (email, webauthn_id, created_at) VALUES (?, ?, ?)
+		RETURNING id, email, webauthn_id, disabled, created_at, last_login_at`,
+		email, newWebAuthnID(), now.Truncate(time.Second).Unix()))
+	if isUniqueViolation(err) {
+		return s.UserByEmail(ctx, email)
+	}
+	return u, err
+}
+
+func (s *Store) UserByID(ctx context.Context, id int64) (*authgate.User, error) {
+	return scanUser(s.db.QueryRowContext(ctx,
+		`SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE id = ?`, id))
+}
+
+func (s *Store) UserByEmail(ctx context.Context, rawEmail string) (*authgate.User, error) {
+	return scanUser(s.db.QueryRowContext(ctx,
+		`SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE email = ?`,
+		authgate.NormalizeEmail(rawEmail)))
+}
+
+func (s *Store) UserByWebAuthnID(ctx context.Context, webAuthnID []byte) (*authgate.User, error) {
+	return scanUser(s.db.QueryRowContext(ctx,
+		`SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE webauthn_id = ?`, webAuthnID))
+}
+
+func (s *Store) SetUserDisabled(ctx context.Context, userID int64, disabled bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE users SET disabled = ? WHERE id = ?`, disabled, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return authgate.ErrNotFound
+	}
+	if disabled {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) DeleteUser(ctx context.Context, userID int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return authgate.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) AddPasskey(ctx context.Context, userID int64, name string, credentialID, credentialJSON []byte, now time.Time) (*authgate.PasskeyRecord, error) {
+	created := now.Truncate(time.Second)
+	rec := &authgate.PasskeyRecord{
+		UserID:         userID,
+		CredentialID:   append([]byte(nil), credentialID...),
+		Name:           name,
+		CredentialJSON: append([]byte(nil), credentialJSON...),
+		CreatedAt:      created,
+	}
+	err := s.db.QueryRowContext(ctx, `
+		INSERT INTO passkeys (user_id, credential_id, name, credential, created_at)
+		VALUES (?, ?, ?, ?, ?) RETURNING id`,
+		userID, credentialID, name, credentialJSON, created.Unix()).Scan(&rec.ID)
+	if isUniqueViolation(err) {
+		return nil, authgate.ErrConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+func (s *Store) PasskeysByUser(ctx context.Context, userID int64) ([]*authgate.PasskeyRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, user_id, credential_id, name, credential, created_at, last_used_at
+		FROM passkeys WHERE user_id = ? ORDER BY created_at, id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*authgate.PasskeyRecord
+	for rows.Next() {
+		var p authgate.PasskeyRecord
+		var created, used int64
+		if err := rows.Scan(&p.ID, &p.UserID, &p.CredentialID, &p.Name, &p.CredentialJSON, &created, &used); err != nil {
+			return nil, err
+		}
+		p.CreatedAt, p.LastUsedAt = fromUnix(created), fromUnix(used)
+		out = append(out, &p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdatePasskey(ctx context.Context, credentialID, credentialJSON []byte, now time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE passkeys SET credential = ?, last_used_at = ? WHERE credential_id = ?`,
+		credentialJSON, now.Truncate(time.Second).Unix(), credentialID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return authgate.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeletePasskey(ctx context.Context, userID, passkeyID int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM passkeys WHERE id = ? AND user_id = ?`, passkeyID, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return authgate.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreateSession(ctx context.Context, userID int64, now time.Time, cookieTTL, idleTTL, maxTTL time.Duration) (string, *authgate.Session, error) {
+	now = now.Truncate(time.Second)
+	absExp := now.Add(maxTTL)
+	idleExp := clampTime(now.Add(idleTTL), absExp)
+	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
+
+	token := authgate.RandomToken(32)
+	h := authgate.HashToken(token)
+	sess := &authgate.Session{
+		ID:                authgate.RandomToken(16),
+		UserID:            userID,
+		CSRFToken:         authgate.RandomToken(32),
+		CreatedAt:         now,
+		ExpiresAt:         cookieExp,
+		IdleExpiresAt:     idleExp,
+		AbsoluteExpiresAt: absExp,
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, h[:], userID, sess.CSRFToken,
+		sess.CreatedAt.Unix(), sess.ExpiresAt.Unix(), sess.IdleExpiresAt.Unix(), sess.AbsoluteExpiresAt.Unix()); err != nil {
+		return "", nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET last_login_at = ? WHERE id = ?`, now.Unix(), userID); err != nil {
+		return "", nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
+	return token, sess, nil
+}
+
+func (s *Store) SessionByToken(ctx context.Context, token string, now time.Time) (*authgate.Session, *authgate.User, error) {
+	h := authgate.HashToken(token)
+	sess, u, err := scanSessionUser(s.db.QueryRowContext(ctx, sessionUserSelect+`WHERE s.token_hash = ?`, h[:]))
+	if err == nil {
+		if u.Disabled || !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+			return nil, nil, authgate.ErrNotFound
+		}
+		return sess, u, nil
+	}
+	if !errors.Is(err, authgate.ErrNotFound) {
+		return nil, nil, err
+	}
+	sess, u, err = scanSessionUser(s.db.QueryRowContext(ctx,
+		sessionUserSelect+`WHERE s.prev_token_hash = ? AND s.prev_token_expires_at > ?`, h[:], now.Unix()))
+	if err != nil {
+		return nil, nil, err
+	}
+	if u.Disabled || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+		return nil, nil, authgate.ErrNotFound
+	}
+	sess.PrevTokenUsed = true
+	return sess, u, nil
+}
+
+func (s *Store) SessionByID(ctx context.Context, id string, now time.Time) (*authgate.Session, *authgate.User, error) {
+	sess, u, err := scanSessionUser(s.db.QueryRowContext(ctx, sessionUserSelect+`WHERE s.id = ?`, id))
+	if err != nil {
+		return nil, nil, err
+	}
+	if u.Disabled || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+		return nil, nil, authgate.ErrNotFound
+	}
+	if !sess.DeviceBound() && !now.Before(sess.ExpiresAt) {
+		return nil, nil, authgate.ErrNotFound
+	}
+	return sess, u, nil
+}
+
+func (s *Store) SessionByDBSCID(ctx context.Context, dbscID string, now time.Time) (*authgate.Session, *authgate.User, error) {
+	if dbscID == "" {
+		return nil, nil, authgate.ErrNotFound
+	}
+	sess, u, err := scanSessionUser(s.db.QueryRowContext(ctx, sessionUserSelect+`WHERE s.dbsc_id = ?`, dbscID))
+	if err != nil {
+		return nil, nil, err
+	}
+	if u.Disabled || !sess.DeviceBound() || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+		return nil, nil, authgate.ErrNotFound
+	}
+	return sess, u, nil
+}
+
+func (s *Store) BindSessionDBSC(ctx context.Context, sessionID, alg string, pubKeyJWK []byte, now time.Time, cookieTTL, idleTTL time.Duration) (string, *authgate.Session, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	sess, u, err := scanSessionUser(tx.QueryRowContext(ctx, sessionUserSelect+`WHERE s.id = ?`, sessionID))
+	if err != nil {
+		return "", nil, err
+	}
+	now = now.Truncate(time.Second)
+	if u.Disabled || !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+		return "", nil, authgate.ErrNotFound
+	}
+	if sess.DeviceBound() {
+		return "", nil, authgate.ErrConflict
+	}
+	newToken := authgate.RandomToken(32)
+	h := authgate.HashToken(newToken)
+	dbscID := authgate.RandomToken(16)
+	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
+	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
+	prevExp := clampTime(now.Add(authgate.DBSCRotationGrace), clampTime(sess.ExpiresAt, idleExp))
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET prev_token_hash = token_hash, prev_token_expires_at = ?,
+		    token_hash = ?, expires_at = ?, idle_expires_at = ?, dbsc_id = ?, dbsc_public_key = ?, dbsc_alg = ?
+		WHERE id = ? AND dbsc_public_key IS NULL`,
+		prevExp.Unix(), h[:], cookieExp.Unix(), idleExp.Unix(), dbscID, pubKeyJWK, alg, sessionID)
+	if err != nil {
+		return "", nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", nil, authgate.ErrConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
+	sess.ExpiresAt = cookieExp
+	sess.IdleExpiresAt = idleExp
+	sess.DBSCID = dbscID
+	sess.DBSCPublicKey = append([]byte(nil), pubKeyJWK...)
+	sess.DBSCAlg = alg
+	return newToken, sess, nil
+}
+
+func (s *Store) RefreshSessionDBSC(ctx context.Context, sessionID string, now time.Time, cookieTTL, idleTTL time.Duration) (string, *authgate.Session, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	sess, u, err := scanSessionUser(tx.QueryRowContext(ctx, sessionUserSelect+`WHERE s.id = ?`, sessionID))
+	if err != nil {
+		return "", nil, err
+	}
+	now = now.Truncate(time.Second)
+	if !sess.DeviceBound() || u.Disabled || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+		return "", nil, authgate.ErrNotFound
+	}
+	newToken := authgate.RandomToken(32)
+	h := authgate.HashToken(newToken)
+	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
+	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
+
+	var res sql.Result
+	if now.Before(sess.ExpiresAt) {
+		prevExp := clampTime(now.Add(authgate.DBSCRotationGrace), clampTime(sess.ExpiresAt, idleExp))
+		res, err = tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET prev_token_hash = token_hash, prev_token_expires_at = ?,
+			    token_hash = ?, expires_at = ?, idle_expires_at = ?
+			WHERE id = ? AND dbsc_public_key IS NOT NULL`,
+			prevExp.Unix(), h[:], cookieExp.Unix(), idleExp.Unix(), sessionID)
+	} else {
+		res, err = tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET prev_token_hash = NULL, prev_token_expires_at = 0,
+			    token_hash = ?, expires_at = ?, idle_expires_at = ?
+			WHERE id = ? AND dbsc_public_key IS NOT NULL`,
+			h[:], cookieExp.Unix(), idleExp.Unix(), sessionID)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", nil, authgate.ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
+	sess.ExpiresAt = cookieExp
+	sess.IdleExpiresAt = idleExp
+	return newToken, sess, nil
+}
+
+func (s *Store) RotateSession(ctx context.Context, oldSessionID string, now time.Time, cookieTTL, idleTTL time.Duration) (string, *authgate.Session, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	sess, u, err := scanSessionUser(tx.QueryRowContext(ctx, sessionUserSelect+`WHERE s.id = ?`, oldSessionID))
+	if err != nil {
+		return "", nil, err
+	}
+	now = now.Truncate(time.Second)
+	if u.Disabled || !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
+		return "", nil, authgate.ErrNotFound
+	}
+	newID := authgate.RandomToken(16)
+	newToken := authgate.RandomToken(32)
+	h := authgate.HashToken(newToken)
+	newCSRF := authgate.RandomToken(32)
+	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
+	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET id = ?, token_hash = ?, prev_token_hash = NULL, prev_token_expires_at = 0,
+		    csrf_token = ?, expires_at = ?, idle_expires_at = ?
+		WHERE id = ?`,
+		newID, h[:], newCSRF, cookieExp.Unix(), idleExp.Unix(), oldSessionID)
+	if err != nil {
+		return "", nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", nil, authgate.ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return "", nil, err
+	}
+	sess.ID = newID
+	sess.CSRFToken = newCSRF
+	sess.ExpiresAt = cookieExp
+	sess.IdleExpiresAt = idleExp
+	return newToken, sess, nil
+}
+
+func (s *Store) ExtendUnboundSession(ctx context.Context, sessionID string, now time.Time, cookieTTL, idleTTL time.Duration) (time.Time, bool, error) {
+	now = now.Truncate(time.Second)
+	nowU := now.Unix()
+	newIdle := now.Add(idleTTL).Unix()
+	newCookie := now.Add(cookieTTL).Unix()
+	var outExp int64
+	err := s.db.QueryRowContext(ctx, `
+		UPDATE sessions
+		SET idle_expires_at = CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END,
+		    expires_at = CASE
+		        WHEN ? < (CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END) THEN ?
+		        ELSE (CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END)
+		    END
+		WHERE id = ? AND dbsc_public_key IS NULL
+		  AND expires_at > ? AND idle_expires_at > ? AND absolute_expires_at > ?
+		RETURNING expires_at`,
+		newIdle, newIdle,
+		newCookie, newIdle, newIdle, newCookie, newIdle, newIdle,
+		sessionID, nowU, nowU, nowU,
+	).Scan(&outExp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return fromUnix(outExp), true, nil
+}
+
+func (s *Store) TouchSessionIdle(ctx context.Context, sessionID string, now time.Time, idleTTL time.Duration) error {
+	now = now.Truncate(time.Second)
+	newIdle := now.Add(idleTTL).Unix()
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE sessions
+		SET idle_expires_at = CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END
+		WHERE id = ? AND idle_expires_at > ? AND absolute_expires_at > ?`,
+		newIdle, newIdle, sessionID, now.Unix(), now.Unix())
+	return err
+}
+
+func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
+	return err
+}
+
+func (s *Store) DeleteExpiredSessions(ctx context.Context, now time.Time) (int, error) {
+	nowU := now.Unix()
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM sessions
+		WHERE absolute_expires_at <= ?
+		   OR idle_expires_at <= ?
+		   OR (dbsc_public_key IS NULL AND expires_at <= ?)`,
+		nowU, nowU, nowU)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+var _ authgate.Store = (*Store)(nil)

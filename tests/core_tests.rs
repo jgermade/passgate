@@ -339,8 +339,30 @@ async fn dbsc_es256_and_rs256_lifecycle_and_stolen_cookie_revocation() {
         let dbsc_id = inst.session_identifier.clone().expect("dbsc id");
         assert!(bound_sess.is_device_bound());
 
-        // Short cookie expires after 10 minutes.
-        clock.advance(Duration::from_secs(11 * 60));
+        // Pre-bind token remains accepted during the 30s overlap grace window
+        // so concurrent in-flight SPA requests do not fail mid-registration.
+        let (grace_sess, _) = auth
+            .authenticate_cookie(&started.cookie_token)
+            .await
+            .expect("pre-bind token valid during grace window");
+        assert!(grace_sess.prev_token_used);
+        assert!(!grace_sess.cookie_extended);
+
+        // Active requests on a DBSC-bound session do NOT slide the short cookie.
+        clock.advance(Duration::from_secs(7 * 60));
+        assert!(
+            auth.authenticate_cookie(&started.cookie_token)
+                .await
+                .is_err()
+        );
+        let (mid_sess, _) = auth
+            .authenticate_cookie(&cookie_after_reg)
+            .await
+            .expect("bound cookie valid at 7m");
+        assert!(!mid_sess.cookie_extended);
+
+        // Short cookie expires after 10 minutes (7m + 4m = 11m).
+        clock.advance(Duration::from_secs(4 * 60));
         assert!(matches!(
             auth.authenticate_cookie(&cookie_after_reg).await,
             Err(AuthError::Unauthenticated)
@@ -365,8 +387,58 @@ async fn dbsc_es256_and_rs256_lifecycle_and_stolen_cookie_revocation() {
         };
         assert!(auth.authenticate_cookie(&refreshed_cookie).await.is_ok());
 
-        // Replaying the same proof/challenge MUST be rejected AND revoke the session + key.
-        let replay = auth.dbsc_refresh(&dbsc_id, Some(&proof)).await.unwrap();
+        // Proactive 2nd refresh at t=8m: browser presents its cached previous
+        // challenge first -> server rejects with fresh challenge (no cookie),
+        // then accepts proof signed over the fresh challenge and preserves a
+        // 30s grace window for in-flight requests carrying the prior cookie.
+        clock.advance(Duration::from_secs(8 * 60));
+        let stale_proof = dev.sign_proof(&challenge, false, clock.now_unix());
+        let fresh_ch = match auth
+            .dbsc_refresh(&dbsc_id, Some(&stale_proof))
+            .await
+            .unwrap()
+        {
+            DbscRefreshOutcome::Challenge { header_value } => {
+                extract_refresh_challenge(&header_value)
+            }
+            other => panic!("{name}: expected fresh challenge on stale cached jti, got {other:?}"),
+        };
+        let (second_cookie, _) = match auth
+            .dbsc_refresh(
+                &dbsc_id,
+                Some(&dev.sign_proof(&fresh_ch, false, clock.now_unix())),
+            )
+            .await
+            .unwrap()
+        {
+            DbscRefreshOutcome::Refreshed {
+                cookie_token,
+                session,
+                ..
+            } => (cookie_token, session),
+            other => panic!("{name}: expected 2nd refresh success, got {other:?}"),
+        };
+        let (prev_ok, _) = auth
+            .authenticate_cookie(&refreshed_cookie)
+            .await
+            .expect("pre-refresh token accepted during 30s grace window");
+        assert!(prev_ok.prev_token_used);
+        assert!(auth.authenticate_cookie(&second_cookie).await.is_ok());
+
+        // Replaying stale challenges past the retry bound (> 3) revokes the session + key.
+        let replay_proof = dev.sign_proof(&fresh_ch, false, clock.now_unix());
+        for _ in 0..3 {
+            assert!(matches!(
+                auth.dbsc_refresh(&dbsc_id, Some(&replay_proof))
+                    .await
+                    .unwrap(),
+                DbscRefreshOutcome::Challenge { .. }
+            ));
+        }
+        let replay = auth
+            .dbsc_refresh(&dbsc_id, Some(&replay_proof))
+            .await
+            .unwrap();
         assert!(matches!(replay, DbscRefreshOutcome::Terminated { .. }));
         assert!(
             store
@@ -374,7 +446,7 @@ async fn dbsc_es256_and_rs256_lifecycle_and_stolen_cookie_revocation() {
                 .await
                 .is_err()
         );
-        assert!(auth.authenticate_cookie(&refreshed_cookie).await.is_err());
+        assert!(auth.authenticate_cookie(&second_cookie).await.is_err());
     }
 }
 
@@ -395,11 +467,29 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
         .await
         .unwrap();
 
-    // 1) Non-DBSC session works within 10m and expires after 10m.
+    // 1a) Idle non-DBSC session expires after 10m of inactivity.
     let plain = auth.start_session(&user, None).await.unwrap();
     assert!(auth.authenticate_cookie(&plain.cookie_token).await.is_ok());
     clock.advance(Duration::from_secs(11 * 60));
     assert!(auth.authenticate_cookie(&plain.cookie_token).await.is_err());
+
+    // 1b) Active non-DBSC session slides on activity past 10m, but still
+    // hard-expires at the 12h absolute ceiling.
+    let active_plain = auth.start_session(&user, None).await.unwrap();
+    for step in 1..=119 {
+        clock.advance(Duration::from_secs(6 * 60));
+        let (sess, _) = auth
+            .authenticate_cookie(&active_plain.cookie_token)
+            .await
+            .unwrap_or_else(|e| panic!("active non-DBSC failed at step {step}: {e}"));
+        assert!(sess.cookie_extended);
+    }
+    clock.advance(Duration::from_secs(7 * 60));
+    assert!(
+        auth.authenticate_cookie(&active_plain.cookie_token)
+            .await
+            .is_err()
+    );
 
     // 2) Stolen DBSC cookie signed with attacker's key revokes the session & deletes public key.
     let s1 = auth.start_session(&user, None).await.unwrap();
@@ -434,7 +524,7 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
             .is_err()
     );
 
-    // 3) Expired challenge (> 2m) revokes the session.
+    // 3) Expired challenge (> 2m) is rejected (no cookie) and revokes after > 3 stale attempts.
     let s2 = auth.start_session(&user, None).await.unwrap();
     let reg_ch2 = extract_reg_challenge(s2.dbsc_registration_header.as_deref().unwrap());
     let (_, _, inst2) = auth
@@ -450,6 +540,16 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
         _ => panic!("expected challenge"),
     };
     clock.advance(Duration::from_secs(3 * 60));
+    for _ in 0..3 {
+        let outcome = auth
+            .dbsc_refresh(
+                &dbsc_id2,
+                Some(&victim.sign_proof(&ch2, false, clock.now_unix())),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, DbscRefreshOutcome::Challenge { .. }));
+    }
     let outcome2 = auth
         .dbsc_refresh(
             &dbsc_id2,

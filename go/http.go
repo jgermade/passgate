@@ -1,0 +1,485 @@
+package authgate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const csrfHeader = "X-CSRF-Token"
+
+type ctxKey struct{}
+
+// Authenticated is the signed-in session and user attached to request context
+// by Service.RequireUser.
+type Authenticated struct {
+	Session *Session
+	User    *User
+}
+
+// CurrentAuth extracts the Authenticated context value set by RequireUser, or nil.
+func CurrentAuth(r *http.Request) *Authenticated {
+	a, _ := r.Context().Value(ctxKey{}).(*Authenticated)
+	return a
+}
+
+type apiErrorBody struct {
+	Error          string `json:"error"`
+	Expired        bool   `json:"expired,omitempty"`
+	StepUpRequired bool   `json:"step_up_required,omitempty"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, apiErrorBody{Error: msg})
+}
+
+func (s *Service) writeAuthError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrUnauthenticated):
+		writeError(w, http.StatusUnauthorized, "Your session has ended. Please sign in again.")
+	case errors.Is(err, ErrStepUpRequired):
+		writeJSON(w, http.StatusForbidden, apiErrorBody{
+			Error:          "Confirm with your passkey to continue.",
+			StepUpRequired: true,
+		})
+	case errors.Is(err, ErrForbidden), errors.Is(err, ErrWebAuthn):
+		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrNotFound):
+		writeError(w, http.StatusNotFound, "Not found.")
+	case errors.Is(err, ErrConflict):
+		writeError(w, http.StatusConflict, "Already exists.")
+	case errors.Is(err, ErrRateLimited):
+		writeError(w, http.StatusTooManyRequests, "Too many codes requested. Wait a few minutes and try again.")
+	case errors.Is(err, ErrCodeExpired):
+		writeJSON(w, http.StatusUnauthorized, apiErrorBody{
+			Error:   "That code has expired or was tried too many times. Ask for a new one.",
+			Expired: true,
+		})
+	case errors.Is(err, ErrInvalidCode):
+		writeError(w, http.StatusUnauthorized, "That code is not right. Check the email and try again.")
+	case errors.Is(err, ErrDBSCFailed):
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		writeJSON(w, http.StatusUnauthorized, TerminateDBSCInstructions())
+	default:
+		s.log.Error("authgate internal error", "err", err)
+		writeError(w, http.StatusInternalServerError, "Something went wrong.")
+	}
+}
+
+func (s *Service) setCookie(w http.ResponseWriter, name, value string, expires time.Time) {
+	c := &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		Expires:  expires,
+		HttpOnly: true,
+		Secure:   s.cfg.Secure(),
+		SameSite: http.SameSiteLaxMode,
+	}
+	if !expires.IsZero() {
+		d := expires.Sub(s.now())
+		if d <= 0 {
+			c.MaxAge = -1
+		} else {
+			c.MaxAge = int((d + time.Second - 1) / time.Second)
+		}
+	}
+	http.SetCookie(w, c)
+}
+
+func (s *Service) clearCookie(w http.ResponseWriter, name string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   s.cfg.Secure(),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Service) sameOrigin(r *http.Request) bool {
+	origin := s.cfg.Origin()
+	if o := r.Header.Get("Origin"); o != "" {
+		return o == origin
+	}
+	ref := r.Header.Get("Referer")
+	return ref == origin || strings.HasPrefix(ref, origin+"/")
+}
+
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
+			return ip
+		}
+	}
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && h != "" {
+		return h
+	}
+	if r.RemoteAddr != "" {
+		return r.RemoteAddr
+	}
+	return "unknown"
+}
+
+// RequireSameOrigin rejects cross-origin unauthenticated POST/DELETE requests.
+func (s *Service) RequireSameOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		if !s.sameOrigin(r) {
+			writeError(w, http.StatusForbidden, "Cross-origin request blocked.")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireUser authenticates the short-lived session cookie, slides active
+// unbound sessions (re-emitting Set-Cookie), checks Origin + X-CSRF-Token on
+// state-changing methods, and attaches *Authenticated to request context.
+func (s *Service) RequireUser(next http.Handler) http.Handler {
+	names := s.cfg.CookieNames()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if skipped := r.Header.Get("Secure-Session-Skipped"); skipped != "" {
+			s.log.Warn("authgate: dbsc refresh skipped by browser", "reason", skipped, "path", r.URL.Path, "ip", clientIP(r))
+		}
+		c, err := r.Cookie(names.Session)
+		if err != nil || c.Value == "" {
+			s.writeAuthError(w, ErrUnauthenticated)
+			return
+		}
+		sess, user, err := s.AuthenticateCookie(r.Context(), c.Value)
+		if err != nil {
+			s.clearCookie(w, names.Session)
+			s.writeAuthError(w, err)
+			return
+		}
+		if sess.CookieExtended {
+			s.setCookie(w, names.Session, c.Value, sess.ExpiresAt)
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+			if !s.sameOrigin(r) {
+				writeError(w, http.StatusForbidden, "Cross-origin request blocked.")
+				return
+			}
+			if !constantTimeEq(r.Header.Get(csrfHeader), sess.CSRFToken) {
+				writeError(w, http.StatusForbidden, "Invalid request token. Reload the page and try again.")
+				return
+			}
+		}
+		ctx := context.WithValue(r.Context(), ctxKey{}, &Authenticated{Session: sess, User: user})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// RequireStepUp enforces a recent, single-use, user-verified passkey step-up
+// (X-Step-Up-Token) whenever passkeys are enabled and the user has at least
+// one passkey registered. Layer inside RequireUser.
+func (s *Service) RequireStepUp(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a := CurrentAuth(r)
+		if a == nil {
+			s.writeAuthError(w, ErrUnauthenticated)
+			return
+		}
+		if err := s.VerifyStepUp(r.Context(), a.Session, a.User, r.Header.Get(StepUpHeader)); err != nil {
+			s.writeAuthError(w, err)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Handler returns a ready-to-mount net/http handler exposing all Email+OTP,
+// WebAuthn passkey, step-up, and DBSC endpoints.
+func (s *Service) Handler() http.Handler {
+	mux := http.NewServeMux()
+	sameOrigin := func(fn http.HandlerFunc) http.Handler { return s.RequireSameOrigin(fn) }
+	user := func(fn http.HandlerFunc) http.Handler { return s.RequireUser(fn) }
+	sensitive := func(fn http.HandlerFunc) http.Handler { return s.RequireUser(s.RequireStepUp(fn)) }
+
+	mux.Handle("POST /api/login/email", sameOrigin(s.handleEmailLogin))
+	mux.Handle("DELETE /api/login/email", sameOrigin(s.handleEmailCancel))
+	mux.Handle("POST /api/login/code", sameOrigin(s.handleCodeLogin))
+	mux.Handle("POST /api/login/passkey/options", sameOrigin(s.handlePasskeyLoginOptions))
+	mux.Handle("POST /api/login/passkey", sameOrigin(s.handlePasskeyLogin))
+
+	mux.Handle("POST /api/logout", user(s.handleLogout))
+	mux.Handle("GET /api/account", user(s.handleAccount))
+	mux.Handle("POST /api/account/passkeys/options", user(s.handlePasskeyRegisterOptions))
+	mux.Handle("POST /api/account/passkeys", sensitive(s.handlePasskeyRegister))
+	mux.Handle("DELETE /api/account/passkeys/{id}", sensitive(s.handleDeletePasskey))
+	mux.Handle("POST /api/auth/step-up/options", user(s.handleStepUpOptions))
+	mux.Handle("POST /api/auth/step-up", user(s.handleStepUp))
+
+	mux.HandleFunc("POST "+s.cfg.DBSCRegisterPath, s.handleDBSCRegister)
+	mux.HandleFunc("POST "+s.cfg.DBSCRefreshPath, s.handleDBSCRefresh)
+	return mux
+}
+
+func (s *Service) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email string `json:"email"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	email, flowCookie, err := s.StartEmailLogin(r.Context(), req.Email, clientIP(r))
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.cfg.CookieNames().EmailLogin, flowCookie, s.now().Add(s.cfg.EmailCodeTTL))
+	writeJSON(w, http.StatusOK, map[string]string{"email": email})
+}
+
+func (s *Service) handleEmailCancel(w http.ResponseWriter, _ *http.Request) {
+	s.clearCookie(w, s.cfg.CookieNames().EmailLogin)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handleCodeLogin(w http.ResponseWriter, r *http.Request) {
+	names := s.cfg.CookieNames()
+	fc, err := r.Cookie(names.EmailLogin)
+	if err != nil || fc.Value == "" {
+		s.writeAuthError(w, ErrCodeExpired)
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	prevTok := ""
+	if sc, err := r.Cookie(names.Session); err == nil {
+		prevTok = sc.Value
+	}
+	started, err := s.FinishEmailLogin(r.Context(), fc.Value, req.Code, prevTok)
+	if err != nil {
+		if errors.Is(err, ErrCodeExpired) {
+			s.clearCookie(w, names.EmailLogin)
+		}
+		s.writeAuthError(w, err)
+		return
+	}
+	s.clearCookie(w, names.EmailLogin)
+	if started.DBSCRegistrationHeader != "" {
+		w.Header().Set("Secure-Session-Registration", started.DBSCRegistrationHeader)
+	}
+	s.setCookie(w, names.Session, started.CookieToken, started.Session.ExpiresAt)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user": started.User,
+		"csrf": started.Session.CSRFToken,
+	})
+}
+
+func (s *Service) handlePasskeyLoginOptions(w http.ResponseWriter, _ *http.Request) {
+	opts, cookie, err := s.BeginPasskeyLogin()
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.cfg.CookieNames().Passkey, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	writeJSON(w, http.StatusOK, opts)
+}
+
+func (s *Service) handlePasskeyLogin(w http.ResponseWriter, r *http.Request) {
+	names := s.cfg.CookieNames()
+	pc, err := r.Cookie(names.Passkey)
+	s.clearCookie(w, names.Passkey)
+	if err != nil || pc.Value == "" {
+		writeError(w, http.StatusBadRequest, "Sign-in attempt expired.")
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Failed to read request body.")
+		return
+	}
+	prevTok := ""
+	if sc, err := r.Cookie(names.Session); err == nil {
+		prevTok = sc.Value
+	}
+	started, err := s.FinishPasskeyLogin(r.Context(), pc.Value, body, prevTok)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	if started.DBSCRegistrationHeader != "" {
+		w.Header().Set("Secure-Session-Registration", started.DBSCRegistrationHeader)
+	}
+	s.setCookie(w, names.Session, started.CookieToken, started.Session.ExpiresAt)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user": started.User,
+		"csrf": started.Session.CSRFToken,
+	})
+}
+
+func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	_ = s.RevokeSession(r.Context(), a.Session)
+	s.clearCookie(w, s.cfg.CookieNames().Session)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handleAccount(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	passkeys, err := s.ListPasskeys(r.Context(), a.User)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	if passkeys == nil {
+		passkeys = []*PasskeyRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":         a.User,
+		"csrf":         a.Session.CSRFToken,
+		"device_bound": a.Session.DeviceBound(),
+		"passkeys":     passkeys,
+	})
+}
+
+func (s *Service) handlePasskeyRegisterOptions(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	opts, cookie, err := s.BeginPasskeyRegister(r.Context(), a.User)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.cfg.CookieNames().Passkey, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	writeJSON(w, http.StatusOK, opts)
+}
+
+func (s *Service) handlePasskeyRegister(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	names := s.cfg.CookieNames()
+	pc, err := r.Cookie(names.Passkey)
+	s.clearCookie(w, names.Passkey)
+	if err != nil || pc.Value == "" {
+		writeError(w, http.StatusBadRequest, "Registration attempt expired.")
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Failed to read request body.")
+		return
+	}
+	rec, newTok, rotated, err := s.FinishPasskeyRegister(r.Context(), a.Session, a.User, pc.Value, r.URL.Query().Get("name"), body)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, names.Session, newTok, rotated.ExpiresAt)
+	w.Header().Set(csrfHeader, rotated.CSRFToken)
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Service) handleDeletePasskey(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid passkey ID.")
+		return
+	}
+	if err := s.DeletePasskey(r.Context(), a.User, id); err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handleStepUpOptions(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	opts, cookie, err := s.BeginStepUp(r.Context(), a.User)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.cfg.CookieNames().StepUp, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	writeJSON(w, http.StatusOK, opts)
+}
+
+func (s *Service) handleStepUp(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	names := s.cfg.CookieNames()
+	sc, err := r.Cookie(names.StepUp)
+	s.clearCookie(w, names.StepUp)
+	if err != nil || sc.Value == "" {
+		writeError(w, http.StatusBadRequest, "Step-up attempt expired.")
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Failed to read request body.")
+		return
+	}
+	res, err := s.FinishStepUp(r.Context(), a.Session, a.User, sc.Value, body)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, names.Session, res.CookieToken, res.Session.ExpiresAt)
+	w.Header().Set(csrfHeader, res.Session.CSRFToken)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"step_up_token": res.StepUpToken,
+		"csrf":          res.Session.CSRFToken,
+	})
+}
+
+func (s *Service) handleDBSCRegister(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	names := s.cfg.CookieNames()
+	c, err := r.Cookie(names.Session)
+	if err != nil || c.Value == "" {
+		writeJSON(w, http.StatusUnauthorized, TerminateDBSCInstructions())
+		return
+	}
+	newToken, sess, inst, err := s.DBSCRegister(r.Context(), c.Value, r.Header.Get("Secure-Session-Response"))
+	if err != nil {
+		s.clearCookie(w, names.Session)
+		writeJSON(w, http.StatusUnauthorized, inst)
+		return
+	}
+	s.setCookie(w, names.Session, newToken, sess.ExpiresAt)
+	writeJSON(w, http.StatusOK, inst)
+}
+
+func (s *Service) handleDBSCRefresh(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	names := s.cfg.CookieNames()
+	outcome := s.DBSCRefresh(r.Context(), r.Header.Get("Sec-Secure-Session-Id"), r.Header.Get("Secure-Session-Response"))
+	switch outcome.Kind {
+	case DBSCRefreshChallenge:
+		w.Header().Set("Secure-Session-Challenge", outcome.ChallengeHeader)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusForbidden)
+	case DBSCRefreshRefreshed:
+		s.setCookie(w, names.Session, outcome.CookieToken, outcome.Session.ExpiresAt)
+		writeJSON(w, http.StatusOK, outcome.Instructions)
+	default:
+		s.clearCookie(w, names.Session)
+		writeJSON(w, http.StatusUnauthorized, outcome.Instructions)
+	}
+}
