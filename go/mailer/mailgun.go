@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	authgate "github.com/jgermade/authgate/go"
+	passgate "github.com/jgermade/passgate/go"
 )
 
 // MailgunRegion selects the Mailgun API endpoint region.
@@ -84,11 +84,11 @@ func NewMailgun(cfg MailgunConfig) (*MailgunMailer, error) {
 // Endpoint returns the resolved Mailgun Messages API URL.
 func (m *MailgunMailer) Endpoint() string { return m.endpoint }
 
-func (m *MailgunMailer) SendCode(ctx context.Context, msg authgate.EmailCode) error {
+func (m *MailgunMailer) SendCode(ctx context.Context, msg passgate.EmailCode) error {
 	if err := validateHeaderValue("to", msg.To); err != nil {
 		return err
 	}
-	rendered := authgate.RenderCodeEmail(m.appName, msg)
+	rendered := passgate.RenderCodeEmail(m.appName, msg)
 	form := url.Values{
 		"from":    {m.from},
 		"to":      {msg.To},
@@ -114,4 +114,4 @@ func (m *MailgunMailer) SendCode(ctx context.Context, msg authgate.EmailCode) er
 	return nil
 }
 
-var _ authgate.Mailer = (*MailgunMailer)(nil)
+var _ passgate.Mailer = (*MailgunMailer)(nil)

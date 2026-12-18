@@ -1,4 +1,4 @@
-package authgate
+package passgate
 
 import (
 	"fmt"
@@ -18,7 +18,7 @@ const (
 	DBSCRotationGrace = 30 * time.Second
 )
 
-// Config configures an authgate Service.
+// Config configures an passgate Service.
 type Config struct {
 	// PublicURL is the bare public origin where auth endpoints are hosted,
 	// e.g. "https://app.example.com".
@@ -29,7 +29,7 @@ type Config struct {
 	RPID string
 	// Secret (at least 32 bytes) signs short-lived flow and ceremony cookies (HMAC-SHA256).
 	Secret []byte
-	// CookieBaseName is the base cookie name (default "authgate"). Over HTTPS,
+	// CookieBaseName is the base cookie name (default "passgate"). Over HTTPS,
 	// "__Host-" is prepended automatically.
 	CookieBaseName string
 
@@ -64,7 +64,7 @@ type Config struct {
 	parsedURL *url.URL
 }
 
-// CookieNames holds the resolved names for all authgate cookies.
+// CookieNames holds the resolved names for all passgate cookies.
 type CookieNames struct {
 	Session    string
 	EmailLogin string
@@ -78,7 +78,7 @@ func DefaultConfig(publicURL, rpName string, secret []byte) Config {
 		PublicURL:          publicURL,
 		RPName:             rpName,
 		Secret:             append([]byte(nil), secret...),
-		CookieBaseName:     "authgate",
+		CookieBaseName:     "passgate",
 		SessionCookieTTL:   10 * time.Minute,
 		SessionIdleTTL:     time.Hour,
 		SessionMaxTTL:      12 * time.Hour,
@@ -93,7 +93,7 @@ func DefaultConfig(publicURL, rpName string, secret []byte) Config {
 
 func (c *Config) applyDefaults() {
 	if c.CookieBaseName == "" {
-		c.CookieBaseName = "authgate"
+		c.CookieBaseName = "passgate"
 	}
 	if c.SessionCookieTTL == 0 {
 		c.SessionCookieTTL = 10 * time.Minute
@@ -123,7 +123,7 @@ func (c *Config) applyDefaults() {
 		c.DBSCRefreshPath = "/auth/dbsc/refresh"
 	}
 	if c.RPName == "" {
-		c.RPName = "authgate"
+		c.RPName = "passgate"
 	}
 }
 
@@ -203,7 +203,7 @@ func (c Config) EffectiveRPID() string {
 func (c Config) CookieNames() CookieNames {
 	base := c.CookieBaseName
 	if base == "" {
-		base = "authgate"
+		base = "passgate"
 	}
 	prefix := ""
 	if c.Secure() {

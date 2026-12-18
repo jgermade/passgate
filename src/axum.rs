@@ -16,7 +16,7 @@ use crate::crypto::ct_eq;
 use crate::dbsc::DbscInstructions;
 use crate::email::Mailer;
 use crate::error::AuthError;
-use crate::service::{AuthGate, DbscRefreshOutcome};
+use crate::service::{DbscRefreshOutcome, PassGate};
 use crate::stepup::STEP_UP_HEADER;
 use crate::store::{AuthStore, PasskeyRecord, Session, User};
 
@@ -157,7 +157,7 @@ fn check_same_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
 
 /// Build an Axum [`Router`] exposing all Email+OTP, WebAuthn passkey, step-up,
 /// and DBSC endpoints.
-pub fn router<S, M>(auth: Arc<AuthGate<S, M>>) -> Router
+pub fn router<S, M>(auth: Arc<PassGate<S, M>>) -> Router
 where
     S: AuthStore + 'static,
     M: Mailer + 'static,
@@ -224,7 +224,7 @@ where
 
 /// Middleware enforcing same-origin (`Origin` or `Referer`) on unauthenticated POST/DELETE endpoints.
 pub async fn require_same_origin<S, M>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     req: Request,
     next: Next,
 ) -> Response
@@ -241,7 +241,7 @@ where
 /// Middleware authenticating the short-lived session cookie, enforcing `Origin` + `X-CSRF-Token`
 /// on state-changing methods, and inserting [`Authenticated`] into request extensions.
 pub async fn require_user<S, M>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     mut req: Request,
     next: Next,
 ) -> Response
@@ -301,7 +301,7 @@ where
 ///
 /// Must be layered inside [`require_user`]. Mount this on your application's own sensitive routes.
 pub async fn require_step_up<S, M>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     req: Request,
     next: Next,
 ) -> Response
@@ -331,7 +331,7 @@ struct EmailLoginReq {
 }
 
 async fn handle_email_login<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<EmailLoginReq>,
 ) -> Response {
@@ -363,7 +363,7 @@ async fn handle_email_login<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_email_cancel<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
 ) -> Response {
     let names = auth.config().cookie_names();
     let mut resp = StatusCode::NO_CONTENT.into_response();
@@ -380,7 +380,7 @@ struct CodeLoginReq {
 }
 
 async fn handle_code_login<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
 ) -> Response {
@@ -436,7 +436,7 @@ async fn handle_code_login<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
 ) -> Response {
     match auth.begin_passkey_login() {
         Ok((options, ceremony_cookie)) => {
@@ -458,7 +458,7 @@ async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_passkey_login<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(cred): Json<PublicKeyCredential>,
 ) -> Response {
@@ -507,7 +507,7 @@ async fn handle_passkey_login<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_logout<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
     let _ = auth.revoke_session(&authed.session).await;
@@ -540,7 +540,7 @@ impl From<PasskeyRecord> for PasskeyView {
 }
 
 async fn handle_account<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
     match auth.list_passkeys(&authed.user).await {
@@ -561,7 +561,7 @@ async fn handle_account<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_passkey_register_options<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
     match auth.begin_passkey_register(&authed.user).await {
@@ -590,7 +590,7 @@ struct PasskeyNameQuery {
 }
 
 async fn handle_passkey_register<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Query(q): Query<PasskeyNameQuery>,
     headers: HeaderMap,
@@ -633,7 +633,7 @@ async fn handle_passkey_register<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Path(id): Path<i64>,
 ) -> Response {
@@ -644,7 +644,7 @@ async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_step_up_options<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
     match auth.begin_step_up(&authed.user).await {
@@ -667,7 +667,7 @@ async fn handle_step_up_options<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_step_up<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     headers: HeaderMap,
     Json(cred): Json<PublicKeyCredential>,
@@ -714,7 +714,7 @@ async fn handle_step_up<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {
     let names = auth.config().cookie_names();
@@ -757,7 +757,7 @@ async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
 }
 
 async fn handle_dbsc_refresh<S: AuthStore, M: Mailer>(
-    State(auth): State<Arc<AuthGate<S, M>>>,
+    State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {
     let names = auth.config().cookie_names();

@@ -8,7 +8,7 @@ pub const MIN_SESSION_COOKIE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Maximum allowed short-lived session cookie lifetime (10 minutes).
 pub const MAX_SESSION_COOKIE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// Configuration for [`crate::AuthGate`].
+/// Configuration for [`crate::PassGate`].
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
     /// Bare public origin where auth endpoints are hosted, e.g. `https://app.example.com`.
@@ -19,7 +19,7 @@ pub struct AuthConfig {
     pub rp_id: Option<String>,
     /// Secret key (at least 32 bytes) used to sign short-lived flow cookies (HMAC-SHA256).
     pub secret: Vec<u8>,
-    /// Base cookie name (default `"authgate"`). Over HTTPS, `__Host-` is prepended automatically.
+    /// Base cookie name (default `"passgate"`). Over HTTPS, `__Host-` is prepended automatically.
     pub cookie_base_name: String,
     /// Short-lived session cookie TTL (`5m` to `10m`; default `10m`).
     pub session_cookie_ttl: Duration,
@@ -48,7 +48,7 @@ pub struct AuthConfig {
     pub dbsc_refresh_path: String,
 }
 
-/// Resolved cookie names for all `authgate` cookies.
+/// Resolved cookie names for all `passgate` cookies.
 #[derive(Debug, Clone)]
 pub struct CookieNames {
     pub session: String,
@@ -67,7 +67,7 @@ impl AuthConfig {
             rp_name: rp_name.into(),
             rp_id: None,
             secret,
-            cookie_base_name: "authgate".to_string(),
+            cookie_base_name: "passgate".to_string(),
             session_cookie_ttl: Duration::from_secs(10 * 60),
             session_idle_ttl: Duration::from_secs(60 * 60),
             session_max_ttl: Duration::from_secs(12 * 60 * 60),

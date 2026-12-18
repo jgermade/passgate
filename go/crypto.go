@@ -1,4 +1,4 @@
-package authgate
+package passgate
 
 import (
 	"crypto/hmac"
@@ -19,7 +19,7 @@ import (
 func RandomToken(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
-		panic("authgate: crypto/rand failed: " + err.Error())
+		panic("passgate: crypto/rand failed: " + err.Error())
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
@@ -32,7 +32,7 @@ func HashToken(token string) [32]byte {
 func sixDigits() string {
 	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
 	if err != nil {
-		panic("authgate: crypto/rand failed: " + err.Error())
+		panic("passgate: crypto/rand failed: " + err.Error())
 	}
 	return fmt.Sprintf("%06d", n.Int64())
 }
@@ -54,7 +54,7 @@ type signedEnvelope struct {
 func (s signer) sign(purpose string, body any, now time.Time, ttl time.Duration) string {
 	rawBody, err := json.Marshal(body)
 	if err != nil {
-		panic("authgate: marshal envelope body: " + err.Error())
+		panic("passgate: marshal envelope body: " + err.Error())
 	}
 	env, err := json.Marshal(signedEnvelope{
 		Purpose: purpose,
@@ -62,7 +62,7 @@ func (s signer) sign(purpose string, body any, now time.Time, ttl time.Duration)
 		Body:    rawBody,
 	})
 	if err != nil {
-		panic("authgate: marshal envelope: " + err.Error())
+		panic("passgate: marshal envelope: " + err.Error())
 	}
 	payload := base64.RawURLEncoding.EncodeToString(env)
 	mac := s.mac(payload)

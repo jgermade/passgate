@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	authgate "github.com/jgermade/authgate/go"
-	"github.com/jgermade/authgate/go/mailer"
+	passgate "github.com/jgermade/passgate/go"
+	"github.com/jgermade/passgate/go/mailer"
 )
 
 func TestSendmailMailerPipesRFC5322AndBlocksCRLF(t *testing.T) {
@@ -26,14 +26,14 @@ func TestSendmailMailerPipesRFC5322AndBlocksCRLF(t *testing.T) {
 	}
 
 	m, err := mailer.NewSendmail(mailer.SendmailConfig{
-		From:    "AuthGate <no-reply@example.com>",
-		AppName: "AuthGate",
+		From:    "PassGate <no-reply@example.com>",
+		AppName: "PassGate",
 		Binary:  script,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.SendCode(context.Background(), authgate.EmailCode{
+	if err := m.SendCode(context.Background(), passgate.EmailCode{
 		To:   "alice@example.com",
 		Code: "654321",
 		TTL:  10 * time.Minute,
@@ -50,7 +50,7 @@ func TestSendmailMailerPipesRFC5322AndBlocksCRLF(t *testing.T) {
 	}
 
 	// Reject CRLF header injection.
-	if err := m.SendCode(context.Background(), authgate.EmailCode{
+	if err := m.SendCode(context.Background(), passgate.EmailCode{
 		To:   "evil@example.com\r\nBcc: spy@evil.org",
 		Code: "111111",
 		TTL:  10 * time.Minute,
@@ -139,8 +139,8 @@ func TestSMTPMailerSendsToLocalRelayAndDefaultsPorts(t *testing.T) {
 	}
 
 	m, err := mailer.NewSMTP(mailer.SMTPConfig{
-		From:    "AuthGate <no-reply@example.com>",
-		AppName: "AuthGate",
+		From:    "PassGate <no-reply@example.com>",
+		AppName: "PassGate",
 		Host:    host,
 		Port:    port,
 		TLS:     mailer.SMTPTLSNone,
@@ -148,7 +148,7 @@ func TestSMTPMailerSendsToLocalRelayAndDefaultsPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.SendCode(context.Background(), authgate.EmailCode{
+	if err := m.SendCode(context.Background(), passgate.EmailCode{
 		To:   "bob@example.com",
 		Code: "987654",
 		TTL:  10 * time.Minute,
@@ -202,7 +202,7 @@ func TestMailgunMailerUSAndEUAndConfigFactory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := built.SendCode(context.Background(), authgate.EmailCode{
+	if err := built.SendCode(context.Background(), passgate.EmailCode{
 		To:   "carol@example.com",
 		Code: "246810",
 		TTL:  10 * time.Minute,

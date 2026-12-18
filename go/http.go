@@ -1,4 +1,4 @@
-package authgate
+package passgate
 
 import (
 	"context"
@@ -76,7 +76,7 @@ func (s *Service) writeAuthError(w http.ResponseWriter, err error) {
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		writeJSON(w, http.StatusUnauthorized, TerminateDBSCInstructions())
 	default:
-		s.log.Error("authgate internal error", "err", err)
+		s.log.Error("passgate internal error", "err", err)
 		writeError(w, http.StatusInternalServerError, "Something went wrong.")
 	}
 }
@@ -158,7 +158,7 @@ func (s *Service) RequireUser(next http.Handler) http.Handler {
 	names := s.cfg.CookieNames()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if skipped := r.Header.Get("Secure-Session-Skipped"); skipped != "" {
-			s.log.Warn("authgate: dbsc refresh skipped by browser", "reason", skipped, "path", r.URL.Path, "ip", clientIP(r))
+			s.log.Warn("passgate: dbsc refresh skipped by browser", "reason", skipped, "path", r.URL.Path, "ip", clientIP(r))
 		}
 		c, err := r.Cookie(names.Session)
 		if err != nil || c.Value == "" {

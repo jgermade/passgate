@@ -16,13 +16,13 @@ use serde_cbor::Value as Cbor;
 use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
-use authgate::{
-    AuthConfig, AuthError, AuthGate, AuthStore, Clock, DbscRefreshOutcome, MemoryMailer,
-    MemoryStore, MockClock,
+use passgate::{
+    AuthConfig, AuthError, AuthStore, Clock, DbscRefreshOutcome, MemoryMailer, MemoryStore,
+    MockClock, PassGate,
 };
 
 fn test_config(url: &str) -> AuthConfig {
-    AuthConfig::new(url, "AuthGate Test", vec![0xAB; 32]).expect("valid config")
+    AuthConfig::new(url, "PassGate Test", vec![0xAB; 32]).expect("valid config")
 }
 
 // --- DBSC device simulators (ES256 & RS256) ---
@@ -236,12 +236,12 @@ impl SoftAuthenticator {
 fn config_validation_and_host_prefix() {
     let https = test_config("https://app.example.com");
     assert!(https.secure());
-    assert_eq!(https.cookie_names().session, "__Host-authgate");
-    assert_eq!(https.cookie_names().step_up, "__Host-authgate-stepup");
+    assert_eq!(https.cookie_names().session, "__Host-passgate");
+    assert_eq!(https.cookie_names().step_up, "__Host-passgate-stepup");
 
     let http = test_config("http://localhost:8080");
     assert!(!http.secure());
-    assert_eq!(http.cookie_names().session, "authgate");
+    assert_eq!(http.cookie_names().session, "passgate");
 
     let mut bad = test_config("https://app.example.com");
     bad.session_cookie_ttl = Duration::from_secs(60);
@@ -259,7 +259,7 @@ async fn email_otp_login_and_anti_enumeration() {
     let clock = Arc::new(MockClock::now());
     let store = Arc::new(MemoryStore::new());
     let mailer = Arc::new(MemoryMailer::new());
-    let auth = AuthGate::new(
+    let auth = PassGate::new(
         test_config("https://app.example.com"),
         store,
         mailer.clone(),
@@ -314,7 +314,7 @@ async fn dbsc_es256_and_rs256_lifecycle_and_stolen_cookie_revocation() {
         let clock = Arc::new(MockClock::now());
         let store = Arc::new(MemoryStore::new());
         let mailer = Arc::new(MemoryMailer::new());
-        let auth = AuthGate::new(
+        let auth = PassGate::new(
             test_config("https://app.example.com"),
             store.clone(),
             mailer,
@@ -455,7 +455,7 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
     let clock = Arc::new(MockClock::now());
     let store = Arc::new(MemoryStore::new());
     let mailer = Arc::new(MemoryMailer::new());
-    let auth = AuthGate::new(
+    let auth = PassGate::new(
         test_config("https://app.example.com"),
         store.clone(),
         mailer,
@@ -604,7 +604,7 @@ async fn passkey_registration_login_step_up_and_rotation() {
     let store = Arc::new(MemoryStore::new());
     let mailer = Arc::new(MemoryMailer::new());
     let origin = "https://app.example.com";
-    let auth = AuthGate::new(test_config(origin), store.clone(), mailer)
+    let auth = PassGate::new(test_config(origin), store.clone(), mailer)
         .unwrap()
         .with_clock(clock.clone());
 

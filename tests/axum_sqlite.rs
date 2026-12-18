@@ -20,9 +20,9 @@ use serde_cbor::Value as Cbor;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
-use authgate::axum::{Authenticated, require_step_up, require_user};
-use authgate::{
-    AuthConfig, AuthGate, AuthStore, Clock, MemoryMailer, MockClock, STEP_UP_HEADER, SqliteStore,
+use passgate::axum::{Authenticated, require_step_up, require_user};
+use passgate::{
+    AuthConfig, AuthStore, Clock, MemoryMailer, MockClock, PassGate, STEP_UP_HEADER, SqliteStore,
 };
 
 const ORIGIN_URL: &str = "https://app.example.com";
@@ -220,9 +220,9 @@ async fn full_axum_sqlite_flow_dbsc_and_step_up() {
     let clock = Arc::new(MockClock::now());
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let mailer = Arc::new(MemoryMailer::new());
-    let cfg = AuthConfig::new(ORIGIN_URL, "AuthGate App", vec![0x77; 32]).unwrap();
+    let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x77; 32]).unwrap();
     let auth = Arc::new(
-        AuthGate::new(cfg, store.clone(), mailer.clone())
+        PassGate::new(cfg, store.clone(), mailer.clone())
             .unwrap()
             .with_clock(clock.clone()),
     );
@@ -236,7 +236,7 @@ async fn full_axum_sqlite_flow_dbsc_and_step_up() {
         .layer(middleware::from_fn_with_state(auth.clone(), require_user));
 
     let app = Router::new()
-        .merge(authgate::axum::router(auth.clone()))
+        .merge(passgate::axum::router(auth.clone()))
         .merge(app_sensitive);
 
     let mut jar = CookieJar::default();
@@ -257,7 +257,7 @@ async fn full_axum_sqlite_flow_dbsc_and_step_up() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     jar.absorb(resp.headers());
-    assert!(jar.get("__Host-authgate-email").is_some());
+    assert!(jar.get("__Host-passgate-email").is_some());
 
     let code = mailer.last().expect("otp sent").code;
     let resp = app
@@ -283,8 +283,8 @@ async fn full_axum_sqlite_flow_dbsc_and_step_up() {
         .collect();
     let sess_set = set_cookies
         .iter()
-        .find(|s| s.starts_with("__Host-authgate="))
-        .expect("__Host-authgate cookie");
+        .find(|s| s.starts_with("__Host-passgate="))
+        .expect("__Host-passgate cookie");
     assert!(sess_set.contains("HttpOnly"));
     assert!(sess_set.contains("Secure"));
     assert!(sess_set.contains("SameSite=Lax"));
@@ -324,7 +324,7 @@ async fn full_axum_sqlite_flow_dbsc_and_step_up() {
     let inst = read_json(resp).await;
     let dbsc_id = inst["session_identifier"].as_str().unwrap().to_string();
     assert_eq!(inst["scope"]["include_site"], false);
-    assert_eq!(inst["credentials"][0]["name"], "__Host-authgate");
+    assert_eq!(inst["credentials"][0]["name"], "__Host-passgate");
 
     // 3) Register a passkey -> rotates session cookie and X-CSRF-Token.
     let resp = app
@@ -566,7 +566,7 @@ async fn full_axum_sqlite_flow_dbsc_and_step_up() {
     // 7) Active non-DBSC browser receives refreshed Set-Cookie past 10m via SQLite.
     let user = store.user_by_email("alice@example.com").await.unwrap();
     let plain = auth.start_session(&user, None).await.unwrap();
-    let plain_cookie = format!("__Host-authgate={}", plain.cookie_token);
+    let plain_cookie = format!("__Host-passgate={}", plain.cookie_token);
     for _ in 0..3 {
         clock.advance(Duration::from_secs(6 * 60));
         let resp = app

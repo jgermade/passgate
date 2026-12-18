@@ -1,4 +1,4 @@
-# authgate
+# passgate
 
 Reusable **Rust crate** and **Go module** implementing **Email + 6-digit OTP**, **WebAuthn Passkeys**, **Device Bound Session Credentials (DBSC)**, **short-lived sessions with idle & absolute expiration**, **session ID rotation**, and **passkey step-up** for sensitive actions.
 
@@ -34,13 +34,13 @@ Reusable **Rust crate** and **Go module** implementing **Email + 6-digit OTP**, 
 ```toml
 [dependencies]
 # Default (axum + sqlite + sendmail/log mailers):
-authgate = { git = "https://github.com/jgermade/authgate" }
+passgate = { git = "https://github.com/jgermade/passgate" }
 
 # Enable SMTP (Postfix/relays) and/or Mailgun HTTP API:
-# authgate = { git = "https://github.com/jgermade/authgate", features = ["smtp", "mailgun"] }
+# passgate = { git = "https://github.com/jgermade/passgate", features = ["smtp", "mailgun"] }
 
 # Core-only without Axum or SQLite:
-# authgate = { git = "https://github.com/jgermade/authgate", default-features = false }
+# passgate = { git = "https://github.com/jgermade/passgate", default-features = false }
 ```
 
 ### Email providers (`MailerConfig`)
@@ -49,7 +49,7 @@ Pick any provider in code or deserialize `MailerConfig` from YAML/TOML/JSON (usi
 
 ```rust
 use std::sync::Arc;
-use authgate::{EmailTemplate, MailerConfig};
+use passgate::{EmailTemplate, MailerConfig};
 
 let template = EmailTemplate::new("My App", Some("https://app.example.com".into()));
 
@@ -73,8 +73,8 @@ let mailer = Arc::new(sendmail_cfg.build(template)?);
 ```rust
 use std::sync::Arc;
 use axum::{Extension, Json, Router, middleware, routing::post};
-use authgate::{AuthConfig, AuthGate, EmailCode, Mailer, Result, SqliteStore};
-use authgate::axum::{Authenticated, require_step_up, require_user};
+use passgate::{AuthConfig, PassGate, EmailCode, Mailer, Result, SqliteStore};
+use passgate::axum::{Authenticated, require_step_up, require_user};
 
 struct MyMailer;
 
@@ -91,7 +91,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let secret = vec![0x42u8; 32]; // Load a stable 32+ byte secret from env/disk in production
     let cfg = AuthConfig::new("https://app.example.com", "My App", secret)?;
     let store = Arc::new(SqliteStore::open("auth.db")?);
-    let auth = Arc::new(AuthGate::new(cfg, store, Arc::new(MyMailer))?);
+    let auth = Arc::new(PassGate::new(cfg, store, Arc::new(MyMailer))?);
 
     // Protect your own sensitive routes with require_user + require_step_up:
     let sensitive_app_routes = Router::new()
@@ -100,7 +100,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .layer(middleware::from_fn_with_state(auth.clone(), require_user));
 
     let app = Router::new()
-        .merge(authgate::axum::router(auth.clone()))
+        .merge(passgate::axum::router(auth.clone()))
         .merge(sensitive_app_routes);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
@@ -121,16 +121,16 @@ The Go implementation mirrors the Rust crate's security model, endpoints, and SQ
 
 ### Packages
 
-- `github.com/jgermade/authgate/go` (`package authgate`) — core `Service`, `Config`, `Store` interface + `MemoryStore`, `Mailer` interface + `LogMailer`/`MemoryMailer`, DBSC, WebAuthn passkeys, step-up, and `net/http` handlers & middleware (`Handler`, `RequireUser`, `RequireStepUp`, `RequireSameOrigin`, `CurrentAuth`).
-- `github.com/jgermade/authgate/go/sqlite` (`package sqlite`) — pure-Go SQLite `Store` backed by `modernc.org/sqlite` with automatic migrations and WAL mode.
-- `github.com/jgermade/authgate/go/mailer` (`package mailer`) — built-in `Sendmail` (Postfix), `SMTP` (`starttls`/`tls`/`none`), and `Mailgun` (US/EU) mailers plus config-driven `mailer.Config.Build()`.
+- `github.com/jgermade/passgate/go` (`package passgate`) — core `Service`, `Config`, `Store` interface + `MemoryStore`, `Mailer` interface + `LogMailer`/`MemoryMailer`, DBSC, WebAuthn passkeys, step-up, and `net/http` handlers & middleware (`Handler`, `RequireUser`, `RequireStepUp`, `RequireSameOrigin`, `CurrentAuth`).
+- `github.com/jgermade/passgate/go/sqlite` (`package sqlite`) — pure-Go SQLite `Store` backed by `modernc.org/sqlite` with automatic migrations and WAL mode.
+- `github.com/jgermade/passgate/go/mailer` (`package mailer`) — built-in `Sendmail` (Postfix), `SMTP` (`starttls`/`tls`/`none`), and `Mailgun` (US/EU) mailers plus config-driven `mailer.Config.Build()`.
 
 ### Installation
 
 ```bash
-go get github.com/jgermade/authgate/go
-go get github.com/jgermade/authgate/go/sqlite
-go get github.com/jgermade/authgate/go/mailer
+go get github.com/jgermade/passgate/go
+go get github.com/jgermade/passgate/go/sqlite
+go get github.com/jgermade/passgate/go/mailer
 ```
 
 ### Quickstart with `net/http` + SQLite + Mailer
@@ -144,14 +144,14 @@ import (
 	"log"
 	"net/http"
 
-	authgate "github.com/jgermade/authgate/go"
-	"github.com/jgermade/authgate/go/mailer"
-	"github.com/jgermade/authgate/go/sqlite"
+	passgate "github.com/jgermade/passgate/go"
+	"github.com/jgermade/passgate/go/mailer"
+	"github.com/jgermade/passgate/go/sqlite"
 )
 
 func main() {
 	secret := bytes.Repeat([]byte{0x42}, 32) // Load a stable 32+ byte secret from env/disk in production
-	cfg := authgate.DefaultConfig("https://app.example.com", "My App", secret)
+	cfg := passgate.DefaultConfig("https://app.example.com", "My App", secret)
 
 	store, err := sqlite.Open("auth.db")
 	if err != nil {
@@ -169,7 +169,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	svc, err := authgate.New(cfg, store, m)
+	svc, err := passgate.New(cfg, store, m)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func main() {
 
 	// Protect sensitive application endpoints with RequireUser + RequireStepUp:
 	addSSHKey := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authed := authgate.CurrentAuth(r)
+		authed := passgate.CurrentAuth(r)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":   true,
@@ -196,7 +196,7 @@ func main() {
 
 ## HTTP Endpoints
 
-Both `authgate::axum::router` (Rust) and `(*authgate.Service).Handler()` (Go) expose the exact same contract:
+Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` (Go) expose the exact same contract:
 
 | Method & Path | Auth | Purpose |
 | --- | --- | --- |
@@ -217,12 +217,12 @@ Both `authgate::axum::router` (Rust) and `(*authgate.Service).Handler()` (Go) ex
 
 ## Security model and limitations
 
-**What `authgate` protects against:**
+**What `passgate` protects against:**
 - **Stolen cookies replayed from another device:** with DBSC, a copied session cookie stops working after `session_cookie_ttl` (5–10 min) and cannot be refreshed without the non-exportable device private key; any forged proof immediately revokes the session (`401`) and deletes its public key.
 - **Persistence during the short cookie window:** sensitive endpoints protected with `require_step_up` / `RequireStepUp` demand a recent (`2m`), single-use, user-verified passkey assertion even if the short cookie is valid.
 - **Session fixation & CSRF:** only SHA-256 hashes of tokens are stored; cookies use `__Host-`, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, and `Max-Age`; state changes check both `Origin` and constant-time `X-CSRF-Token`; session IDs rotate on re-login, passkey enrollment, and step-up.
 
-**What `authgate` does not protect against:**
+**What `passgate` does not protect against:**
 - **Browser support for DBSC:** currently implemented in Chromium-based browsers (Chrome/Edge with TPM or Secure Enclave). Firefox and Safari fall back to short cookies that slide during active use within the idle (`1h`) and absolute (`12h`) ceilings, without hardware key binding.
 - **Residual short-cookie window:** read-only endpoints that do not require step-up remain accessible with a stolen cookie until the 5–10 min cookie expires or the session is revoked.
 - **Active malware on the same device/browser:** DBSC stops cookie export to another machine, not malware running live inside the user's browser that asks the local TPM to sign challenges.

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use authgate::{
-    AuthConfig, AuthGate, EmailCode, EmailTemplate, Mailer, MailerConfig, MemoryStore,
+use passgate::{
+    AuthConfig, EmailCode, EmailTemplate, Mailer, MailerConfig, MemoryStore, PassGate,
     SendmailMailer,
 };
 
@@ -44,7 +44,7 @@ async fn sendmail_mailer_pipes_rfc5322_message_and_blocks_header_injection() {
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let tpl = EmailTemplate::new("AuthGate", Some("https://app.example.com".into()));
+    let tpl = EmailTemplate::new("PassGate", Some("https://app.example.com".into()));
     // Header injection in `from` is rejected at construction time.
     assert!(
         SendmailMailer::new(
@@ -57,7 +57,7 @@ async fn sendmail_mailer_pipes_rfc5322_message_and_blocks_header_injection() {
 
     let cfg: MailerConfig = serde_json::from_value(serde_json::json!({
         "type": "sendmail",
-        "from": "AuthGate <no-reply@example.com>",
+        "from": "PassGate <no-reply@example.com>",
         "path": script_path,
     }))
     .unwrap();
@@ -75,9 +75,9 @@ async fn sendmail_mailer_pipes_rfc5322_message_and_blocks_header_injection() {
             .is_err()
     );
 
-    // Valid send works through AuthGate with Box<dyn Mailer>.
-    let auth_cfg = AuthConfig::new("https://app.example.com", "AuthGate", vec![0x11; 32]).unwrap();
-    let auth = AuthGate::new(auth_cfg, Arc::new(MemoryStore::new()), Arc::new(mailer)).unwrap();
+    // Valid send works through PassGate with Box<dyn Mailer>.
+    let auth_cfg = AuthConfig::new("https://app.example.com", "PassGate", vec![0x11; 32]).unwrap();
+    let auth = PassGate::new(auth_cfg, Arc::new(MemoryStore::new()), Arc::new(mailer)).unwrap();
     auth.start_email_login("alice@example.com", "127.0.0.1")
         .await
         .unwrap();
@@ -85,7 +85,7 @@ async fn sendmail_mailer_pipes_rfc5322_message_and_blocks_header_injection() {
     let args = std::fs::read_to_string(&args_file).unwrap();
     assert_eq!(args.trim(), "-t -i");
     let eml = std::fs::read_to_string(&out_file).unwrap();
-    assert!(eml.contains("From: AuthGate <no-reply@example.com>\r\n"));
+    assert!(eml.contains("From: PassGate <no-reply@example.com>\r\n"));
     assert!(eml.contains("To: alice@example.com\r\n"));
     assert!(eml.contains("Content-Type: multipart/alternative;"));
     assert!(eml.contains("Content-Type: text/plain; charset=utf-8"));
@@ -109,7 +109,7 @@ async fn log_mailer_builds_from_config() {
 #[cfg(feature = "smtp")]
 #[tokio::test]
 async fn smtp_mailer_sends_to_local_postfix_relay_and_defaults_ports() {
-    use authgate::{SmtpConfig, SmtpMailer, SmtpTls};
+    use passgate::{SmtpConfig, SmtpMailer, SmtpTls};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -214,12 +214,12 @@ async fn smtp_mailer_sends_to_local_postfix_relay_and_defaults_ports() {
         "host": "127.0.0.1",
         "port": port,
         "tls": "none",
-        "from": "AuthGate <no-reply@example.com>"
+        "from": "PassGate <no-reply@example.com>"
     }))
     .unwrap();
     let mailer = cfg
         .build(EmailTemplate::new(
-            "AuthGate",
+            "PassGate",
             Some("https://app.example.com".into()),
         ))
         .unwrap();
@@ -242,9 +242,9 @@ async fn smtp_mailer_sends_to_local_postfix_relay_and_defaults_ports() {
 #[cfg(feature = "mailgun")]
 #[tokio::test]
 async fn mailgun_mailer_supports_us_eu_and_sends_authenticated_form_request() {
-    use authgate::{MailgunConfig, MailgunMailer, MailgunRegion};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
+    use passgate::{MailgunConfig, MailgunMailer, MailgunRegion};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -305,14 +305,14 @@ async fn mailgun_mailer_supports_us_eu_and_sends_authenticated_form_request() {
         "type": "mailgun",
         "domain": "mg.example.com",
         "api_key": "key-secret123",
-        "from": "AuthGate <no-reply@mg.example.com>",
+        "from": "PassGate <no-reply@mg.example.com>",
         "region": "eu",
         "base_url": format!("http://{addr}")
     }))
     .unwrap();
     let mailer = cfg
         .build(EmailTemplate::new(
-            "AuthGate",
+            "PassGate",
             Some("https://app.example.com".into()),
         ))
         .unwrap();

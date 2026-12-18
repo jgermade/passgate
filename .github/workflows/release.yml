@@ -100,7 +100,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
-          pattern: authgate-*
+          pattern: passgate-*
           path: dist
           merge-multiple: true
       - uses: actions/attest-build-provenance@v2

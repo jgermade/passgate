@@ -1,4 +1,4 @@
-package authgate
+package passgate
 
 import (
 	"context"
@@ -19,7 +19,7 @@ type EmailCode struct {
 }
 
 // Mailer delivers one-time sign-in codes. Built-in implementations include
-// MemoryMailer, LogMailer, and the providers in github.com/jgermade/authgate/go/mailer
+// MemoryMailer, LogMailer, and the providers in github.com/jgermade/passgate/go/mailer
 // (Sendmail/Postfix, SMTP, Mailgun).
 type Mailer interface {
 	SendCode(ctx context.Context, msg EmailCode) error
@@ -35,7 +35,7 @@ type RenderedEmail struct {
 // RenderCodeEmail produces clean plain-text and HTML bodies for an OTP sign-in email.
 func RenderCodeEmail(appName string, msg EmailCode) RenderedEmail {
 	if strings.TrimSpace(appName) == "" {
-		appName = "authgate"
+		appName = "passgate"
 	}
 	mins := max(int(msg.TTL.Round(time.Minute)/time.Minute), 1)
 	subject := fmt.Sprintf("Your %s sign-in code: %s", appName, msg.Code)
@@ -114,7 +114,7 @@ func (l LogMailer) SendCode(_ context.Context, msg EmailCode) error {
 	if log == nil {
 		log = slog.Default()
 	}
-	log.Info("authgate sign-in code (log-only mailer)", "to", msg.To, "code", msg.Code, "ttl", msg.TTL.String())
+	log.Info("passgate sign-in code (log-only mailer)", "to", msg.To, "code", msg.Code, "ttl", msg.TTL.String())
 	return nil
 }
 

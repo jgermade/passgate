@@ -1,4 +1,4 @@
-// Package sqlite provides a pure-Go SQLite implementation of authgate.Store
+// Package sqlite provides a pure-Go SQLite implementation of passgate.Store
 // backed by modernc.org/sqlite (no CGO required).
 package sqlite
 
@@ -14,10 +14,10 @@ import (
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
-	authgate "github.com/jgermade/authgate/go"
+	passgate "github.com/jgermade/passgate/go"
 )
 
-// Store is a SQLite-backed authgate.Store with automatic migrations, WAL mode,
+// Store is a SQLite-backed passgate.Store with automatic migrations, WAL mode,
 // and foreign-key cascades (deleting a session or user atomically removes any
 // bound DBSC public key).
 type Store struct {
@@ -134,7 +134,7 @@ func isUniqueViolation(err error) bool {
 
 func mapNotFound(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
-		return authgate.ErrNotFound
+		return passgate.ErrNotFound
 	}
 	return err
 }
@@ -156,15 +156,15 @@ func clampTime(t, limit time.Time) time.Time {
 func newWebAuthnID() []byte {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		panic("authgate/sqlite: crypto/rand failed: " + err.Error())
+		panic("passgate/sqlite: crypto/rand failed: " + err.Error())
 	}
 	return b
 }
 
 type scanner interface{ Scan(dest ...any) error }
 
-func scanUser(row scanner) (*authgate.User, error) {
-	var u authgate.User
+func scanUser(row scanner) (*passgate.User, error) {
+	var u passgate.User
 	var created, lastLogin int64
 	if err := row.Scan(&u.ID, &u.Email, &u.WebAuthnID, &u.Disabled, &created, &lastLogin); err != nil {
 		return nil, mapNotFound(err)
@@ -179,9 +179,9 @@ const sessionUserSelect = `
 	       u.id, u.email, u.webauthn_id, u.disabled, u.created_at, u.last_login_at
 	FROM sessions s JOIN users u ON u.id = s.user_id `
 
-func scanSessionUser(row scanner) (*authgate.Session, *authgate.User, error) {
-	var sess authgate.Session
-	var u authgate.User
+func scanSessionUser(row scanner) (*passgate.Session, *passgate.User, error) {
+	var sess passgate.Session
+	var u passgate.User
 	var sCreated, sExp, sIdle, sAbs, uCreated, uLogin int64
 	var dbscID sql.NullString
 	if err := row.Scan(
@@ -202,11 +202,11 @@ func scanSessionUser(row scanner) (*authgate.Session, *authgate.User, error) {
 	return &sess, &u, nil
 }
 
-func (s *Store) EnsureUser(ctx context.Context, rawEmail string, now time.Time) (*authgate.User, error) {
-	email := authgate.NormalizeEmail(rawEmail)
+func (s *Store) EnsureUser(ctx context.Context, rawEmail string, now time.Time) (*passgate.User, error) {
+	email := passgate.NormalizeEmail(rawEmail)
 	if u, err := s.UserByEmail(ctx, email); err == nil {
 		return u, nil
-	} else if !errors.Is(err, authgate.ErrNotFound) {
+	} else if !errors.Is(err, passgate.ErrNotFound) {
 		return nil, err
 	}
 	u, err := scanUser(s.db.QueryRowContext(ctx, `
@@ -219,18 +219,18 @@ func (s *Store) EnsureUser(ctx context.Context, rawEmail string, now time.Time) 
 	return u, err
 }
 
-func (s *Store) UserByID(ctx context.Context, id int64) (*authgate.User, error) {
+func (s *Store) UserByID(ctx context.Context, id int64) (*passgate.User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
 		`SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE id = ?`, id))
 }
 
-func (s *Store) UserByEmail(ctx context.Context, rawEmail string) (*authgate.User, error) {
+func (s *Store) UserByEmail(ctx context.Context, rawEmail string) (*passgate.User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
 		`SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE email = ?`,
-		authgate.NormalizeEmail(rawEmail)))
+		passgate.NormalizeEmail(rawEmail)))
 }
 
-func (s *Store) UserByWebAuthnID(ctx context.Context, webAuthnID []byte) (*authgate.User, error) {
+func (s *Store) UserByWebAuthnID(ctx context.Context, webAuthnID []byte) (*passgate.User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
 		`SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE webauthn_id = ?`, webAuthnID))
 }
@@ -246,7 +246,7 @@ func (s *Store) SetUserDisabled(ctx context.Context, userID int64, disabled bool
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return authgate.ErrNotFound
+		return passgate.ErrNotFound
 	}
 	if disabled {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
@@ -262,14 +262,14 @@ func (s *Store) DeleteUser(ctx context.Context, userID int64) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return authgate.ErrNotFound
+		return passgate.ErrNotFound
 	}
 	return nil
 }
 
-func (s *Store) AddPasskey(ctx context.Context, userID int64, name string, credentialID, credentialJSON []byte, now time.Time) (*authgate.PasskeyRecord, error) {
+func (s *Store) AddPasskey(ctx context.Context, userID int64, name string, credentialID, credentialJSON []byte, now time.Time) (*passgate.PasskeyRecord, error) {
 	created := now.Truncate(time.Second)
-	rec := &authgate.PasskeyRecord{
+	rec := &passgate.PasskeyRecord{
 		UserID:         userID,
 		CredentialID:   append([]byte(nil), credentialID...),
 		Name:           name,
@@ -281,7 +281,7 @@ func (s *Store) AddPasskey(ctx context.Context, userID int64, name string, crede
 		VALUES (?, ?, ?, ?, ?) RETURNING id`,
 		userID, credentialID, name, credentialJSON, created.Unix()).Scan(&rec.ID)
 	if isUniqueViolation(err) {
-		return nil, authgate.ErrConflict
+		return nil, passgate.ErrConflict
 	}
 	if err != nil {
 		return nil, err
@@ -289,7 +289,7 @@ func (s *Store) AddPasskey(ctx context.Context, userID int64, name string, crede
 	return rec, nil
 }
 
-func (s *Store) PasskeysByUser(ctx context.Context, userID int64) ([]*authgate.PasskeyRecord, error) {
+func (s *Store) PasskeysByUser(ctx context.Context, userID int64) ([]*passgate.PasskeyRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, user_id, credential_id, name, credential, created_at, last_used_at
 		FROM passkeys WHERE user_id = ? ORDER BY created_at, id`, userID)
@@ -297,9 +297,9 @@ func (s *Store) PasskeysByUser(ctx context.Context, userID int64) ([]*authgate.P
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*authgate.PasskeyRecord
+	var out []*passgate.PasskeyRecord
 	for rows.Next() {
-		var p authgate.PasskeyRecord
+		var p passgate.PasskeyRecord
 		var created, used int64
 		if err := rows.Scan(&p.ID, &p.UserID, &p.CredentialID, &p.Name, &p.CredentialJSON, &created, &used); err != nil {
 			return nil, err
@@ -318,7 +318,7 @@ func (s *Store) UpdatePasskey(ctx context.Context, credentialID, credentialJSON 
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return authgate.ErrNotFound
+		return passgate.ErrNotFound
 	}
 	return nil
 }
@@ -329,23 +329,23 @@ func (s *Store) DeletePasskey(ctx context.Context, userID, passkeyID int64) erro
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return authgate.ErrNotFound
+		return passgate.ErrNotFound
 	}
 	return nil
 }
 
-func (s *Store) CreateSession(ctx context.Context, userID int64, now time.Time, cookieTTL, idleTTL, maxTTL time.Duration) (string, *authgate.Session, error) {
+func (s *Store) CreateSession(ctx context.Context, userID int64, now time.Time, cookieTTL, idleTTL, maxTTL time.Duration) (string, *passgate.Session, error) {
 	now = now.Truncate(time.Second)
 	absExp := now.Add(maxTTL)
 	idleExp := clampTime(now.Add(idleTTL), absExp)
 	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
 
-	token := authgate.RandomToken(32)
-	h := authgate.HashToken(token)
-	sess := &authgate.Session{
-		ID:                authgate.RandomToken(16),
+	token := passgate.RandomToken(32)
+	h := passgate.HashToken(token)
+	sess := &passgate.Session{
+		ID:                passgate.RandomToken(16),
 		UserID:            userID,
-		CSRFToken:         authgate.RandomToken(32),
+		CSRFToken:         passgate.RandomToken(32),
 		CreatedAt:         now,
 		ExpiresAt:         cookieExp,
 		IdleExpiresAt:     idleExp,
@@ -372,16 +372,16 @@ func (s *Store) CreateSession(ctx context.Context, userID int64, now time.Time, 
 	return token, sess, nil
 }
 
-func (s *Store) SessionByToken(ctx context.Context, token string, now time.Time) (*authgate.Session, *authgate.User, error) {
-	h := authgate.HashToken(token)
+func (s *Store) SessionByToken(ctx context.Context, token string, now time.Time) (*passgate.Session, *passgate.User, error) {
+	h := passgate.HashToken(token)
 	sess, u, err := scanSessionUser(s.db.QueryRowContext(ctx, sessionUserSelect+`WHERE s.token_hash = ?`, h[:]))
 	if err == nil {
 		if u.Disabled || !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
-			return nil, nil, authgate.ErrNotFound
+			return nil, nil, passgate.ErrNotFound
 		}
 		return sess, u, nil
 	}
-	if !errors.Is(err, authgate.ErrNotFound) {
+	if !errors.Is(err, passgate.ErrNotFound) {
 		return nil, nil, err
 	}
 	sess, u, err = scanSessionUser(s.db.QueryRowContext(ctx,
@@ -390,41 +390,41 @@ func (s *Store) SessionByToken(ctx context.Context, token string, now time.Time)
 		return nil, nil, err
 	}
 	if u.Disabled || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
-		return nil, nil, authgate.ErrNotFound
+		return nil, nil, passgate.ErrNotFound
 	}
 	sess.PrevTokenUsed = true
 	return sess, u, nil
 }
 
-func (s *Store) SessionByID(ctx context.Context, id string, now time.Time) (*authgate.Session, *authgate.User, error) {
+func (s *Store) SessionByID(ctx context.Context, id string, now time.Time) (*passgate.Session, *passgate.User, error) {
 	sess, u, err := scanSessionUser(s.db.QueryRowContext(ctx, sessionUserSelect+`WHERE s.id = ?`, id))
 	if err != nil {
 		return nil, nil, err
 	}
 	if u.Disabled || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
-		return nil, nil, authgate.ErrNotFound
+		return nil, nil, passgate.ErrNotFound
 	}
 	if !sess.DeviceBound() && !now.Before(sess.ExpiresAt) {
-		return nil, nil, authgate.ErrNotFound
+		return nil, nil, passgate.ErrNotFound
 	}
 	return sess, u, nil
 }
 
-func (s *Store) SessionByDBSCID(ctx context.Context, dbscID string, now time.Time) (*authgate.Session, *authgate.User, error) {
+func (s *Store) SessionByDBSCID(ctx context.Context, dbscID string, now time.Time) (*passgate.Session, *passgate.User, error) {
 	if dbscID == "" {
-		return nil, nil, authgate.ErrNotFound
+		return nil, nil, passgate.ErrNotFound
 	}
 	sess, u, err := scanSessionUser(s.db.QueryRowContext(ctx, sessionUserSelect+`WHERE s.dbsc_id = ?`, dbscID))
 	if err != nil {
 		return nil, nil, err
 	}
 	if u.Disabled || !sess.DeviceBound() || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
-		return nil, nil, authgate.ErrNotFound
+		return nil, nil, passgate.ErrNotFound
 	}
 	return sess, u, nil
 }
 
-func (s *Store) BindSessionDBSC(ctx context.Context, sessionID, alg string, pubKeyJWK []byte, now time.Time, cookieTTL, idleTTL time.Duration) (string, *authgate.Session, error) {
+func (s *Store) BindSessionDBSC(ctx context.Context, sessionID, alg string, pubKeyJWK []byte, now time.Time, cookieTTL, idleTTL time.Duration) (string, *passgate.Session, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", nil, err
@@ -437,17 +437,17 @@ func (s *Store) BindSessionDBSC(ctx context.Context, sessionID, alg string, pubK
 	}
 	now = now.Truncate(time.Second)
 	if u.Disabled || !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
-		return "", nil, authgate.ErrNotFound
+		return "", nil, passgate.ErrNotFound
 	}
 	if sess.DeviceBound() {
-		return "", nil, authgate.ErrConflict
+		return "", nil, passgate.ErrConflict
 	}
-	newToken := authgate.RandomToken(32)
-	h := authgate.HashToken(newToken)
-	dbscID := authgate.RandomToken(16)
+	newToken := passgate.RandomToken(32)
+	h := passgate.HashToken(newToken)
+	dbscID := passgate.RandomToken(16)
 	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
 	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
-	prevExp := clampTime(now.Add(authgate.DBSCRotationGrace), clampTime(sess.ExpiresAt, idleExp))
+	prevExp := clampTime(now.Add(passgate.DBSCRotationGrace), clampTime(sess.ExpiresAt, idleExp))
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE sessions
@@ -459,7 +459,7 @@ func (s *Store) BindSessionDBSC(ctx context.Context, sessionID, alg string, pubK
 		return "", nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return "", nil, authgate.ErrConflict
+		return "", nil, passgate.ErrConflict
 	}
 	if err := tx.Commit(); err != nil {
 		return "", nil, err
@@ -472,7 +472,7 @@ func (s *Store) BindSessionDBSC(ctx context.Context, sessionID, alg string, pubK
 	return newToken, sess, nil
 }
 
-func (s *Store) RefreshSessionDBSC(ctx context.Context, sessionID string, now time.Time, cookieTTL, idleTTL time.Duration) (string, *authgate.Session, error) {
+func (s *Store) RefreshSessionDBSC(ctx context.Context, sessionID string, now time.Time, cookieTTL, idleTTL time.Duration) (string, *passgate.Session, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", nil, err
@@ -485,16 +485,16 @@ func (s *Store) RefreshSessionDBSC(ctx context.Context, sessionID string, now ti
 	}
 	now = now.Truncate(time.Second)
 	if !sess.DeviceBound() || u.Disabled || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
-		return "", nil, authgate.ErrNotFound
+		return "", nil, passgate.ErrNotFound
 	}
-	newToken := authgate.RandomToken(32)
-	h := authgate.HashToken(newToken)
+	newToken := passgate.RandomToken(32)
+	h := passgate.HashToken(newToken)
 	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
 	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
 
 	var res sql.Result
 	if now.Before(sess.ExpiresAt) {
-		prevExp := clampTime(now.Add(authgate.DBSCRotationGrace), clampTime(sess.ExpiresAt, idleExp))
+		prevExp := clampTime(now.Add(passgate.DBSCRotationGrace), clampTime(sess.ExpiresAt, idleExp))
 		res, err = tx.ExecContext(ctx, `
 			UPDATE sessions
 			SET prev_token_hash = token_hash, prev_token_expires_at = ?,
@@ -513,7 +513,7 @@ func (s *Store) RefreshSessionDBSC(ctx context.Context, sessionID string, now ti
 		return "", nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return "", nil, authgate.ErrNotFound
+		return "", nil, passgate.ErrNotFound
 	}
 	if err := tx.Commit(); err != nil {
 		return "", nil, err
@@ -523,7 +523,7 @@ func (s *Store) RefreshSessionDBSC(ctx context.Context, sessionID string, now ti
 	return newToken, sess, nil
 }
 
-func (s *Store) RotateSession(ctx context.Context, oldSessionID string, now time.Time, cookieTTL, idleTTL time.Duration) (string, *authgate.Session, error) {
+func (s *Store) RotateSession(ctx context.Context, oldSessionID string, now time.Time, cookieTTL, idleTTL time.Duration) (string, *passgate.Session, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", nil, err
@@ -536,12 +536,12 @@ func (s *Store) RotateSession(ctx context.Context, oldSessionID string, now time
 	}
 	now = now.Truncate(time.Second)
 	if u.Disabled || !now.Before(sess.ExpiresAt) || !now.Before(sess.IdleExpiresAt) || !now.Before(sess.AbsoluteExpiresAt) {
-		return "", nil, authgate.ErrNotFound
+		return "", nil, passgate.ErrNotFound
 	}
-	newID := authgate.RandomToken(16)
-	newToken := authgate.RandomToken(32)
-	h := authgate.HashToken(newToken)
-	newCSRF := authgate.RandomToken(32)
+	newID := passgate.RandomToken(16)
+	newToken := passgate.RandomToken(32)
+	h := passgate.HashToken(newToken)
+	newCSRF := passgate.RandomToken(32)
 	idleExp := clampTime(now.Add(idleTTL), sess.AbsoluteExpiresAt)
 	cookieExp := clampTime(now.Add(cookieTTL), idleExp)
 
@@ -555,7 +555,7 @@ func (s *Store) RotateSession(ctx context.Context, oldSessionID string, now time
 		return "", nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return "", nil, authgate.ErrNotFound
+		return "", nil, passgate.ErrNotFound
 	}
 	if err := tx.Commit(); err != nil {
 		return "", nil, err
@@ -627,4 +627,4 @@ func (s *Store) DeleteExpiredSessions(ctx context.Context, now time.Time) (int, 
 	return int(n), nil
 }
 
-var _ authgate.Store = (*Store)(nil)
+var _ passgate.Store = (*Store)(nil)

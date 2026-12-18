@@ -53,11 +53,11 @@ jobs:
           cargo build --release --all-features
           cargo package
           mkdir -p dist
-          cp target/package/authgate-*.crate dist/
+          cp target/package/passgate-*.crate dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: authgate-crate
-          path: dist/authgate-*.crate
+          name: passgate-crate
+          path: dist/passgate-*.crate
           if-no-files-found: error
 
   go:
@@ -90,14 +90,14 @@ jobs:
           if [ -z "$version" ]; then
             version="$(cat VERSION)-dev+$(git rev-parse --short HEAD)"
           fi
-          mkdir -p "dist/authgate-go-$version"
-          cp -r go go.mod go.sum README.md LICENSE-MIT LICENSE-APACHE "dist/authgate-go-$version/"
-          tar -czf "dist/authgate-go-$version.tar.gz" -C dist "authgate-go-$version"
-          (cd dist && zip -qr "authgate-go-$version.zip" "authgate-go-$version")
+          mkdir -p "dist/passgate-go-$version"
+          cp -r go go.mod go.sum README.md LICENSE-MIT LICENSE-APACHE "dist/passgate-go-$version/"
+          tar -czf "dist/passgate-go-$version.tar.gz" -C dist "passgate-go-$version"
+          (cd dist && zip -qr "passgate-go-$version.zip" "passgate-go-$version")
       - uses: actions/upload-artifact@v4
         with:
-          name: authgate-go
+          name: passgate-go
           path: |
-            dist/authgate-go-*.tar.gz
-            dist/authgate-go-*.zip
+            dist/passgate-go-*.tar.gz
+            dist/passgate-go-*.zip
           if-no-files-found: error

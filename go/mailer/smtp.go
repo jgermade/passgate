@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	authgate "github.com/jgermade/authgate/go"
+	passgate "github.com/jgermade/passgate/go"
 )
 
 // SMTPTLS selects the transport security mode for SMTPMailer.
@@ -103,11 +103,11 @@ func NewSMTP(cfg SMTPConfig) (*SMTPMailer, error) {
 // Port returns the resolved SMTP port (including defaults).
 func (m *SMTPMailer) Port() int { return m.port }
 
-func (m *SMTPMailer) SendCode(ctx context.Context, msg authgate.EmailCode) error {
+func (m *SMTPMailer) SendCode(ctx context.Context, msg passgate.EmailCode) error {
 	if err := validateHeaderValue("to", msg.To); err != nil {
 		return err
 	}
-	rendered := authgate.RenderCodeEmail(m.appName, msg)
+	rendered := passgate.RenderCodeEmail(m.appName, msg)
 	if err := validateHeaderValue("subject", rendered.Subject); err != nil {
 		return err
 	}
@@ -174,4 +174,4 @@ func (m *SMTPMailer) SendCode(ctx context.Context, msg authgate.EmailCode) error
 	return c.Quit()
 }
 
-var _ authgate.Mailer = (*SMTPMailer)(nil)
+var _ passgate.Mailer = (*SMTPMailer)(nil)

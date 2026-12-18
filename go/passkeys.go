@@ -1,4 +1,4 @@
-package authgate
+package passgate
 
 import (
 	"context"

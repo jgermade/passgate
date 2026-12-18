@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	authgate "github.com/jgermade/authgate/go"
+	passgate "github.com/jgermade/passgate/go"
 )
 
 // SendmailConfig configures SendmailMailer (compatible with Postfix, Exim, msmtp, OpenSMTPD).
@@ -52,11 +52,11 @@ func NewSendmail(cfg SendmailConfig) (*SendmailMailer, error) {
 	}, nil
 }
 
-func (m *SendmailMailer) SendCode(ctx context.Context, msg authgate.EmailCode) error {
+func (m *SendmailMailer) SendCode(ctx context.Context, msg passgate.EmailCode) error {
 	if err := validateHeaderValue("to", msg.To); err != nil {
 		return err
 	}
-	rendered := authgate.RenderCodeEmail(m.appName, msg)
+	rendered := passgate.RenderCodeEmail(m.appName, msg)
 	if err := validateHeaderValue("subject", rendered.Subject); err != nil {
 		return err
 	}
@@ -71,8 +71,8 @@ func (m *SendmailMailer) SendCode(ctx context.Context, msg authgate.EmailCode) e
 	return nil
 }
 
-func buildRFC5322(from, to string, rendered authgate.RenderedEmail, now time.Time) []byte {
-	boundary := "authgate-" + authgate.RandomToken(12)
+func buildRFC5322(from, to string, rendered passgate.RenderedEmail, now time.Time) []byte {
+	boundary := "passgate-" + passgate.RandomToken(12)
 	var b strings.Builder
 	b.WriteString("From: " + from + "\r\n")
 	b.WriteString("To: " + to + "\r\n")
@@ -91,4 +91,4 @@ func buildRFC5322(from, to string, rendered authgate.RenderedEmail, now time.Tim
 	return []byte(b.String())
 }
 
-var _ authgate.Mailer = (*SendmailMailer)(nil)
+var _ passgate.Mailer = (*SendmailMailer)(nil)

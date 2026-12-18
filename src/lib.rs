@@ -1,4 +1,4 @@
-//! # authgate
+//! # passgate
 //!
 //! Reusable Rust authentication library implementing:
 //! - **Email + 6-digit OTP** (browser-bound signed flow, single-use, 5-attempt burn, per-email & per-IP rate limiting, anti-enumeration).
@@ -35,7 +35,7 @@ pub use email::{
     SendmailMailer,
 };
 pub use error::{AuthError, Result};
-pub use service::{AuthGate, DbscRefreshOutcome, EmailPolicy, StartedSession, StepUpResult};
+pub use service::{DbscRefreshOutcome, EmailPolicy, PassGate, StartedSession, StepUpResult};
 pub use stepup::STEP_UP_HEADER;
 pub use store::{AuthStore, MemoryStore, PasskeyRecord, Session, User};
 

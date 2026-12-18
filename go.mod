@@ -1,4 +1,4 @@
-module github.com/jgermade/authgate
+module github.com/jgermade/passgate
 
 go 1.26.0
 

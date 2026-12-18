@@ -1,4 +1,4 @@
-package authgate
+package passgate
 
 import (
 	"bytes"
@@ -63,7 +63,7 @@ func (s *Session) DeviceBound() bool {
 }
 
 // Store persists users, passkeys, and sessions. Built-in MemoryStore and
-// github.com/jgermade/authgate/go/sqlite.Store implement this interface.
+// github.com/jgermade/passgate/go/sqlite.Store implement this interface.
 type Store interface {
 	EnsureUser(ctx context.Context, email string, now time.Time) (*User, error)
 	UserByID(ctx context.Context, id int64) (*User, error)
@@ -119,7 +119,7 @@ func clampTime(t, limit time.Time) time.Time {
 func newWebAuthnID() []byte {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		panic("authgate: crypto/rand failed: " + err.Error())
+		panic("passgate: crypto/rand failed: " + err.Error())
 	}
 	return b
 }

@@ -1,11 +1,11 @@
 [package]
-name = "authgate"
+name = "passgate"
 version = "0.1.2"
 edition = "2024"
 rust-version = "1.89"
 description = "Reusable Rust authentication crate with Email+OTP, WebAuthn passkeys, Device Bound Session Credentials (DBSC), short-lived sessions, rotation, and passkey step-up."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/jgermade/authgate"
+repository = "https://github.com/jgermade/passgate"
 keywords = ["authentication", "passkeys", "webauthn", "dbsc", "axum"]
 categories = ["authentication", "web-programming"]
 exclude = ["go/", "go.mod", "go.sum"]

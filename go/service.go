@@ -1,4 +1,4 @@
-package authgate
+package passgate
 
 import (
 	"bytes"
@@ -247,14 +247,14 @@ func (s *Service) AuthenticateCookie(ctx context.Context, token string) (*Sessio
 	}
 	if !sess.DeviceBound() && !sess.PrevTokenUsed && sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < s.cfg.SessionCookieTTL/2 {
 		if newExp, updated, err := s.store.ExtendUnboundSession(ctx, sess.ID, now, s.cfg.SessionCookieTTL, s.cfg.SessionIdleTTL); err != nil {
-			s.log.Warn("authgate: extend unbound session", "err", err)
+			s.log.Warn("passgate: extend unbound session", "err", err)
 		} else if updated {
 			sess.ExpiresAt = newExp
 			sess.CookieExtended = true
 		}
 	} else if sess.IdleExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.IdleExpiresAt.Sub(now) < s.cfg.SessionIdleTTL-time.Minute {
 		if err := s.store.TouchSessionIdle(ctx, sess.ID, now, s.cfg.SessionIdleTTL); err != nil {
-			s.log.Warn("authgate: touch session idle", "err", err)
+			s.log.Warn("passgate: touch session idle", "err", err)
 		}
 	}
 	return sess, user, nil

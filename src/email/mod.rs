@@ -201,7 +201,7 @@ impl Mailer for LogMailer {
     async fn send_code(&self, msg: EmailCode) -> Result<()> {
         let rendered = self.template.render(&msg);
         eprintln!(
-            "[authgate:log-mailer] to={} subject={:?} code={}",
+            "[passgate:log-mailer] to={} subject={:?} code={}",
             msg.to, rendered.subject, msg.code
         );
         Ok(())
@@ -239,7 +239,7 @@ impl SendmailMailer {
         ensure_no_header_injection("to", &msg.to)?;
         let rendered = self.template.render(msg);
         ensure_no_header_injection("subject", &rendered.subject)?;
-        let boundary = format!("authgate-{}", random_token(12));
+        let boundary = format!("passgate-{}", random_token(12));
         Ok(format!(
             "From: {}\r\n\
              To: {}\r\n\

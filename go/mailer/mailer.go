@@ -1,4 +1,4 @@
-// Package mailer provides built-in authgate.Mailer implementations for SMTP,
+// Package mailer provides built-in passgate.Mailer implementations for SMTP,
 // local Postfix/sendmail, and the Mailgun HTTP API (US & EU), plus a
 // config-driven factory.
 package mailer
@@ -9,7 +9,7 @@ import (
 	"net/mail"
 	"strings"
 
-	authgate "github.com/jgermade/authgate/go"
+	passgate "github.com/jgermade/passgate/go"
 )
 
 // Provider selects which email backend Config.Build creates.
@@ -22,7 +22,7 @@ const (
 	ProviderMailgun  Provider = "mailgun"
 )
 
-// Config builds an authgate.Mailer from application configuration.
+// Config builds an passgate.Mailer from application configuration.
 type Config struct {
 	Provider Provider       `json:"provider" yaml:"provider"`
 	AppName  string         `json:"app_name" yaml:"app_name"`
@@ -32,11 +32,11 @@ type Config struct {
 	Mailgun  MailgunConfig  `json:"mailgun" yaml:"mailgun"`
 }
 
-// Build constructs the configured authgate.Mailer.
-func (c Config) Build() (authgate.Mailer, error) {
+// Build constructs the configured passgate.Mailer.
+func (c Config) Build() (passgate.Mailer, error) {
 	switch c.Provider {
 	case "", ProviderLog:
-		return authgate.LogMailer{}, nil
+		return passgate.LogMailer{}, nil
 	case ProviderSendmail:
 		cfg := c.Sendmail
 		if cfg.From == "" {

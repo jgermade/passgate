@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	authgate "github.com/jgermade/authgate/go"
-	"github.com/jgermade/authgate/go/sqlite"
+	passgate "github.com/jgermade/passgate/go"
+	"github.com/jgermade/passgate/go/sqlite"
 )
 
 func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
@@ -35,7 +35,7 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 		t.Fatalf("ExtendUnboundSession = %v, %v, %v", newExp, updated, err)
 	}
 	now = now.Add(11 * time.Minute)
-	if _, _, err := st.SessionByToken(ctx, tok, now); !errors.Is(err, authgate.ErrNotFound) {
+	if _, _, err := st.SessionByToken(ctx, tok, now); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("idle unbound session survived: %v", err)
 	}
 
@@ -53,7 +53,7 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 		t.Fatalf("pre-bind grace failed: %+v, %v", prev, err)
 	}
 	now = now.Add(31 * time.Second)
-	if _, _, err := st.SessionByToken(ctx, tok2, now); !errors.Is(err, authgate.ErrNotFound) {
+	if _, _, err := st.SessionByToken(ctx, tok2, now); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("pre-bind token survived grace window: %v", err)
 	}
 	if _, updated, err := st.ExtendUnboundSession(ctx, bound.ID, now, 10*time.Minute, time.Hour); err != nil || updated {
@@ -64,7 +64,7 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 	if err != nil || rotated.ID == bound.ID || rotated.DBSCID != bound.DBSCID {
 		t.Fatalf("RotateSession = %+v, %v", rotated, err)
 	}
-	if _, _, err := st.SessionByToken(ctx, boundTok, now); !errors.Is(err, authgate.ErrNotFound) {
+	if _, _, err := st.SessionByToken(ctx, boundTok, now); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("pre-rotation token survived privilege elevation: %v", err)
 	}
 
@@ -84,7 +84,7 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 	if err := st.SetUserDisabled(ctx, u.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.SessionByDBSCID(ctx, bound.DBSCID, now); !errors.Is(err, authgate.ErrNotFound) {
+	if _, _, err := st.SessionByDBSCID(ctx, bound.DBSCID, now); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("DBSC session survived user disable: %v", err)
 	}
 }

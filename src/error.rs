@@ -1,9 +1,9 @@
 use thiserror::Error;
 
-/// Result alias for `authgate` operations.
+/// Result alias for `passgate` operations.
 pub type Result<T> = std::result::Result<T, AuthError>;
 
-/// Errors returned by `authgate` services, stores, and HTTP handlers.
+/// Errors returned by `passgate` services, stores, and HTTP handlers.
 #[derive(Debug, Error)]
 pub enum AuthError {
     /// Invalid crate configuration.

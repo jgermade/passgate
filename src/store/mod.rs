@@ -84,7 +84,7 @@ impl Session {
 
 /// Persistence interface for users, passkeys, and sessions.
 ///
-/// Implement this trait to plug `authgate` into PostgreSQL, MySQL, DynamoDB,
+/// Implement this trait to plug `passgate` into PostgreSQL, MySQL, DynamoDB,
 /// or any existing application database. Built-in [`MemoryStore`] and
 /// (with feature `sqlite`) [`sqlite::SqliteStore`] are provided out of the box.
 #[async_trait]

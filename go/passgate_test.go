@@ -1,4 +1,4 @@
-package authgate_test
+package passgate_test
 
 import (
 	"bytes"
@@ -25,7 +25,7 @@ import (
 	"github.com/fxamacker/cbor/v2"
 	"github.com/go-jose/go-jose/v4"
 
-	authgate "github.com/jgermade/authgate/go"
+	passgate "github.com/jgermade/passgate/go"
 )
 
 type testClock struct {
@@ -248,8 +248,8 @@ func (a *softAuthenticator) get(t *testing.T, options any, origin string, flags 
 	return out
 }
 
-func testConfig(rawURL string) authgate.Config {
-	cfg := authgate.DefaultConfig(rawURL, "AuthGate Test", bytes.Repeat([]byte{0xAB}, 32))
+func testConfig(rawURL string) passgate.Config {
+	cfg := passgate.DefaultConfig(rawURL, "PassGate Test", bytes.Repeat([]byte{0xAB}, 32))
 	cfg.DBSCAllowedRefreshInitiators = []string{"*.example.com"}
 	return cfg
 }
@@ -259,7 +259,7 @@ func TestConfigValidationAndHostPrefix(t *testing.T) {
 	if err := https.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if !https.Secure() || https.CookieNames().Session != "__Host-authgate" || https.CookieNames().StepUp != "__Host-authgate-stepup" {
+	if !https.Secure() || https.CookieNames().Session != "__Host-passgate" || https.CookieNames().StepUp != "__Host-passgate-stepup" {
 		t.Fatalf("unexpected https cookie names: %+v", https.CookieNames())
 	}
 
@@ -267,25 +267,25 @@ func TestConfigValidationAndHostPrefix(t *testing.T) {
 	if err := httpCfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if httpCfg.Secure() || httpCfg.CookieNames().Session != "authgate" {
+	if httpCfg.Secure() || httpCfg.CookieNames().Session != "passgate" {
 		t.Fatalf("unexpected http cookie names: %+v", httpCfg.CookieNames())
 	}
 
 	badShort := testConfig("https://app.example.com")
 	badShort.SessionCookieTTL = time.Minute
-	if err := badShort.Validate(); !errors.Is(err, authgate.ErrInvalidConfig) {
+	if err := badShort.Validate(); !errors.Is(err, passgate.ErrInvalidConfig) {
 		t.Fatalf("expected invalid config for 1m cookie ttl, got %v", err)
 	}
 
 	badLong := testConfig("https://app.example.com")
 	badLong.SessionCookieTTL = 15 * time.Minute
-	if err := badLong.Validate(); !errors.Is(err, authgate.ErrInvalidConfig) {
+	if err := badLong.Validate(); !errors.Is(err, passgate.ErrInvalidConfig) {
 		t.Fatalf("expected invalid config for 15m cookie ttl, got %v", err)
 	}
 
 	badSecret := testConfig("https://app.example.com")
 	badSecret.Secret = []byte("too-short")
-	if err := badSecret.Validate(); !errors.Is(err, authgate.ErrInvalidConfig) {
+	if err := badSecret.Validate(); !errors.Is(err, passgate.ErrInvalidConfig) {
 		t.Fatalf("expected invalid config for short secret, got %v", err)
 	}
 }
@@ -293,14 +293,14 @@ func TestConfigValidationAndHostPrefix(t *testing.T) {
 func TestEmailOTPLoginAndAntiEnumeration(t *testing.T) {
 	ctx := context.Background()
 	clk := newTestClock()
-	store := authgate.NewMemoryStore()
-	mailer := authgate.NewMemoryMailer()
-	svc, err := authgate.New(
+	store := passgate.NewMemoryStore()
+	mailer := passgate.NewMemoryMailer()
+	svc, err := passgate.New(
 		testConfig("https://app.example.com"),
 		store,
 		mailer,
-		authgate.WithClock(clk.Now),
-		authgate.WithEmailPolicy(func(email string) bool { return strings.HasSuffix(email, "@example.com") }),
+		passgate.WithClock(clk.Now),
+		passgate.WithEmailPolicy(func(email string) bool { return strings.HasSuffix(email, "@example.com") }),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -314,7 +314,7 @@ func TestEmailOTPLoginAndAntiEnumeration(t *testing.T) {
 	if _, ok := mailer.Last(); ok {
 		t.Fatal("email sent to disallowed address")
 	}
-	if _, err := svc.FinishEmailLogin(ctx, flowDenied, "123456", ""); !errors.Is(err, authgate.ErrCodeExpired) {
+	if _, err := svc.FinishEmailLogin(ctx, flowDenied, "123456", ""); !errors.Is(err, passgate.ErrCodeExpired) {
 		t.Fatalf("expected ErrCodeExpired, got %v", err)
 	}
 
@@ -327,7 +327,7 @@ func TestEmailOTPLoginAndAntiEnumeration(t *testing.T) {
 	if !ok || len(sent.Code) != 6 {
 		t.Fatalf("unexpected sent code: %+v", sent)
 	}
-	if _, err := svc.FinishEmailLogin(ctx, flow, "000000", ""); !errors.Is(err, authgate.ErrInvalidCode) {
+	if _, err := svc.FinishEmailLogin(ctx, flow, "000000", ""); !errors.Is(err, passgate.ErrInvalidCode) {
 		t.Fatalf("wrong code: %v", err)
 	}
 	started, err := svc.FinishEmailLogin(ctx, flow, sent.Code, "")
@@ -335,7 +335,7 @@ func TestEmailOTPLoginAndAntiEnumeration(t *testing.T) {
 		t.Fatalf("finish login: %+v, %v", started, err)
 	}
 	// Single-use replay fails.
-	if _, err := svc.FinishEmailLogin(ctx, flow, sent.Code, ""); !errors.Is(err, authgate.ErrCodeExpired) {
+	if _, err := svc.FinishEmailLogin(ctx, flow, sent.Code, ""); !errors.Is(err, passgate.ErrCodeExpired) {
 		t.Fatalf("replayed OTP accepted: %v", err)
 	}
 }
@@ -351,8 +351,8 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clk := newTestClock()
-			store := authgate.NewMemoryStore()
-			svc, err := authgate.New(testConfig("https://app.example.com"), store, authgate.NewMemoryMailer(), authgate.WithClock(clk.Now))
+			store := passgate.NewMemoryStore()
+			svc, err := passgate.New(testConfig("https://app.example.com"), store, passgate.NewMemoryMailer(), passgate.WithClock(clk.Now))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -380,7 +380,7 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 
 			// Active requests on a DBSC-bound session do NOT slide the short cookie.
 			clk.Advance(7 * time.Minute)
-			if _, _, err := svc.AuthenticateCookie(ctx, started.CookieToken); !errors.Is(err, authgate.ErrUnauthenticated) {
+			if _, _, err := svc.AuthenticateCookie(ctx, started.CookieToken); !errors.Is(err, passgate.ErrUnauthenticated) {
 				t.Fatalf("pre-bind token survived grace window: %v", err)
 			}
 			if midSess, _, err := svc.AuthenticateCookie(ctx, cookieAfterReg); err != nil || midSess.CookieExtended {
@@ -389,20 +389,20 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 
 			// Past 10m short cookie TTL, cookie stops working.
 			clk.Advance(4 * time.Minute)
-			if _, _, err := svc.AuthenticateCookie(ctx, cookieAfterReg); !errors.Is(err, authgate.ErrUnauthenticated) {
+			if _, _, err := svc.AuthenticateCookie(ctx, cookieAfterReg); !errors.Is(err, passgate.ErrUnauthenticated) {
 				t.Fatalf("expired short cookie accepted: %v", err)
 			}
 
 			// Step 1: refresh without proof -> challenge.
 			out1 := svc.DBSCRefresh(ctx, dbscID, "")
-			if out1.Kind != authgate.DBSCRefreshChallenge {
+			if out1.Kind != passgate.DBSCRefreshChallenge {
 				t.Fatalf("expected challenge, got %+v", out1)
 			}
 			ch := extractRefreshChallenge(t, out1.ChallengeHeader)
 
 			// Step 2: refresh with valid signed proof -> fresh short cookie.
 			out2 := svc.DBSCRefresh(ctx, dbscID, dev.signProof(t, ch, false, clk.Now()))
-			if out2.Kind != authgate.DBSCRefreshRefreshed {
+			if out2.Kind != passgate.DBSCRefreshRefreshed {
 				t.Fatalf("expected refreshed, got %+v", out2)
 			}
 			if _, _, err := svc.AuthenticateCookie(ctx, out2.CookieToken); err != nil {
@@ -414,12 +414,12 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 			// and keeps previous token alive for 30s grace window.
 			clk.Advance(8 * time.Minute)
 			staleOut := svc.DBSCRefresh(ctx, dbscID, dev.signProof(t, ch, false, clk.Now()))
-			if staleOut.Kind != authgate.DBSCRefreshChallenge || staleOut.CookieToken != "" {
+			if staleOut.Kind != passgate.DBSCRefreshChallenge || staleOut.CookieToken != "" {
 				t.Fatalf("stale cached challenge: %+v", staleOut)
 			}
 			freshCh := extractRefreshChallenge(t, staleOut.ChallengeHeader)
 			out3 := svc.DBSCRefresh(ctx, dbscID, dev.signProof(t, freshCh, false, clk.Now()))
-			if out3.Kind != authgate.DBSCRefreshRefreshed {
+			if out3.Kind != passgate.DBSCRefreshRefreshed {
 				t.Fatalf("2nd refresh failed: %+v", out3)
 			}
 			if prevSess, _, err := svc.AuthenticateCookie(ctx, out2.CookieToken); err != nil || !prevSess.PrevTokenUsed {
@@ -428,15 +428,15 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 
 			// Replaying stale challenges past retry bound (> 3) revokes session + public key.
 			replayProof := dev.signProof(t, freshCh, false, clk.Now())
-			for i := 0; i < authgate.DBSCMaxChallengeRetries; i++ {
-				if r := svc.DBSCRefresh(ctx, dbscID, replayProof); r.Kind != authgate.DBSCRefreshChallenge {
+			for i := 0; i < passgate.DBSCMaxChallengeRetries; i++ {
+				if r := svc.DBSCRefresh(ctx, dbscID, replayProof); r.Kind != passgate.DBSCRefreshChallenge {
 					t.Fatalf("replay attempt %d: %+v", i+1, r)
 				}
 			}
-			if term := svc.DBSCRefresh(ctx, dbscID, replayProof); term.Kind != authgate.DBSCRefreshTerminated {
+			if term := svc.DBSCRefresh(ctx, dbscID, replayProof); term.Kind != passgate.DBSCRefreshTerminated {
 				t.Fatalf("excessive stale retries not terminated: %+v", term)
 			}
-			if _, _, err := store.SessionByDBSCID(ctx, dbscID, clk.Now()); !errors.Is(err, authgate.ErrNotFound) {
+			if _, _, err := store.SessionByDBSCID(ctx, dbscID, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
 				t.Fatalf("session survived revocation: %v", err)
 			}
 		})
@@ -446,8 +446,8 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 	ctx := context.Background()
 	clk := newTestClock()
-	store := authgate.NewMemoryStore()
-	svc, err := authgate.New(testConfig("https://app.example.com"), store, authgate.NewMemoryMailer(), authgate.WithClock(clk.Now))
+	store := passgate.NewMemoryStore()
+	svc, err := passgate.New(testConfig("https://app.example.com"), store, passgate.NewMemoryMailer(), passgate.WithClock(clk.Now))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +459,7 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk.Advance(11 * time.Minute)
-	if _, _, err := svc.AuthenticateCookie(ctx, idle.CookieToken); !errors.Is(err, authgate.ErrUnauthenticated) {
+	if _, _, err := svc.AuthenticateCookie(ctx, idle.CookieToken); !errors.Is(err, passgate.ErrUnauthenticated) {
 		t.Fatalf("idle non-DBSC survived 10m: %v", err)
 	}
 
@@ -473,7 +473,7 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 		}
 	}
 	clk.Advance(7 * time.Minute)
-	if _, _, err := svc.AuthenticateCookie(ctx, active.CookieToken); !errors.Is(err, authgate.ErrUnauthenticated) {
+	if _, _, err := svc.AuthenticateCookie(ctx, active.CookieToken); !errors.Is(err, passgate.ErrUnauthenticated) {
 		t.Fatalf("active non-DBSC survived 12h absolute cap: %v", err)
 	}
 
@@ -487,29 +487,29 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 	chOut := svc.DBSCRefresh(ctx, inst.SessionIdentifier, "")
 	attacker := newDBSCES256(t)
 	badOut := svc.DBSCRefresh(ctx, inst.SessionIdentifier, attacker.signProof(t, extractRefreshChallenge(t, chOut.ChallengeHeader), false, clk.Now()))
-	if badOut.Kind != authgate.DBSCRefreshTerminated {
+	if badOut.Kind != passgate.DBSCRefreshTerminated {
 		t.Fatalf("wrong key not terminated: %+v", badOut)
 	}
-	if _, _, err := store.SessionByDBSCID(ctx, inst.SessionIdentifier, clk.Now()); !errors.Is(err, authgate.ErrNotFound) {
+	if _, _, err := store.SessionByDBSCID(ctx, inst.SessionIdentifier, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("DBSC key survived wrong-key attempt: %v", err)
 	}
 }
 
 func TestPasskeyStepUpRotationAndHTTPFlow(t *testing.T) {
 	clk := newTestClock()
-	store := authgate.NewMemoryStore()
-	mailer := authgate.NewMemoryMailer()
+	store := passgate.NewMemoryStore()
+	mailer := passgate.NewMemoryMailer()
 	const origin = "https://app.example.com"
-	svc, err := authgate.New(testConfig(origin), store, mailer, authgate.WithClock(clk.Now))
+	svc, err := passgate.New(testConfig(origin), store, mailer, passgate.WithClock(clk.Now))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Mount authgate + a custom app sensitive route protected by RequireUser + RequireStepUp.
+	// Mount passgate + a custom app sensitive route protected by RequireUser + RequireStepUp.
 	mux := http.NewServeMux()
 	mux.Handle("/", svc.Handler())
 	mux.Handle("POST /api/app/secret", svc.RequireUser(svc.RequireStepUp(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a := authgate.CurrentAuth(r)
+		a := passgate.CurrentAuth(r)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "email": a.User.Email})
 	}))))
@@ -566,7 +566,7 @@ func TestPasskeyStepUpRotationAndHTTPFlow(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("dbsc register: %d %s", resp.StatusCode, body)
 	}
-	var inst authgate.DBSCInstructions
+	var inst passgate.DBSCInstructions
 	_ = json.Unmarshal(body, &inst)
 	dbscID := inst.SessionIdentifier
 
@@ -623,7 +623,7 @@ func TestPasskeyStepUpRotationAndHTTPFlow(t *testing.T) {
 
 	resp, body = doReq("POST", "/api/app/secret", nil, map[string]string{
 		"X-CSRF-Token":        csrf,
-		authgate.StepUpHeader: suRes.Token,
+		passgate.StepUpHeader: suRes.Token,
 	})
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
 		t.Fatalf("secret action with step-up: %d %s", resp.StatusCode, body)
@@ -631,7 +631,7 @@ func TestPasskeyStepUpRotationAndHTTPFlow(t *testing.T) {
 	// Replay of single-use step-up token fails.
 	resp, _ = doReq("POST", "/api/app/secret", nil, map[string]string{
 		"X-CSRF-Token":        csrf,
-		authgate.StepUpHeader: suRes.Token,
+		passgate.StepUpHeader: suRes.Token,
 	})
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("replayed step-up token accepted: %d", resp.StatusCode)

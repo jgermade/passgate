@@ -64,7 +64,7 @@ pub struct StepUpResult {
 
 /// Core framework-agnostic authentication service coordinating Email+OTP,
 /// WebAuthn passkeys, DBSC device-bound sessions, session rotation, and step-up.
-pub struct AuthGate<S: AuthStore, M: Mailer> {
+pub struct PassGate<S: AuthStore, M: Mailer> {
     cfg: AuthConfig,
     store: Arc<S>,
     mailer: Arc<M>,
@@ -77,8 +77,8 @@ pub struct AuthGate<S: AuthStore, M: Mailer> {
     allow_email: EmailPolicy,
 }
 
-impl<S: AuthStore, M: Mailer> AuthGate<S, M> {
-    /// Create a new [`AuthGate`] service with [`SystemClock`] and an open email policy.
+impl<S: AuthStore, M: Mailer> PassGate<S, M> {
+    /// Create a new [`PassGate`] service with [`SystemClock`] and an open email policy.
     pub fn new(cfg: AuthConfig, store: Arc<S>, mailer: Arc<M>) -> Result<Self> {
         cfg.validate()?;
         let passkeys = if cfg.passkeys_enabled {
