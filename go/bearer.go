@@ -37,7 +37,7 @@ func (s *Service) wantsBearer(r *http.Request) bool {
 
 func (s *Service) flowCookieNames() []string {
 	n := s.cfg.CookieNames()
-	return []string{n.EmailLogin, n.Passkey, n.StepUp, n.MFA, n.EmailVerify}
+	return []string{n.EmailLogin, n.Passkey, n.StepUp, n.MFA, n.EmailVerify, n.EmailChange}
 }
 
 // BearerTransport serves native clients with bearer sessions (Config.BearerSessions)

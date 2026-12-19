@@ -207,6 +207,10 @@ pub trait UserStore: Send + Sync {
     /// Mark `user_id`'s email as verified at `now_unix`.
     async fn mark_email_verified(&self, user_id: i64, now_unix: i64) -> Result<User>;
 
+    /// Replace `user_id`'s email address with `email` (normalized), verified at `verified_at`.
+    /// Returns `Err(AuthError::Conflict)` if another account has that address.
+    async fn set_user_email(&self, user_id: i64, email: &str, verified_at: i64) -> Result<User>;
+
     /// Disable or re-enable a user. [`PassGate::set_user_disabled`](crate::PassGate::set_user_disabled)
     /// also revokes the user's sessions through the [`SessionStore`]; call that rather than this.
     async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()>;
@@ -459,6 +463,10 @@ where
 
     async fn mark_email_verified(&self, user_id: i64, now_unix: i64) -> Result<User> {
         self.users.mark_email_verified(user_id, now_unix).await
+    }
+
+    async fn set_user_email(&self, user_id: i64, email: &str, verified_at: i64) -> Result<User> {
+        self.users.set_user_email(user_id, email, verified_at).await
     }
 
     async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
@@ -858,6 +866,25 @@ impl UserStore for MemoryStore {
         if u.email_verified_at == 0 {
             u.email_verified_at = now_unix;
         }
+        Ok(u.clone())
+    }
+
+    async fn set_user_email(&self, user_id: i64, email: &str, verified_at: i64) -> Result<User> {
+        let email = normalize_email(email);
+        if email.is_empty() {
+            return Err(AuthError::InvalidInput("email is required".into()));
+        }
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if st
+            .users
+            .values()
+            .any(|u| u.id != user_id && u.email == email)
+        {
+            return Err(AuthError::Conflict);
+        }
+        let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
+        u.email = email;
+        u.email_verified_at = verified_at;
         Ok(u.clone())
     }
 

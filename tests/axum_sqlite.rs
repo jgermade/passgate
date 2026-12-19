@@ -987,3 +987,102 @@ async fn sessions_listed_and_revoked() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn email_change_over_http() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let mailer = Arc::new(MemoryMailer::new());
+    let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x78; 32]).unwrap();
+    let auth = Arc::new(PassGate::new(cfg, store.clone(), mailer.clone()).unwrap());
+    let app = passgate::axum::router(auth.clone());
+    let mut jar = CookieJar::default();
+
+    async fn post(
+        app: &Router,
+        jar: &mut CookieJar,
+        csrf: &str,
+        uri: &str,
+        body: String,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(ORIGIN, ORIGIN_URL)
+                    .header(COOKIE, jar.header_value())
+                    .header("X-CSRF-Token", csrf)
+                    .header("Accept-Language", "ca-ES,ca;q=0.9")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        jar.absorb(resp.headers());
+        let status = resp.status();
+        (status, read_json(resp).await)
+    }
+
+    let (status, _) = post(
+        &app,
+        &mut jar,
+        "",
+        "/api/login/email",
+        r#"{"email":"ana@example.com"}"#.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = mailer.last().unwrap().code;
+    let (status, body) = post(
+        &app,
+        &mut jar,
+        "",
+        "/api/login/code",
+        format!(r#"{{"code":"{code}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csrf = body["csrf"].as_str().unwrap().to_string();
+
+    // No passkey or TOTP yet, so step-up has nothing to ask for.
+    let (status, body) = post(
+        &app,
+        &mut jar,
+        &csrf,
+        "/api/account/email",
+        r#"{"email":"ana@new.example"}"#.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["email"], "ana@new.example");
+    assert!(jar.get("__Host-passgate-newemail").is_some());
+    let sent = mailer.last().unwrap();
+    assert_eq!(sent.to, "ana@new.example");
+    assert_eq!(sent.purpose, passgate::CodePurpose::ChangeEmail);
+    assert_eq!(sent.locale.as_deref(), Some("ca-ES"));
+
+    let (status, _) = post(
+        &app,
+        &mut jar,
+        &csrf,
+        "/api/account/email/verify",
+        r#"{"code":"000000"}"#.into(),
+    )
+    .await;
+    assert!(status.is_client_error());
+    let (status, body) = post(
+        &app,
+        &mut jar,
+        &csrf,
+        "/api/account/email/verify",
+        format!(r#"{{"code":"{}"}}"#, sent.code),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["email"], "ana@new.example");
+    assert_ne!(body["csrf"].as_str().unwrap(), csrf);
+    assert!(jar.get("__Host-passgate-newemail").is_none());
+    assert!(store.user_by_email("ana@example.com").await.is_err());
+}

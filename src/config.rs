@@ -175,6 +175,7 @@ pub struct CookieNames {
     pub step_up: String,
     pub mfa: String,
     pub email_verify: String,
+    pub email_change: String,
 }
 
 impl AuthConfig {
@@ -411,6 +412,7 @@ impl AuthConfig {
             step_up: format!("{prefix}{base}-stepup"),
             mfa: format!("{prefix}{base}-2fa"),
             email_verify: format!("{prefix}{base}-verify"),
+            email_change: format!("{prefix}{base}-newemail"),
         }
     }
 }

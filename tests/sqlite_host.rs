@@ -37,6 +37,24 @@ async fn prefixed_tables_beside_the_application_s() {
         store.user_by_email("ana@example.com").await.unwrap().id,
         user.id
     );
+    // The address moves, and another account's address is refused.
+    let moved = store
+        .set_user_email(user.id, "Ana@New.example", 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        (moved.email.as_str(), moved.email_verified_at),
+        ("ana@new.example", 5)
+    );
+    let other = store.ensure_user("bo@example.com", 1).await.unwrap();
+    assert!(matches!(
+        store.set_user_email(other.id, "ana@new.example", 6).await,
+        Err(passgate::AuthError::Conflict)
+    ));
+    store
+        .set_user_email(user.id, "ana@example.com", 1)
+        .await
+        .unwrap();
 
     {
         let guard = conn.lock().unwrap();

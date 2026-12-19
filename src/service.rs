@@ -157,6 +157,13 @@ struct MfaEmailFlow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct EmailChangeFlow {
+    flow_id: String,
+    user_id: i64,
+    email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct EmailVerifyFlow {
     flow_id: String,
     user_id: i64,
@@ -1000,6 +1007,91 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         self.store.set_user_password(user.id, &hash).await?;
         let now = self.now_unix();
         self.rotate_session_inner(sess, now).await
+    }
+
+    /// Start changing the signed-in user's email address: send a code to `raw_new_email` and
+    /// return the normalized address with a signed flow cookie for
+    /// [`finish_email_change`](Self::finish_email_change). The address only changes once the
+    /// code comes back, so nobody can move an account to an address they do not read. Serve it
+    /// behind step-up (the bundled endpoint is), as it hands the account to another mailbox.
+    pub async fn start_email_change(
+        &self,
+        user: &User,
+        raw_new_email: &str,
+        client_ip: &str,
+        locale: Option<&str>,
+    ) -> Result<(String, String)> {
+        let email = validate_email(raw_new_email)
+            .ok_or_else(|| AuthError::InvalidInput("enter a valid email address".into()))?;
+        if email == user.email {
+            return Err(AuthError::InvalidInput(
+                "that is already the account's address".into(),
+            ));
+        }
+        if !(self.allow_email)(&email) {
+            return Err(AuthError::Forbidden("that address is not allowed".into()));
+        }
+        match self.store.user_by_email(&email).await {
+            Ok(other) if other.id != user.id => return Err(AuthError::Conflict),
+            Ok(_) | Err(AuthError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let now = self.now_unix();
+        if !self.codes.allow_request(&email, client_ip, now) {
+            return Err(AuthError::RateLimited);
+        }
+        let flow = EmailChangeFlow {
+            flow_id: random_token(16),
+            user_id: user.id,
+            email: email.clone(),
+        };
+        let code = six_digits();
+        self.codes
+            .add(&flow.flow_id, &code, now, self.cfg.email_code_ttl);
+        self.mailer
+            .send_code(EmailCode {
+                to: email.clone(),
+                code,
+                ttl: self.cfg.email_code_ttl,
+                purpose: CodePurpose::ChangeEmail,
+                locale: locale.map(str::to_string),
+                user_id: Some(user.id),
+            })
+            .await?;
+        let cookie = self
+            .signer
+            .sign("email-change", &flow, now, self.cfg.email_code_ttl);
+        Ok((email, cookie))
+    }
+
+    /// Finish an email change with the code sent to the new address: the account takes the
+    /// address (verified) and the session rotates. Returns the new session token, the session
+    /// and the updated user. `Err(AuthError::Conflict)` if another account took the address
+    /// meanwhile.
+    pub async fn finish_email_change(
+        &self,
+        sess: &Session,
+        user: &User,
+        flow_cookie: &str,
+        raw_code: &str,
+    ) -> Result<(String, Session, User)> {
+        let now = self.now_unix();
+        let flow: EmailChangeFlow = self
+            .signer
+            .verify("email-change", flow_cookie, now)
+            .map_err(|_| AuthError::CodeExpired)?;
+        if flow.user_id != user.id {
+            return Err(AuthError::CodeExpired);
+        }
+        let code: String = raw_code.split_whitespace().collect();
+        match self.codes.check(&flow.flow_id, &code, now) {
+            CodeCheck::Wrong => return Err(AuthError::InvalidCode),
+            CodeCheck::Expired => return Err(AuthError::CodeExpired),
+            CodeCheck::Ok => {}
+        }
+        let updated = self.store.set_user_email(user.id, &flow.email, now).await?;
+        let (token, sess) = self.rotate_session_inner(sess, now).await?;
+        Ok((token, sess, updated))
     }
 
     /// Generate a fresh TOTP secret for `user`, persist it encrypted as pending,

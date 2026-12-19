@@ -842,3 +842,96 @@ async fn only_accounts_the_application_created_sign_in() {
         Err(AuthError::Conflict)
     ));
 }
+
+#[tokio::test]
+async fn email_changes_only_once_the_new_address_confirms() {
+    let store = Arc::new(MemoryStore::new());
+    let mailer = Arc::new(MemoryMailer::new());
+    let auth = PassGate::new(
+        test_config("https://app.example.com"),
+        store.clone(),
+        mailer.clone(),
+    )
+    .unwrap();
+    let user = auth
+        .create_user(Some("old@example.com"), None, true)
+        .await
+        .unwrap();
+    let taken = auth
+        .create_user(Some("taken@example.com"), None, true)
+        .await
+        .unwrap();
+    let started = auth.start_session(&user, None).await.unwrap();
+    let sess = started.session.clone();
+
+    // Bad, same and taken addresses are refused before any code goes out.
+    assert!(matches!(
+        auth.start_email_change(&user, "nope", "1.1.1.1", None)
+            .await,
+        Err(AuthError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        auth.start_email_change(&user, "Old@Example.com", "1.1.1.1", None)
+            .await,
+        Err(AuthError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        auth.start_email_change(&user, "taken@example.com", "1.1.1.1", None)
+            .await,
+        Err(AuthError::Conflict)
+    ));
+    assert!(mailer.last().is_none());
+
+    let (email, flow) = auth
+        .start_email_change(&user, " New@Example.com ", "1.1.1.1", Some("es"))
+        .await
+        .unwrap();
+    assert_eq!(email, "new@example.com");
+    let sent = mailer.last().expect("code sent");
+    assert_eq!(sent.to, "new@example.com");
+    assert_eq!(sent.purpose, passgate::CodePurpose::ChangeEmail);
+    assert_eq!(sent.locale.as_deref(), Some("es"));
+    assert_eq!(sent.user_id, Some(user.id));
+    // Nothing changes until the code comes back.
+    assert_eq!(
+        store.user_by_id(user.id).await.unwrap().email,
+        "old@example.com"
+    );
+
+    // Another account cannot use the flow; a wrong code does not change it.
+    assert!(matches!(
+        auth.finish_email_change(&sess, &taken, &flow, &sent.code)
+            .await,
+        Err(AuthError::CodeExpired)
+    ));
+    assert!(matches!(
+        auth.finish_email_change(&sess, &user, &flow, "000000")
+            .await,
+        Err(AuthError::InvalidCode)
+    ));
+
+    let (token, rotated, updated) = auth
+        .finish_email_change(&sess, &user, &flow, &sent.code)
+        .await
+        .unwrap();
+    assert_eq!(updated.email, "new@example.com");
+    assert!(updated.email_verified());
+    assert_ne!(rotated.id, sess.id);
+    assert!(auth.authenticate_cookie(&token).await.is_ok());
+    assert!(
+        auth.authenticate_cookie(&started.cookie_token)
+            .await
+            .is_err()
+    );
+    assert!(store.user_by_email("old@example.com").await.is_err());
+    assert_eq!(
+        store.user_by_email("new@example.com").await.unwrap().id,
+        user.id
+    );
+
+    // The store refuses an address another account has.
+    assert!(matches!(
+        store.set_user_email(user.id, "taken@example.com", 1).await,
+        Err(AuthError::Conflict)
+    ));
+}

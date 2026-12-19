@@ -565,6 +565,24 @@ impl UserStore for SqliteStore {
         query_user_by_id(&conn, &self.prefix, user_id)
     }
 
+    async fn set_user_email(&self, user_id: i64, email: &str, verified_at: i64) -> Result<User> {
+        let email = normalize_email(email);
+        if email.is_empty() {
+            return Err(AuthError::InvalidInput("email is required".into()));
+        }
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let n = conn
+            .execute(
+                &self.q("UPDATE PFX_users SET email = ?1, email_verified_at = ?2 WHERE id = ?3"),
+                params![email, verified_at, user_id],
+            )
+            .map_err(map_err)?;
+        if n == 0 {
+            return Err(AuthError::NotFound);
+        }
+        query_user_by_id(&conn, &self.prefix, user_id)
+    }
+
     async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction().map_err(map_err)?;

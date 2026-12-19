@@ -138,6 +138,9 @@ type UserStore interface {
 	UserPasswordHash(ctx context.Context, userID int64) (string, error)
 	SetUserPassword(ctx context.Context, userID int64, passwordHash string) error
 	MarkEmailVerified(ctx context.Context, userID int64, now time.Time) (*User, error)
+	// SetUserEmail replaces a user's email address (normalized), verified at
+	// verifiedAt (Unix seconds). ErrConflict if another account has the address.
+	SetUserEmail(ctx context.Context, userID int64, email string, verifiedAt int64) (*User, error)
 	// SetUserDisabled enables or disables a user (Service.SetUserDisabled also revokes their sessions).
 	SetUserDisabled(ctx context.Context, userID int64, disabled bool) error
 	// DeleteUser deletes a user (Service.DeleteUser first removes their sessions and credentials).
@@ -439,6 +442,27 @@ func (m *MemoryStore) MarkEmailVerified(_ context.Context, userID int64, now tim
 	if u.EmailVerifiedAt == 0 {
 		u.EmailVerifiedAt = now.Unix()
 	}
+	return cloneUser(u), nil
+}
+
+func (m *MemoryStore) SetUserEmail(_ context.Context, userID int64, rawEmail string, verifiedAt int64) (*User, error) {
+	email := NormalizeEmail(rawEmail)
+	if email == "" {
+		return nil, ErrInvalidInput
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, u := range m.users {
+		if u.ID != userID && u.Email == email {
+			return nil, ErrConflict
+		}
+	}
+	u, ok := m.users[userID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	u.Email = email
+	u.EmailVerifiedAt = verifiedAt
 	return cloneUser(u), nil
 }
 

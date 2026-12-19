@@ -641,6 +641,76 @@ func (s *Service) SetPassword(ctx context.Context, sess *Session, user *User, cu
 	return s.rotateSession(ctx, sess, s.now())
 }
 
+type emailChangeFlow struct {
+	FlowID string `json:"flow_id"`
+	UserID int64  `json:"user_id"`
+	Email  string `json:"email"`
+}
+
+// StartEmailChange starts changing the signed-in user's email address: it sends a
+// code to rawNewEmail and returns the normalized address with a signed flow cookie
+// for FinishEmailChange. The address only changes once the code comes back, so
+// nobody can move an account to an address they do not read. Serve it behind
+// step-up (the bundled endpoint is), as it hands the account to another mailbox.
+func (s *Service) StartEmailChange(ctx context.Context, user *User, rawNewEmail, clientIP, locale string) (string, string, error) {
+	email, ok := ValidateEmail(rawNewEmail)
+	if !ok {
+		return "", "", fmt.Errorf("%w: enter a valid email address", ErrInvalidInput)
+	}
+	if email == user.Email {
+		return "", "", fmt.Errorf("%w: that is already the account's address", ErrInvalidInput)
+	}
+	if !s.allowEmail(email) {
+		return "", "", fmt.Errorf("%w: that address is not allowed", ErrForbidden)
+	}
+	other, err := s.store.UserByEmail(ctx, email)
+	switch {
+	case err == nil && other.ID != user.ID:
+		return "", "", ErrConflict
+	case err != nil && !errors.Is(err, ErrNotFound):
+		return "", "", err
+	}
+	now := s.now()
+	if !s.codes.allowRequest(email, clientIP, now) {
+		return "", "", ErrRateLimited
+	}
+	flow := emailChangeFlow{FlowID: RandomToken(16), UserID: user.ID, Email: email}
+	code := sixDigits()
+	s.codes.add(flow.FlowID, code, now, s.cfg.EmailCodeTTL)
+	if err := s.mailer.SendCode(ctx, EmailCode{To: email, Code: code, TTL: s.cfg.EmailCodeTTL, Purpose: PurposeChangeEmail, Locale: locale, UserID: user.ID}); err != nil {
+		return "", "", err
+	}
+	return email, s.signer.sign("email-change", flow, now, s.cfg.EmailCodeTTL), nil
+}
+
+// FinishEmailChange finishes an email change with the code sent to the new
+// address: the account takes the address (verified) and the session rotates. It
+// returns the new session token, the session and the updated user; ErrConflict if
+// another account took the address meanwhile.
+func (s *Service) FinishEmailChange(ctx context.Context, sess *Session, user *User, flowCookie, rawCode string) (string, *Session, *User, error) {
+	now := s.now()
+	var flow emailChangeFlow
+	if err := s.signer.verify("email-change", flowCookie, now, &flow); err != nil || flow.UserID != user.ID {
+		return "", nil, nil, ErrCodeExpired
+	}
+	code := strings.Join(strings.Fields(rawCode), "")
+	switch s.codes.check(flow.FlowID, code, now) {
+	case codeWrong:
+		return "", nil, nil, ErrInvalidCode
+	case codeExpired:
+		return "", nil, nil, ErrCodeExpired
+	}
+	updated, err := s.store.SetUserEmail(ctx, user.ID, flow.Email, now.Unix())
+	if err != nil {
+		return "", nil, nil, err
+	}
+	token, rotated, err := s.rotateSession(ctx, sess, now)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return token, rotated, updated, nil
+}
+
 // BeginTOTPSetup generates a fresh TOTP secret, stores it encrypted as pending,
 // and returns the Base32 secret and otpauth:// URI.
 func (s *Service) BeginTOTPSetup(ctx context.Context, user *User) (*TOTPSetup, error) {

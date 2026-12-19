@@ -271,6 +271,7 @@ where
             delete(handle_delete_passkey::<S, M>),
         )
         .route("/api/account/password", post(handle_set_password::<S, M>))
+        .route("/api/account/email", post(handle_email_change::<S, M>))
         .route("/api/account/totp", delete(handle_delete_totp::<S, M>))
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -292,6 +293,10 @@ where
         .route(
             "/api/auth/step-up/options",
             post(handle_step_up_options::<S, M>),
+        )
+        .route(
+            "/api/account/email/verify",
+            post(handle_email_change_verify::<S, M>),
         )
         .route("/api/account/sessions", get(handle_sessions::<S, M>))
         .route(
@@ -358,6 +363,7 @@ where
         &names.step_up,
         &names.mfa,
         &names.email_verify,
+        &names.email_change,
     ];
     let flows: Vec<String> = req
         .headers()
@@ -1286,6 +1292,93 @@ pub async fn handle_set_password<S: AuthStore, M: Mailer>(
                 resp.headers_mut()
                     .insert(HeaderName::from_static("x-csrf-token"), val);
             }
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+/// Request body of [`handle_email_change`].
+#[derive(Deserialize)]
+pub struct EmailChangeReq {
+    /// The address to move the account to.
+    pub email: String,
+    /// The language for the email; else the request's `Accept-Language`.
+    #[serde(default)]
+    pub locale: Option<String>,
+}
+
+/// Start changing the account's email address: a code goes to the new address. Behind
+/// [`require_user`] and [`require_step_up`]. Answers `{ "email" }`, and `409` if another
+/// account has the address.
+pub async fn handle_email_change<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    headers: HeaderMap,
+    Json(req): Json<EmailChangeReq>,
+) -> Response {
+    let client_ip = client_ip_from_headers(&headers);
+    let locale = locale_of(req.locale.as_deref(), &headers);
+    match auth
+        .start_email_change(&authed.user, &req.email, client_ip, locale.as_deref())
+        .await
+    {
+        Ok((email, flow_cookie)) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.email_change,
+                    &flow_cookie,
+                    auth.config().email_code_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+/// Finish an email change with the code sent to the new address; the session rotates. Behind
+/// [`require_user`]. Answers `{ "user", "csrf" }`.
+pub async fn handle_email_change_verify<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    headers: HeaderMap,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let secure = auth.config().secure();
+    let Some(flow_cookie) = read_cookie(&headers, &names.email_change) else {
+        return map_error(AuthError::CodeExpired);
+    };
+    match auth
+        .finish_email_change(&authed.session, &authed.user, &flow_cookie, &req.code)
+        .await
+    {
+        Ok((new_cookie, rotated, user)) => {
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "user": user, "csrf": rotated.csrf_token }),
+            );
+            let max_age = rotated.expires_at - auth.now_unix();
+            let h = resp.headers_mut();
+            h.append(
+                SET_COOKIE,
+                build_set_cookie(&names.session, &new_cookie, max_age, secure),
+            );
+            h.append(SET_COOKIE, build_clear_cookie(&names.email_change, secure));
+            if let Ok(val) = HeaderValue::from_str(&rotated.csrf_token) {
+                h.insert(HeaderName::from_static("x-csrf-token"), val);
+            }
+            resp
+        }
+        Err(err @ (AuthError::CodeExpired | AuthError::Conflict)) => {
+            let mut resp = map_error(err);
+            resp.headers_mut()
+                .append(SET_COOKIE, build_clear_cookie(&names.email_change, secure));
             resp
         }
         Err(err) => map_error(err),

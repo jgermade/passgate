@@ -252,10 +252,10 @@ type Handlers struct {
 	// The signed-in user (CSRF on state-changing methods).
 	Logout, Account, PasskeyRegisterOptions, TOTPSetup, TOTPConfirm http.Handler
 	StepUpOptions, StepUp, StepUpTOTP                               http.Handler
-	Sessions, RevokeSession, RevokeOtherSessions                    http.Handler
+	Sessions, RevokeSession, RevokeOtherSessions, EmailChangeVerify http.Handler
 
 	// The signed-in user and a recent step-up.
-	PasskeyRegister, DeletePasskey, SetPassword, DeleteTOTP http.Handler
+	PasskeyRegister, DeletePasskey, SetPassword, DeleteTOTP, EmailChange http.Handler
 
 	// Device Bound Session Credentials, called by the browser itself.
 	DBSCRegister, DBSCRefresh http.Handler
@@ -294,11 +294,13 @@ func (s *Service) Handlers() Handlers {
 		Sessions:               user(s.handleSessions),
 		RevokeSession:          user(s.handleRevokeSession),
 		RevokeOtherSessions:    user(s.handleRevokeOtherSessions),
+		EmailChangeVerify:      user(s.handleEmailChangeVerify),
 
 		PasskeyRegister: sensitive(s.handlePasskeyRegister),
 		DeletePasskey:   sensitive(s.handleDeletePasskey),
 		SetPassword:     sensitive(s.handleSetPassword),
 		DeleteTOTP:      sensitive(s.handleDeleteTOTP),
+		EmailChange:     sensitive(s.handleEmailChange),
 
 		DBSCRegister: t(http.HandlerFunc(s.handleDBSCRegister)),
 		DBSCRefresh:  t(http.HandlerFunc(s.handleDBSCRefresh)),
@@ -345,6 +347,8 @@ func (s *Service) Routes() []Route {
 		{http.MethodPost, "/api/account/passkeys", h.PasskeyRegister},
 		{http.MethodDelete, "/api/account/passkeys/{id}", h.DeletePasskey},
 		{http.MethodPost, "/api/account/password", h.SetPassword},
+		{http.MethodPost, "/api/account/email", h.EmailChange},
+		{http.MethodPost, "/api/account/email/verify", h.EmailChangeVerify},
 		{http.MethodPost, "/api/account/totp/setup", h.TOTPSetup},
 		{http.MethodPost, "/api/account/totp/confirm", h.TOTPConfirm},
 		{http.MethodDelete, "/api/account/totp", h.DeleteTOTP},
@@ -786,6 +790,54 @@ func (s *Service) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 	s.setCookie(w, s.cfg.CookieNames().Session, newTok, rotated.ExpiresAt)
 	w.Header().Set(csrfHeader, rotated.CSRFToken)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf": rotated.CSRFToken})
+}
+
+func (s *Service) handleEmailChange(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	var req struct {
+		Email  string `json:"email"`
+		Locale string `json:"locale"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	email, flowCookie, err := s.StartEmailChange(r.Context(), a.User, req.Email, clientIP(r), localeOf(req.Locale, r))
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.cfg.CookieNames().EmailChange, flowCookie, s.now().Add(s.cfg.EmailCodeTTL))
+	writeJSON(w, http.StatusOK, map[string]any{"email": email})
+}
+
+func (s *Service) handleEmailChangeVerify(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	names := s.cfg.CookieNames()
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	fc, err := r.Cookie(names.EmailChange)
+	if err != nil || fc.Value == "" {
+		s.writeAuthError(w, ErrCodeExpired)
+		return
+	}
+	newTok, rotated, user, err := s.FinishEmailChange(r.Context(), a.Session, a.User, fc.Value, req.Code)
+	if err != nil {
+		if errors.Is(err, ErrCodeExpired) || errors.Is(err, ErrConflict) {
+			s.clearCookie(w, names.EmailChange)
+		}
+		s.writeAuthError(w, err)
+		return
+	}
+	s.clearCookie(w, names.EmailChange)
+	s.setCookie(w, names.Session, newTok, rotated.ExpiresAt)
+	w.Header().Set(csrfHeader, rotated.CSRFToken)
+	writeJSON(w, http.StatusOK, map[string]any{"user": user, "csrf": rotated.CSRFToken})
 }
 
 func (s *Service) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {

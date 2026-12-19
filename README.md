@@ -291,6 +291,12 @@ applied for you). `list_sessions` / `ListSessions`, `revoke_user_session` / `Rev
 give an account page its "where you're signed in" and "sign out everywhere"; the endpoints
 below serve the same.
 
+**Changing the email address.** `start_email_change` / `StartEmailChange` sends a code to the
+new address and returns a signed flow cookie; `finish_email_change` / `FinishEmailChange` with
+that code moves the account to it (verified) and rotates the session. Nothing changes until the
+new address answers, so an account cannot be moved to a mailbox its owner does not read. A store
+of your own implements `set_user_email` / `SetUserEmail` for it.
+
 **Attempt limits.** `AuthConfig::rate_limits` / `Config.RateLimits`:
 
 | Limit | Default |
@@ -334,6 +340,8 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Rout
 | `POST /api/logout` | User + CSRF | Revoke session and delete stored DBSC public key |
 | `GET /api/account` | User | Return signed-in user, `csrf`, `device_bound`, `passkeys`, and `step_up_methods` |
 | `POST /api/account/password` | User + CSRF + Step-Up | Set or change password and rotate session |
+| `POST /api/account/email` | User + CSRF + Step-Up | Start an email change: `{"email"}`; a code goes to the new address (`409` if another account has it) |
+| `POST /api/account/email/verify` | User + CSRF | Finish it with `{"code"}`: the account takes the address, verified, and the session rotates; returns `{"user", "csrf"}` |
 | `POST /api/account/totp/setup` | User + CSRF | Generate new encrypted TOTP secret and `otpauth://` URI |
 | `POST /api/account/totp/confirm` | User + CSRF | Verify first TOTP code, activate TOTP, rotate session, return 8 recovery codes |
 | `DELETE /api/account/totp` | User + CSRF + Step-Up | Disable TOTP and remove recovery codes |

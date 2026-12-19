@@ -164,6 +164,7 @@ type CookieNames struct {
 	StepUp      string
 	MFA         string
 	EmailVerify string
+	EmailChange string
 }
 
 // DefaultConfig builds a Config with secure defaults for publicURL, rpName, and secret.
@@ -404,5 +405,6 @@ func (c Config) CookieNames() CookieNames {
 		StepUp:      prefix + base + "-stepup",
 		MFA:         prefix + base + "-2fa",
 		EmailVerify: prefix + base + "-verify",
+		EmailChange: prefix + base + "-newemail",
 	}
 }

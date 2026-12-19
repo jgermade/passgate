@@ -533,6 +533,24 @@ func (s *Store) MarkEmailVerified(ctx context.Context, userID int64, now time.Ti
 	return s.UserByID(ctx, userID)
 }
 
+func (s *Store) SetUserEmail(ctx context.Context, userID int64, rawEmail string, verifiedAt int64) (*passgate.User, error) {
+	email := passgate.NormalizeEmail(rawEmail)
+	if email == "" {
+		return nil, passgate.ErrInvalidInput
+	}
+	res, err := s.exec(ctx, `UPDATE PFX_users SET email = ?, email_verified_at = ? WHERE id = ?`, email, verifiedAt, userID)
+	if isUniqueViolation(err) {
+		return nil, passgate.ErrConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, passgate.ErrNotFound
+	}
+	return s.UserByID(ctx, userID)
+}
+
 func (s *Store) SetUserDisabled(ctx context.Context, userID int64, disabled bool) error {
 	res, err := s.exec(ctx, `UPDATE PFX_users SET disabled = ? WHERE id = ?`, disabled, userID)
 	if err != nil {
