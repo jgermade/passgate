@@ -22,16 +22,19 @@ pub enum CodePurpose {
     VerifyEmail,
     /// Proving the address an account is changing to.
     ChangeEmail,
+    /// Confirming a sensitive action (step-up) by the account's address.
+    StepUp,
 }
 
 impl CodePurpose {
-    /// `"sign_in"`, `"second_factor"`, `"verify_email"` or `"change_email"`.
+    /// `"sign_in"`, `"second_factor"`, `"verify_email"`, `"change_email"` or `"step_up"`.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::SignIn => "sign_in",
             Self::SecondFactor => "second_factor",
             Self::VerifyEmail => "verify_email",
             Self::ChangeEmail => "change_email",
+            Self::StepUp => "step_up",
         }
     }
 }

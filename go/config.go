@@ -165,6 +165,7 @@ type CookieNames struct {
 	MFA         string
 	EmailVerify string
 	EmailChange string
+	StepUpEmail string
 }
 
 // DefaultConfig builds a Config with secure defaults for publicURL, rpName, and secret.
@@ -304,7 +305,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("%w: min_password_len must be between %d and %d", ErrInvalidConfig, MinAllowedPasswordLen, MaxPasswordLen)
 	}
 	for _, f := range c.StepUpFactors {
-		if f != FactorPasskey && f != FactorTOTP {
+		if f != FactorPasskey && f != FactorTOTP && f != FactorEmailOTP {
 			return fmt.Errorf("%w: unsupported step_up factor %q", ErrInvalidConfig, f)
 		}
 	}
@@ -406,5 +407,6 @@ func (c Config) CookieNames() CookieNames {
 		MFA:         prefix + base + "-2fa",
 		EmailVerify: prefix + base + "-verify",
 		EmailChange: prefix + base + "-newemail",
+		StepUpEmail: prefix + base + "-stepup-email",
 	}
 }

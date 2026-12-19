@@ -159,6 +159,13 @@ struct MfaEmailFlow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct StepUpEmailFlow {
+    flow_id: String,
+    user_id: i64,
+    session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct EmailChangeFlow {
     flow_id: String,
     user_id: i64,
@@ -1899,7 +1906,89 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         })
     }
 
-    /// Return the step-up factors currently enrolled for `user` and permitted by config.
+    /// Start step-up by email code (when `Factor::EmailOtp` is in `cfg.step_up_factors`): a
+    /// code goes to the account's verified address. Returns `(email, signed_flow_cookie)`; the
+    /// flow is bound to this session.
+    pub async fn start_step_up_email(
+        &self,
+        sess: &Session,
+        user: &User,
+        client_ip: &str,
+        locale: Option<&str>,
+    ) -> Result<(String, String)> {
+        if !self.cfg().allows_step_up(Factor::EmailOtp) {
+            return Err(AuthError::NotFound);
+        }
+        if !user.email_verified() {
+            return Err(AuthError::Forbidden(
+                "no verified email address on account".into(),
+            ));
+        }
+        let now = self.now_unix();
+        if !self.codes.allow_request(&user.email, client_ip, now) {
+            return Err(AuthError::RateLimited);
+        }
+        let flow = StepUpEmailFlow {
+            flow_id: random_token(16),
+            user_id: user.id,
+            session_id: sess.id.clone(),
+        };
+        let code = six_digits();
+        self.codes
+            .add(&flow.flow_id, &code, now, self.cfg().email_code_ttl);
+        self.mailer
+            .send_code(EmailCode {
+                to: user.email.clone(),
+                code,
+                ttl: self.cfg().email_code_ttl,
+                purpose: CodePurpose::StepUp,
+                locale: locale.map(str::to_string),
+                user_id: Some(user.id),
+            })
+            .await?;
+        let signed = self
+            .signer
+            .sign("step-up-email", &flow, now, self.cfg().email_code_ttl);
+        Ok((user.email.clone(), signed))
+    }
+
+    /// Finish step-up by email code: rotates the session and issues a single-use
+    /// `X-Step-Up-Token`, as the other step-up factors do.
+    pub async fn finish_step_up_email(
+        &self,
+        sess: &Session,
+        user: &User,
+        flow_cookie: &str,
+        raw_code: &str,
+    ) -> Result<StepUpResult> {
+        if !self.cfg().allows_step_up(Factor::EmailOtp) {
+            return Err(AuthError::NotFound);
+        }
+        let now = self.now_unix();
+        let flow: StepUpEmailFlow = self
+            .signer
+            .verify("step-up-email", flow_cookie, now)
+            .map_err(|_| AuthError::CodeExpired)?;
+        if flow.user_id != user.id || flow.session_id != sess.id {
+            return Err(AuthError::Unauthenticated);
+        }
+        let code: String = raw_code.split_whitespace().collect();
+        match self.codes.check(&flow.flow_id, &code, now) {
+            CodeCheck::Wrong => return Err(AuthError::InvalidCode),
+            CodeCheck::Expired => return Err(AuthError::CodeExpired),
+            CodeCheck::Ok => {}
+        }
+        let (cookie_token, rotated) = self.rotate_session_inner(sess, now).await?;
+        let step_up_token = self.step_up.issue(&rotated.id, user.id, now);
+        Ok(StepUpResult {
+            step_up_token,
+            cookie_token,
+            session: rotated,
+        })
+    }
+
+    /// Return the step-up factors currently enrolled for `user` and permitted by config. A
+    /// verified email address counts as enrolled for `Factor::EmailOtp`.
     pub async fn available_step_up_factors(&self, user: &User) -> Result<Vec<Factor>> {
         let mut out = Vec::new();
         if self.cfg().allows_step_up(Factor::Passkey)
@@ -1909,6 +1998,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
         if self.cfg().allows_step_up(Factor::Totp) && self.has_confirmed_totp(user.id).await? {
             out.push(Factor::Totp);
+        }
+        if self.cfg().allows_step_up(Factor::EmailOtp) && user.email_verified() {
+            out.push(Factor::EmailOtp);
         }
         Ok(out)
     }

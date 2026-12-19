@@ -1,6 +1,6 @@
 # passgate
 
-Reusable **Rust crate** and **Go module** implementing composable authentication factors — **Email/Username + 6-digit OTP**, **Email/Username + Password (Argon2id)**, **TOTP (RFC 6238)**, and **WebAuthn Passkeys** — backed by **Device Bound Session Credentials (DBSC)**, **short-lived sessions with idle & absolute expiration**, **session ID rotation**, and **passkey / TOTP step-up** for sensitive actions.
+Reusable **Rust crate** and **Go module** implementing composable authentication factors — **Email/Username + 6-digit OTP**, **Email/Username + Password (Argon2id)**, **TOTP (RFC 6238)**, and **WebAuthn Passkeys** — backed by **Device Bound Session Credentials (DBSC)**, **short-lived sessions with idle & absolute expiration**, **session ID rotation**, and **passkey / TOTP / email-code step-up** for sensitive actions.
 
 ## Composable Authentication Factors
 
@@ -8,7 +8,7 @@ Every integration picks which factors are allowed for **primary login** (`primar
 
 | Factor | Wire name | Primary login | 2FA | Step-up |
 | --- | --- | --- | --- | --- |
-| **Email / Username + OTP** | `email_otp` | 6-digit OTP sent to email (username resolves email) | Yes | — |
+| **Email / Username + OTP** | `email_otp` | 6-digit OTP sent to email (username resolves email) | Yes | Yes (verified address) |
 | **Password** | `password` | Email and/or username + Argon2id password | Yes | — |
 | **TOTP (RFC 6238)** | `totp` | Standalone 6-digit TOTP (no email/username) | Yes (+ recovery codes) | Yes |
 | **Passkey (WebAuthn)** | `passkey` | Discoverable resident passkey (`UV=required`) | Yes | Yes |
@@ -21,6 +21,13 @@ Example policies per application:
 - `TOTP` (no email/username), 2FA `email` or `passkey?`: `primary: [Totp]`, `second: [EmailOtp, Passkey]`
 
 Defaults remain `[EmailOtp, Passkey]` primary with no 2FA and `[Passkey]` step-up.
+
+A step-up factor counts once the user has it: a passkey, a confirmed TOTP, or, for `EmailOtp`,
+a verified email address. With `EmailOtp` among the step-up factors, every user with a verified
+address confirms sensitive actions with a code sent there (`CodePurpose::StepUp` /
+`PurposeStepUp`), the code bound to the session that asked for it. It is the weakest of the
+three (it proves the mailbox, not the device), so offer it beside passkeys or TOTP for accounts
+that have neither.
 
 ## Security Features
 
@@ -391,6 +398,8 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Rout
 | `POST /api/auth/step-up/options` | User + CSRF | Start user-verified passkey step-up ceremony |
 | `POST /api/auth/step-up` | User + CSRF | Verify passkey, rotate session, return single-use `step_up_token` + new `csrf` |
 | `POST /api/auth/step-up/totp` | User + CSRF | Verify TOTP code for step-up, rotate session, return single-use `step_up_token` + new `csrf` |
+| `POST /api/auth/step-up/email` | User + CSRF | Send a step-up code to the account's verified address; returns `{"email"}` |
+| `POST /api/auth/step-up/email/verify` | User + CSRF | Verify it with `{"code"}`, rotate session, return single-use `step_up_token` + new `csrf` |
 | `POST /auth/dbsc/register` | Session cookie | Bind ES256/RS256 public JWK to session, return DBSC instructions |
 | `POST /auth/dbsc/refresh` | `Sec-Secure-Session-Id` | Issue challenge (`403`), retry stale cached challenge (`403`), rotate short cookie (`200`), or terminate (`401`) |
 

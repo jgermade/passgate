@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
 use passgate::{
-    AuthConfig, AuthError, Clock, DbscRefreshOutcome, Limit, MemoryMailer, MemoryStore, MockClock,
-    PassGate, SessionStore, UserStore,
+    AuthConfig, AuthError, Clock, DbscRefreshOutcome, Factor, Limit, MemoryMailer, MemoryStore,
+    MockClock, PassGate, SessionStore, UserStore,
 };
 
 fn test_config(url: &str) -> AuthConfig {
@@ -1006,4 +1006,112 @@ async fn tokens_of_the_application_s_own() {
     );
     clock.advance(Duration::from_secs(61));
     assert!(auth.verify_token::<String>("invite", &tok).is_err());
+}
+
+#[tokio::test]
+async fn step_up_by_email_code() {
+    let store = Arc::new(MemoryStore::new());
+    let mailer = Arc::new(MemoryMailer::new());
+    let mut cfg = test_config("https://app.example.com");
+    cfg.step_up_factors = vec![Factor::EmailOtp];
+    let auth = PassGate::new(cfg, store.clone(), mailer.clone()).unwrap();
+    let user = store
+        .create_user(Some("ana@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+    let other = store
+        .create_user(Some("bo@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+    let unverified = store
+        .create_user(Some("cy@example.com"), None, 0, 1)
+        .await
+        .unwrap();
+    let sess = auth.start_session(&user, None).await.unwrap().session;
+    let other_sess = auth.start_session(&user, None).await.unwrap().session;
+
+    // A verified address counts as enrolled: sensitive actions now ask for a step-up.
+    assert_eq!(
+        auth.available_step_up_factors(&user).await.unwrap(),
+        vec![Factor::EmailOtp]
+    );
+    assert!(matches!(
+        auth.verify_step_up(&sess, &user, None).await,
+        Err(AuthError::StepUpRequired)
+    ));
+    // An unverified one does not: no code goes to an address nobody confirmed.
+    assert!(
+        auth.available_step_up_factors(&unverified)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let unverified_sess = auth.start_session(&unverified, None).await.unwrap().session;
+    assert!(matches!(
+        auth.start_step_up_email(&unverified_sess, &unverified, "1.1.1.1", None)
+            .await,
+        Err(AuthError::Forbidden(_))
+    ));
+
+    let (email, flow) = auth
+        .start_step_up_email(&sess, &user, "1.1.1.1", Some("es"))
+        .await
+        .unwrap();
+    assert_eq!(email, "ana@example.com");
+    let sent = mailer.last().expect("code sent");
+    assert_eq!(sent.to, "ana@example.com");
+    assert_eq!(sent.purpose, passgate::CodePurpose::StepUp);
+    assert_eq!(sent.locale.as_deref(), Some("es"));
+
+    // The flow belongs to this user and this session.
+    assert!(matches!(
+        auth.finish_step_up_email(&sess, &other, &flow, &sent.code)
+            .await,
+        Err(AuthError::Unauthenticated)
+    ));
+    assert!(matches!(
+        auth.finish_step_up_email(&other_sess, &user, &flow, &sent.code)
+            .await,
+        Err(AuthError::Unauthenticated)
+    ));
+    assert!(matches!(
+        auth.finish_step_up_email(&sess, &user, &flow, "000000")
+            .await,
+        Err(AuthError::InvalidCode)
+    ));
+
+    let res = auth
+        .finish_step_up_email(&sess, &user, &flow, &sent.code)
+        .await
+        .unwrap();
+    assert_ne!(res.session.id, sess.id, "the session rotates");
+    // The code is single-use.
+    assert!(matches!(
+        auth.finish_step_up_email(&res.session, &user, &flow, &sent.code)
+            .await,
+        Err(AuthError::Unauthenticated | AuthError::CodeExpired)
+    ));
+    // The token passes once, on the rotated session.
+    auth.verify_step_up(&res.session, &user, Some(&res.step_up_token))
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.verify_step_up(&res.session, &user, Some(&res.step_up_token))
+            .await,
+        Err(AuthError::StepUpRequired)
+    ));
+
+    // Not configured, it is not offered.
+    let plain = PassGate::new(
+        test_config("https://app.example.com"),
+        store.clone(),
+        mailer.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        plain
+            .start_step_up_email(&sess, &user, "1.1.1.1", None)
+            .await,
+        Err(AuthError::NotFound)
+    ));
 }

@@ -37,6 +37,8 @@ func (m terminalMailer) write(msg passgate.EmailCode) (subject, body string) {
 			action = "verificar tu dirección"
 		case passgate.PurposeChangeEmail:
 			action = "confirmar tu nueva dirección"
+		case passgate.PurposeStepUp:
+			action = "confirmar una acción sensible"
 		}
 		return fmt.Sprintf("%s es tu código de %s", msg.Code, m.appName),
 			fmt.Sprintf("Usa %s para %s. Caduca en %d minutos.", msg.Code, action, mins)
@@ -47,6 +49,8 @@ func (m terminalMailer) write(msg passgate.EmailCode) (subject, body string) {
 		action = "verify your address"
 	case passgate.PurposeChangeEmail:
 		action = "confirm your new address"
+	case passgate.PurposeStepUp:
+		action = "confirm a sensitive action"
 	}
 	return fmt.Sprintf("%s is your %s code", msg.Code, m.appName),
 		fmt.Sprintf("Use %s to %s. It expires in %d minutes.", msg.Code, action, mins)

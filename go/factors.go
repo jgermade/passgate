@@ -799,7 +799,71 @@ func (s *Service) StepUpTOTP(ctx context.Context, sess *Session, user *User, raw
 	}, nil
 }
 
-// AvailableStepUpFactors returns the step-up factors enrolled for user and permitted by Config.
+type stepUpEmailFlow struct {
+	FlowID    string `json:"flow_id"`
+	UserID    int64  `json:"user_id"`
+	SessionID string `json:"session_id"`
+}
+
+// StartStepUpEmail starts step-up by email code (when FactorEmailOTP is in
+// Config.StepUpFactors): a code goes to the account's verified address. It
+// returns the address and a signed flow cookie, bound to this session, for
+// FinishStepUpEmail.
+func (s *Service) StartStepUpEmail(ctx context.Context, sess *Session, user *User, clientIP, locale string) (string, string, error) {
+	if !s.conf().AllowsStepUp(FactorEmailOTP) {
+		return "", "", ErrNotFound
+	}
+	if !user.EmailVerified() {
+		return "", "", fmt.Errorf("%w: no verified email address on account", ErrForbidden)
+	}
+	now := s.now()
+	if !s.codes.allowRequest(user.Email, clientIP, now) {
+		return "", "", ErrRateLimited
+	}
+	flow := stepUpEmailFlow{FlowID: RandomToken(16), UserID: user.ID, SessionID: sess.ID}
+	code := sixDigits()
+	s.codes.add(flow.FlowID, code, now, s.conf().EmailCodeTTL)
+	if err := s.mailer.SendCode(ctx, EmailCode{To: user.Email, Code: code, TTL: s.conf().EmailCodeTTL, Purpose: PurposeStepUp, Locale: locale, UserID: user.ID}); err != nil {
+		return "", "", err
+	}
+	return user.Email, s.signer.sign("step-up-email", flow, now, s.conf().EmailCodeTTL), nil
+}
+
+// FinishStepUpEmail finishes step-up by email code: it rotates the session and
+// issues a single-use X-Step-Up-Token, as the other step-up factors do.
+func (s *Service) FinishStepUpEmail(ctx context.Context, sess *Session, user *User, flowCookie, rawCode string) (*StepUpResult, error) {
+	if !s.conf().AllowsStepUp(FactorEmailOTP) {
+		return nil, ErrNotFound
+	}
+	now := s.now()
+	var flow stepUpEmailFlow
+	if err := s.signer.verify("step-up-email", flowCookie, now, &flow); err != nil {
+		return nil, ErrCodeExpired
+	}
+	if flow.UserID != user.ID || flow.SessionID != sess.ID {
+		return nil, ErrUnauthenticated
+	}
+	code := strings.Join(strings.Fields(rawCode), "")
+	switch s.codes.check(flow.FlowID, code, now) {
+	case codeWrong:
+		return nil, ErrInvalidCode
+	case codeExpired:
+		return nil, ErrCodeExpired
+	}
+	cookieTok, rotated, err := s.rotateSession(ctx, sess, now)
+	if err != nil {
+		return nil, err
+	}
+	return &StepUpResult{
+		StepUpToken: s.stepUp.issue(rotated.ID, user.ID, now),
+		CookieToken: cookieTok,
+		Session:     rotated,
+	}, nil
+}
+
+// AvailableStepUpFactors returns the step-up factors enrolled for user and
+// permitted by Config. A verified email address counts as enrolled for
+// FactorEmailOTP.
 func (s *Service) AvailableStepUpFactors(ctx context.Context, user *User) ([]Factor, error) {
 	var out []Factor
 	if s.conf().AllowsStepUp(FactorPasskey) && s.PasskeysEnabled() {
@@ -819,6 +883,9 @@ func (s *Service) AvailableStepUpFactors(ctx context.Context, user *User) ([]Fac
 		if has {
 			out = append(out, FactorTOTP)
 		}
+	}
+	if s.conf().AllowsStepUp(FactorEmailOTP) && user.EmailVerified() {
+		out = append(out, FactorEmailOTP)
 	}
 	return out, nil
 }

@@ -309,6 +309,14 @@ where
         )
         .route("/api/auth/step-up", post(handle_step_up::<S, M>))
         .route("/api/auth/step-up/totp", post(handle_step_up_totp::<S, M>))
+        .route(
+            "/api/auth/step-up/email",
+            post(handle_step_up_email_start::<S, M>),
+        )
+        .route(
+            "/api/auth/step-up/email/verify",
+            post(handle_step_up_email::<S, M>),
+        )
         .merge(sensitive_user)
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -364,6 +372,7 @@ where
         &names.mfa,
         &names.email_verify,
         &names.email_change,
+        &names.step_up_email,
     ];
     let flows: Vec<String> = req
         .headers()
@@ -1485,6 +1494,84 @@ pub async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
                 resp.headers_mut()
                     .insert(HeaderName::from_static("x-csrf-token"), val);
             }
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+/// Step up by email code: send a code to the account's verified address. Behind
+/// [`require_user`]. Answers `{ "email" }`.
+pub async fn handle_step_up_email_start<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    headers: HeaderMap,
+) -> Response {
+    let client_ip = client_ip_from_headers(&headers);
+    let locale = locale_of(None, &headers);
+    match auth
+        .start_step_up_email(&authed.session, &authed.user, client_ip, locale.as_deref())
+        .await
+    {
+        Ok((email, flow_cookie)) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.step_up_email,
+                    &flow_cookie,
+                    auth.config().email_code_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+/// Step up by email code: verify the code. Behind [`require_user`]. Answers
+/// `{ "step_up_token", "csrf" }`; the session rotates.
+pub async fn handle_step_up_email<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    headers: HeaderMap,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let secure = auth.config().secure();
+    let Some(flow_cookie) = read_cookie(&headers, &names.step_up_email) else {
+        return map_error(AuthError::CodeExpired);
+    };
+    match auth
+        .finish_step_up_email(&authed.session, &authed.user, &flow_cookie, &req.code)
+        .await
+    {
+        Ok(res) => {
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "step_up_token": res.step_up_token,
+                    "csrf": res.session.csrf_token,
+                }),
+            );
+            let max_age = res.session.expires_at - auth.now_unix();
+            let h = resp.headers_mut();
+            h.append(
+                SET_COOKIE,
+                build_set_cookie(&names.session, &res.cookie_token, max_age, secure),
+            );
+            h.append(SET_COOKIE, build_clear_cookie(&names.step_up_email, secure));
+            if let Ok(val) = HeaderValue::from_str(&res.session.csrf_token) {
+                h.insert(HeaderName::from_static("x-csrf-token"), val);
+            }
+            resp
+        }
+        Err(err @ AuthError::CodeExpired) => {
+            let mut resp = map_error(err);
+            resp.headers_mut()
+                .append(SET_COOKIE, build_clear_cookie(&names.step_up_email, secure));
             resp
         }
         Err(err) => map_error(err),

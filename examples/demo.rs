@@ -37,6 +37,7 @@ impl TerminalMailer {
                 CodePurpose::SignIn | CodePurpose::SecondFactor => "entrar",
                 CodePurpose::VerifyEmail => "verificar tu dirección",
                 CodePurpose::ChangeEmail => "confirmar tu nueva dirección",
+                CodePurpose::StepUp => "confirmar una acción sensible",
             };
             (
                 format!("{code} es tu código de {app}"),
@@ -47,6 +48,7 @@ impl TerminalMailer {
                 CodePurpose::SignIn | CodePurpose::SecondFactor => "sign in",
                 CodePurpose::VerifyEmail => "verify your address",
                 CodePurpose::ChangeEmail => "confirm your new address",
+                CodePurpose::StepUp => "confirm a sensitive action",
             };
             (
                 format!("{code} is your {app} code"),

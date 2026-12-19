@@ -250,9 +250,9 @@ type Handlers struct {
 	MFATOTP, MFAEmailStart, MFAEmailFinish, MFAPasskeyOptions, MFAPasskey http.Handler
 
 	// The signed-in user (CSRF on state-changing methods).
-	Logout, Account, PasskeyRegisterOptions, TOTPSetup, TOTPConfirm http.Handler
-	StepUpOptions, StepUp, StepUpTOTP                               http.Handler
-	Sessions, RevokeSession, RevokeOtherSessions, EmailChangeVerify http.Handler
+	Logout, Account, PasskeyRegisterOptions, TOTPSetup, TOTPConfirm  http.Handler
+	StepUpOptions, StepUp, StepUpTOTP, StepUpEmailStart, StepUpEmail http.Handler
+	Sessions, RevokeSession, RevokeOtherSessions, EmailChangeVerify  http.Handler
 
 	// The signed-in user and a recent step-up.
 	PasskeyRegister, DeletePasskey, SetPassword, DeleteTOTP, EmailChange http.Handler
@@ -291,6 +291,8 @@ func (s *Service) Handlers() Handlers {
 		StepUpOptions:          user(s.handleStepUpOptions),
 		StepUp:                 user(s.handleStepUp),
 		StepUpTOTP:             user(s.handleStepUpTOTP),
+		StepUpEmailStart:       user(s.handleStepUpEmailStart),
+		StepUpEmail:            user(s.handleStepUpEmail),
 		Sessions:               user(s.handleSessions),
 		RevokeSession:          user(s.handleRevokeSession),
 		RevokeOtherSessions:    user(s.handleRevokeOtherSessions),
@@ -360,6 +362,8 @@ func (s *Service) Routes() []Route {
 		{http.MethodPost, "/api/auth/step-up/options", h.StepUpOptions},
 		{http.MethodPost, "/api/auth/step-up", h.StepUp},
 		{http.MethodPost, "/api/auth/step-up/totp", h.StepUpTOTP},
+		{http.MethodPost, "/api/auth/step-up/email", h.StepUpEmailStart},
+		{http.MethodPost, "/api/auth/step-up/email/verify", h.StepUpEmail},
 
 		{http.MethodPost, s.conf().DBSCRegisterPath, h.DBSCRegister},
 		{http.MethodPost, s.conf().DBSCRefreshPath, h.DBSCRefresh},
@@ -903,6 +907,49 @@ func (s *Service) handleStepUpTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setCookie(w, s.conf().CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
+	w.Header().Set(csrfHeader, res.Session.CSRFToken)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"step_up_token": res.StepUpToken,
+		"csrf":          res.Session.CSRFToken,
+	})
+}
+
+func (s *Service) handleStepUpEmailStart(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	email, flowCookie, err := s.StartStepUpEmail(r.Context(), a.Session, a.User, clientIP(r), localeOf("", r))
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.conf().CookieNames().StepUpEmail, flowCookie, s.now().Add(s.conf().EmailCodeTTL))
+	writeJSON(w, http.StatusOK, map[string]any{"email": email})
+}
+
+func (s *Service) handleStepUpEmail(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	names := s.conf().CookieNames()
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	fc, err := r.Cookie(names.StepUpEmail)
+	if err != nil || fc.Value == "" {
+		s.writeAuthError(w, ErrCodeExpired)
+		return
+	}
+	res, err := s.FinishStepUpEmail(r.Context(), a.Session, a.User, fc.Value, req.Code)
+	if err != nil {
+		if errors.Is(err, ErrCodeExpired) {
+			s.clearCookie(w, names.StepUpEmail)
+		}
+		s.writeAuthError(w, err)
+		return
+	}
+	s.clearCookie(w, names.StepUpEmail)
+	s.setCookie(w, names.Session, res.CookieToken, res.Session.ExpiresAt)
 	w.Header().Set(csrfHeader, res.Session.CSRFToken)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"step_up_token": res.StepUpToken,

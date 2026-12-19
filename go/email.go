@@ -22,6 +22,8 @@ const (
 	PurposeVerifyEmail CodePurpose = "verify_email"
 	// PurposeChangeEmail: proving the address an account is changing to.
 	PurposeChangeEmail CodePurpose = "change_email"
+	// PurposeStepUp: confirming a sensitive action (step-up) by the account's address.
+	PurposeStepUp CodePurpose = "step_up"
 )
 
 // EmailCode is a one-time code delivered by a Mailer: to whom, what for, and in

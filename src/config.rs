@@ -176,6 +176,7 @@ pub struct CookieNames {
     pub mfa: String,
     pub email_verify: String,
     pub email_change: String,
+    pub step_up_email: String,
 }
 
 impl AuthConfig {
@@ -316,7 +317,7 @@ impl AuthConfig {
             ));
         }
         for f in &self.step_up_factors {
-            if !matches!(f, Factor::Passkey | Factor::Totp) {
+            if !matches!(f, Factor::Passkey | Factor::Totp | Factor::EmailOtp) {
                 return Err(AuthError::InvalidConfig(format!(
                     "unsupported step_up factor: {}",
                     f.as_str()
@@ -413,6 +414,7 @@ impl AuthConfig {
             mfa: format!("{prefix}{base}-2fa"),
             email_verify: format!("{prefix}{base}-verify"),
             email_change: format!("{prefix}{base}-newemail"),
+            step_up_email: format!("{prefix}{base}-stepup-email"),
         }
     }
 }

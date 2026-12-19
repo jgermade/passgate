@@ -1093,3 +1093,118 @@ fn sqlite_with_users()
     let sqlite = passgate::SqliteStore::open_in_memory().unwrap();
     passgate::Stores::new(passgate::MemoryStore::new(), sqlite.clone(), sqlite)
 }
+
+#[tokio::test]
+async fn step_up_by_email_over_http() {
+    let store = Arc::new(sqlite_with_users());
+    let mailer = Arc::new(MemoryMailer::new());
+    let mut cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x79; 32]).unwrap();
+    cfg.step_up_factors = vec![passgate::Factor::EmailOtp];
+    let auth = Arc::new(PassGate::new(cfg, store.clone(), mailer.clone()).unwrap());
+    let app = passgate::axum::router(auth.clone());
+    let mut jar = CookieJar::default();
+
+    async fn post(
+        app: &Router,
+        jar: &mut CookieJar,
+        csrf: &str,
+        step_up: &str,
+        uri: &str,
+        body: String,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(ORIGIN, ORIGIN_URL)
+                    .header(COOKIE, jar.header_value())
+                    .header("X-CSRF-Token", csrf)
+                    .header("X-Step-Up-Token", step_up)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        jar.absorb(resp.headers());
+        let status = resp.status();
+        (status, read_json(resp).await)
+    }
+
+    post(
+        &app,
+        &mut jar,
+        "",
+        "",
+        "/api/login/email",
+        r#"{"email":"ana@example.com"}"#.into(),
+    )
+    .await;
+    let code = mailer.last().unwrap().code;
+    let (status, body) = post(
+        &app,
+        &mut jar,
+        "",
+        "",
+        "/api/login/code",
+        format!(r#"{{"code":"{code}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csrf = body["csrf"].as_str().unwrap().to_string();
+
+    // The verified address is a step-up factor, so a sensitive action asks for one.
+    let change = r#"{"email":"ana@new.example"}"#;
+    let (status, _) = post(
+        &app,
+        &mut jar,
+        &csrf,
+        "",
+        "/api/account/email",
+        change.into(),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+
+    let (status, body) = post(
+        &app,
+        &mut jar,
+        &csrf,
+        "",
+        "/api/auth/step-up/email",
+        "{}".into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["email"], "ana@example.com");
+    assert!(jar.get("__Host-passgate-stepup-email").is_some());
+    let sent = mailer.last().unwrap();
+    assert_eq!(sent.purpose, passgate::CodePurpose::StepUp);
+
+    let (status, body) = post(
+        &app,
+        &mut jar,
+        &csrf,
+        "",
+        "/api/auth/step-up/email/verify",
+        format!(r#"{{"code":"{}"}}"#, sent.code),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let csrf = body["csrf"].as_str().unwrap().to_string();
+    let token = body["step_up_token"].as_str().unwrap().to_string();
+    assert!(jar.get("__Host-passgate-stepup-email").is_none());
+
+    let (status, body) = post(
+        &app,
+        &mut jar,
+        &csrf,
+        &token,
+        "/api/account/email",
+        change.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
