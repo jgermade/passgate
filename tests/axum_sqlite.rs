@@ -22,7 +22,8 @@ use tower::ServiceExt;
 
 use passgate::axum::{Authenticated, require_step_up, require_user};
 use passgate::{
-    AuthConfig, AuthStore, Clock, MemoryMailer, MockClock, PassGate, STEP_UP_HEADER, SqliteStore,
+    AuthConfig, Clock, MemoryMailer, MockClock, PassGate, STEP_UP_HEADER, SessionStore,
+    SqliteStore, UserStore,
 };
 
 const ORIGIN_URL: &str = "https://app.example.com";

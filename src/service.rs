@@ -233,7 +233,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 continue;
             }
             let available = match f {
-                Factor::Totp => user.totp_enabled,
+                Factor::Totp => self.has_confirmed_totp(user.id).await?,
                 Factor::Passkey => {
                     self.passkeys_enabled()
                         && !self.store.passkeys_by_user(user.id).await?.is_empty()
@@ -681,11 +681,18 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let mut matched: Option<(User, i64)> = None;
         let mut match_count: usize = 0;
 
-        for (user, rec) in entries {
+        for rec in entries {
             let Ok(secret) = decrypt_secret(&self.cfg.secret, &rec.secret_enc) else {
                 continue;
             };
             if let Some(step) = verify_totp_code(&secret, raw_code, now, rec.last_step) {
+                // The users store keeps who is disabled: their codes do not count.
+                let Ok(user) = self.store.user_by_id(rec.user_id).await else {
+                    continue;
+                };
+                if user.disabled {
+                    continue;
+                }
                 match_count += 1;
                 if match_count == 1 {
                     matched = Some((user, step));
@@ -956,7 +963,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
         let now = self.now_unix();
         if let Some(prev_tok) = previous_session_token
-            && let Ok((prev_sess, _)) = self.store.session_by_token(prev_tok, now).await
+            && let Ok(prev_sess) = self.store.session_by_token(prev_tok, now).await
         {
             self.revoke_session(&prev_sess).await?;
         }
@@ -970,6 +977,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 self.cfg.session_max_ttl,
             )
             .await?;
+        self.store.record_login(user.id, now).await?;
         let challenge = self.dbsc.issue("reg", &session.id, now);
         let reg_hdr = format_registration_header(&self.cfg.dbsc_register_path, &challenge);
         Ok(StartedSession {
@@ -989,17 +997,15 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     ///   cookie expiry is never extended without cryptographic proof at `/auth/dbsc/refresh`.
     pub async fn authenticate_cookie(&self, token: &str) -> Result<(Session, User)> {
         let now = self.now_unix();
-        let (mut sess, user) =
-            self.store
-                .session_by_token(token, now)
-                .await
-                .map_err(|e| match e {
-                    AuthError::NotFound => AuthError::Unauthenticated,
-                    other => other,
-                })?;
-        if user.disabled || !self.email_policy_allows(&user) {
-            return Err(AuthError::Unauthenticated);
-        }
+        let mut sess = self
+            .store
+            .session_by_token(token, now)
+            .await
+            .map_err(|e| match e {
+                AuthError::NotFound => AuthError::Unauthenticated,
+                other => other,
+            })?;
+        let user = self.session_user(&sess).await?;
         let idle_secs = self.cfg.session_idle_ttl.as_secs() as i64;
         let cookie_secs = self.cfg.session_cookie_ttl.as_secs() as i64;
         if !sess.is_device_bound()
@@ -1029,6 +1035,49 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 .await;
         }
         Ok((sess, user))
+    }
+
+    /// The signed-in user of a live session: found, enabled and allowed, with
+    /// `totp_enabled` read from the credentials store.
+    async fn session_user(&self, sess: &Session) -> Result<User> {
+        let mut user = self
+            .store
+            .user_by_id(sess.user_id)
+            .await
+            .map_err(|e| match e {
+                AuthError::NotFound => AuthError::Unauthenticated,
+                other => other,
+            })?;
+        if user.disabled || !self.email_policy_allows(&user) {
+            return Err(AuthError::Unauthenticated);
+        }
+        user.totp_enabled = self.has_confirmed_totp(user.id).await?;
+        Ok(user)
+    }
+
+    /// True when `user_id` has a confirmed TOTP enrollment.
+    async fn has_confirmed_totp(&self, user_id: i64) -> Result<bool> {
+        Ok(self
+            .store
+            .totp_by_user(user_id)
+            .await?
+            .is_some_and(|rec| rec.confirmed_at > 0))
+    }
+
+    /// Disable or re-enable a user; disabling revokes all of their sessions.
+    pub async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
+        self.store.set_user_disabled(user_id, disabled).await?;
+        if disabled {
+            self.store.delete_user_sessions(user_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete a user with their sessions, TOTP enrollment, recovery codes and passkeys.
+    pub async fn delete_user(&self, user_id: i64) -> Result<()> {
+        self.store.delete_user_sessions(user_id).await?;
+        self.store.delete_user_credentials(user_id).await?;
+        self.store.delete_user(user_id).await
     }
 
     /// Revoke a session, deleting its row and any bound DBSC public key as well as
@@ -1094,7 +1143,15 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             });
         }
         let now = self.now_unix();
-        let (sess, user) = match self.store.session_by_dbsc_id(&dbsc_id, now).await {
+        let found = match self.store.session_by_dbsc_id(&dbsc_id, now).await {
+            Ok(sess) => self
+                .store
+                .user_by_id(sess.user_id)
+                .await
+                .map(|user| (sess, user)),
+            Err(err) => Err(err),
+        };
+        let (sess, user) = match found {
             Ok(pair) => pair,
             Err(_) => {
                 self.dbsc.revoke("ref", &dbsc_id);
@@ -1407,7 +1464,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         {
             out.push(Factor::Passkey);
         }
-        if self.cfg.allows_step_up(Factor::Totp) && user.totp_enabled {
+        if self.cfg.allows_step_up(Factor::Totp) && self.has_confirmed_totp(user.id).await? {
             out.push(Factor::Totp);
         }
         Ok(out)

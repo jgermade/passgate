@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
 use passgate::{
-    AuthConfig, AuthError, AuthStore, Clock, DbscRefreshOutcome, MemoryMailer, MemoryStore,
-    MockClock, PassGate,
+    AuthConfig, AuthError, Clock, DbscRefreshOutcome, MemoryMailer, MemoryStore, MockClock,
+    PassGate, SessionStore, UserStore,
 };
 
 fn test_config(url: &str) -> AuthConfig {
@@ -698,4 +698,47 @@ async fn passkey_registration_login_step_up_and_rotation() {
         .await
         .unwrap();
     assert_eq!(logged_in.user.id, user.id);
+}
+
+// Users kept in one store (an application's own table, say), credentials and sessions in
+// another, joined with `Stores`: sign-in, sessions and disabling work across them.
+#[tokio::test]
+async fn stores_join_users_with_sessions_kept_elsewhere() {
+    use passgate::Stores;
+    let clock = Arc::new(MockClock::from_unix(1_700_000_000));
+    let users = MemoryStore::new();
+    let user = users
+        .create_user(
+            Some("zoe@example.com"),
+            None,
+            None,
+            1_700_000_000,
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+    let store = Arc::new(Stores::new(users, MemoryStore::new(), MemoryStore::new()));
+    let cfg = AuthConfig::new("https://app.example.com", "App", vec![7u8; 32]).unwrap();
+    let auth = PassGate::new(cfg, store.clone(), Arc::new(MemoryMailer::default()))
+        .unwrap()
+        .with_clock(clock.clone());
+
+    let started = auth.start_session(&user, None).await.unwrap();
+    let (_, signed_in) = auth
+        .authenticate_cookie(&started.cookie_token)
+        .await
+        .unwrap();
+    assert_eq!(signed_in.id, user.id);
+    assert!(store.users.user_by_id(user.id).await.unwrap().last_login_at > 0);
+
+    auth.set_user_disabled(user.id, true).await.unwrap();
+    assert!(
+        auth.authenticate_cookie(&started.cookie_token)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.sessions.delete_user_sessions(user.id).await.unwrap(),
+        0
+    );
 }

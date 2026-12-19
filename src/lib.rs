@@ -45,8 +45,8 @@ pub use service::{
 };
 pub use stepup::STEP_UP_HEADER;
 pub use store::{
-    AuthStore, MemoryStore, PasskeyRecord, Session, TotpRecord, User, normalize_email,
-    normalize_username, validate_username,
+    AuthStore, CredentialStore, MemoryStore, PasskeyRecord, Session, SessionStore, Stores,
+    TotpRecord, User, UserStore, normalize_email, normalize_username, validate_username,
 };
 
 #[cfg(feature = "mailgun")]

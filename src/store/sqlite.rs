@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::crypto::{hash_token, random_token};
 use crate::error::{AuthError, Result};
 use crate::store::{
-    AuthStore, DBSC_ROTATION_GRACE_SECS, PasskeyRecord, Session, TotpRecord, User, normalize_email,
-    normalize_username,
+    CredentialStore, DBSC_ROTATION_GRACE_SECS, PasskeyRecord, Session, SessionStore, TotpRecord,
+    User, UserStore, normalize_email, normalize_username,
 };
 
 /// SQLite-backed [`AuthStore`] with automatic migrations, foreign keys, and WAL mode.
@@ -197,17 +197,13 @@ fn scan_totp(row: &Row<'_>, offset: usize) -> rusqlite::Result<TotpRecord> {
     })
 }
 
-const SESSION_USER_SELECT: &str = "
+const SESSION_SELECT: &str = "
     SELECT s.id, s.user_id, s.csrf_token, s.created_at, s.expires_at,
-           s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg,
-           u.id, u.email, u.username, u.webauthn_id, u.disabled, u.created_at, u.last_login_at,
-           u.email_verified_at, (u.password_hash != ''), COALESCE(t.confirmed_at > 0, 0)
-    FROM sessions s
-    JOIN users u ON u.id = s.user_id
-    LEFT JOIN user_totp t ON t.user_id = u.id ";
+           s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg
+    FROM sessions s ";
 
-fn scan_session_user(row: &Row<'_>) -> rusqlite::Result<(Session, User)> {
-    let sess = Session {
+fn scan_session(row: &Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
         id: row.get(0)?,
         user_id: row.get(1)?,
         csrf_token: row.get(2)?,
@@ -220,9 +216,7 @@ fn scan_session_user(row: &Row<'_>) -> rusqlite::Result<(Session, User)> {
         dbsc_alg: row.get(9)?,
         prev_token_used: false,
         cookie_extended: false,
-    };
-    let user = scan_user(row, 10)?;
-    Ok((sess, user))
+    })
 }
 
 fn query_user_by_id(conn: &Connection, id: i64) -> Result<User> {
@@ -234,7 +228,7 @@ fn query_user_by_id(conn: &Connection, id: i64) -> Result<User> {
 }
 
 #[async_trait]
-impl AuthStore for SqliteStore {
+impl UserStore for SqliteStore {
     async fn ensure_user(&self, email: &str, now_unix: i64) -> Result<User> {
         let email = normalize_email(email);
         let conn = self.conn.lock().expect("sqlite lock poisoned");
@@ -424,6 +418,19 @@ impl AuthStore for SqliteStore {
         Ok(())
     }
 
+    async fn record_login(&self, user_id: i64, now_unix: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "UPDATE users SET last_login_at = ?1 WHERE id = ?2",
+            params![now_unix, user_id],
+        )
+        .map_err(map_err)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CredentialStore for SqliteStore {
     async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let exists: Option<i64> = conn
@@ -495,18 +502,15 @@ impl AuthStore for SqliteStore {
         .map_err(map_err)
     }
 
-    async fn list_confirmed_totps(&self) -> Result<Vec<(User, TotpRecord)>> {
+    async fn list_confirmed_totps(&self) -> Result<Vec<TotpRecord>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let sql = format!(
-            "SELECT {USER_SELECT_COLS}, t.user_id, t.secret_enc, t.confirmed_at, t.last_step, t.recovery_hashes
-             FROM user_totp t
-             JOIN users u ON u.id = t.user_id
-             WHERE t.confirmed_at > 0 AND u.disabled = 0"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(map_err)?;
-        let rows = stmt
-            .query_map([], |r| Ok((scan_user(r, 0)?, scan_totp(r, 10)?)))
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.user_id, t.secret_enc, t.confirmed_at, t.last_step, t.recovery_hashes
+                 FROM user_totp t WHERE t.confirmed_at > 0",
+            )
             .map_err(map_err)?;
+        let rows = stmt.query_map([], |r| scan_totp(r, 0)).map_err(map_err)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(map_err)?);
@@ -658,6 +662,19 @@ impl AuthStore for SqliteStore {
         Ok(())
     }
 
+    async fn delete_user_credentials(&self, user_id: i64) -> Result<()> {
+        let mut conn = self.conn.lock().expect("sqlite lock poisoned");
+        let tx = conn.transaction().map_err(map_err)?;
+        tx.execute("DELETE FROM user_totp WHERE user_id = ?1", params![user_id])
+            .map_err(map_err)?;
+        tx.execute("DELETE FROM passkeys WHERE user_id = ?1", params![user_id])
+            .map_err(map_err)?;
+        tx.commit().map_err(map_err)
+    }
+}
+
+#[async_trait]
+impl SessionStore for SqliteStore {
     async fn create_session(
         &self,
         user_id: i64,
@@ -703,98 +720,89 @@ impl AuthStore for SqliteStore {
             ],
         )
         .map_err(map_err)?;
-        tx.execute(
-            "UPDATE users SET last_login_at = ?1 WHERE id = ?2",
-            params![now_unix, user_id],
-        )
-        .map_err(map_err)?;
         tx.commit().map_err(map_err)?;
         Ok((token, sess))
     }
 
-    async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<(Session, User)> {
+    async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<Session> {
         let tok_hash = hash_token(token);
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        if let Some((sess, user)) = conn
+        if let Some(sess) = conn
             .query_row(
-                &format!("{SESSION_USER_SELECT} WHERE s.token_hash = ?1"),
+                &format!("{SESSION_SELECT} WHERE s.token_hash = ?1"),
                 params![tok_hash.as_slice()],
-                scan_session_user,
+                scan_session,
             )
             .optional()
             .map_err(map_err)?
         {
-            if user.disabled
-                || now_unix >= sess.expires_at
+            if now_unix >= sess.expires_at
                 || now_unix >= sess.idle_expires_at
                 || now_unix >= sess.absolute_expires_at
             {
                 return Err(AuthError::NotFound);
             }
-            return Ok((sess, user));
+            return Ok(sess);
         }
-        let (mut sess, user) = conn
+        let mut sess = conn
             .query_row(
                 &format!(
-                    "{SESSION_USER_SELECT} WHERE s.prev_token_hash = ?1 AND s.prev_token_expires_at > ?2"
+                    "{SESSION_SELECT} WHERE s.prev_token_hash = ?1 AND s.prev_token_expires_at > ?2"
                 ),
                 params![tok_hash.as_slice(), now_unix],
-                scan_session_user,
+                scan_session,
             )
             .optional()
             .map_err(map_err)?
             .ok_or(AuthError::NotFound)?;
-        if user.disabled || now_unix >= sess.idle_expires_at || now_unix >= sess.absolute_expires_at
-        {
+        if now_unix >= sess.idle_expires_at || now_unix >= sess.absolute_expires_at {
             return Err(AuthError::NotFound);
         }
         sess.prev_token_used = true;
-        Ok((sess, user))
+        Ok(sess)
     }
 
-    async fn session_by_id(&self, id: &str, now_unix: i64) -> Result<(Session, User)> {
+    async fn session_by_id(&self, id: &str, now_unix: i64) -> Result<Session> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let (sess, user) = conn
+        let sess = conn
             .query_row(
-                &format!("{SESSION_USER_SELECT} WHERE s.id = ?1"),
+                &format!("{SESSION_SELECT} WHERE s.id = ?1"),
                 params![id],
-                scan_session_user,
+                scan_session,
             )
             .optional()
             .map_err(map_err)?
             .ok_or(AuthError::NotFound)?;
-        if user.disabled
-            || now_unix >= sess.idle_expires_at
+        if now_unix >= sess.idle_expires_at
             || now_unix >= sess.absolute_expires_at
             || (!sess.is_device_bound() && now_unix >= sess.expires_at)
         {
             return Err(AuthError::NotFound);
         }
-        Ok((sess, user))
+        Ok(sess)
     }
 
-    async fn session_by_dbsc_id(&self, dbsc_id: &str, now_unix: i64) -> Result<(Session, User)> {
+    async fn session_by_dbsc_id(&self, dbsc_id: &str, now_unix: i64) -> Result<Session> {
         if dbsc_id.is_empty() {
             return Err(AuthError::NotFound);
         }
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let (sess, user) = conn
+        let sess = conn
             .query_row(
-                &format!("{SESSION_USER_SELECT} WHERE s.dbsc_id = ?1"),
+                &format!("{SESSION_SELECT} WHERE s.dbsc_id = ?1"),
                 params![dbsc_id],
-                scan_session_user,
+                scan_session,
             )
             .optional()
             .map_err(map_err)?
             .ok_or(AuthError::NotFound)?;
-        if user.disabled
-            || !sess.is_device_bound()
+        if !sess.is_device_bound()
             || now_unix >= sess.idle_expires_at
             || now_unix >= sess.absolute_expires_at
         {
             return Err(AuthError::NotFound);
         }
-        Ok((sess, user))
+        Ok(sess)
     }
 
     async fn bind_session_dbsc(
@@ -808,17 +816,16 @@ impl AuthStore for SqliteStore {
     ) -> Result<(String, Session)> {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction().map_err(map_err)?;
-        let (mut sess, user) = tx
+        let mut sess = tx
             .query_row(
-                &format!("{SESSION_USER_SELECT} WHERE s.id = ?1"),
+                &format!("{SESSION_SELECT} WHERE s.id = ?1"),
                 params![session_id],
-                scan_session_user,
+                scan_session,
             )
             .optional()
             .map_err(map_err)?
             .ok_or(AuthError::NotFound)?;
-        if user.disabled
-            || now_unix >= sess.expires_at
+        if now_unix >= sess.expires_at
             || now_unix >= sess.idle_expires_at
             || now_unix >= sess.absolute_expires_at
         {
@@ -876,17 +883,16 @@ impl AuthStore for SqliteStore {
     ) -> Result<(String, Session)> {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction().map_err(map_err)?;
-        let (mut sess, user) = tx
+        let mut sess = tx
             .query_row(
-                &format!("{SESSION_USER_SELECT} WHERE s.id = ?1"),
+                &format!("{SESSION_SELECT} WHERE s.id = ?1"),
                 params![session_id],
-                scan_session_user,
+                scan_session,
             )
             .optional()
             .map_err(map_err)?
             .ok_or(AuthError::NotFound)?;
-        if user.disabled
-            || !sess.is_device_bound()
+        if !sess.is_device_bound()
             || now_unix >= sess.idle_expires_at
             || now_unix >= sess.absolute_expires_at
         {
@@ -943,17 +949,16 @@ impl AuthStore for SqliteStore {
     ) -> Result<(String, Session)> {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction().map_err(map_err)?;
-        let (mut sess, user) = tx
+        let mut sess = tx
             .query_row(
-                &format!("{SESSION_USER_SELECT} WHERE s.id = ?1"),
+                &format!("{SESSION_SELECT} WHERE s.id = ?1"),
                 params![old_session_id],
-                scan_session_user,
+                scan_session,
             )
             .optional()
             .map_err(map_err)?
             .ok_or(AuthError::NotFound)?;
-        if user.disabled
-            || now_unix >= sess.expires_at
+        if now_unix >= sess.expires_at
             || now_unix >= sess.idle_expires_at
             || now_unix >= sess.absolute_expires_at
         {
@@ -1059,5 +1064,11 @@ impl AuthStore for SqliteStore {
             )
             .map_err(map_err)?;
         Ok(n)
+    }
+
+    async fn delete_user_sessions(&self, user_id: i64) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])
+            .map_err(map_err)
     }
 }

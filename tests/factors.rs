@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use passgate::totp::{TOTP_PERIOD_SECS, base32_decode, totp_at_step};
 use passgate::{
-    AuthConfig, AuthError, AuthStore, Clock, Factor, LoginOutcome, MemoryMailer, MemoryStore,
-    MockClock, PassGate, PasswordSignupOutcome,
+    AuthConfig, AuthError, Clock, CredentialStore, Factor, LoginOutcome, MemoryMailer, MemoryStore,
+    MockClock, PassGate, PasswordSignupOutcome, UserStore,
 };
 
 fn base_config(url: &str) -> AuthConfig {
