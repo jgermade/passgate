@@ -152,6 +152,12 @@ type dbscStore struct {
 	staleRetries map[string]int
 }
 
+func (d *dbscStore) setTTL(ttl time.Duration) {
+	d.mu.Lock()
+	d.ttl = ttl
+	d.mu.Unlock()
+}
+
 func newDBSCStore(ttl time.Duration) *dbscStore {
 	return &dbscStore{
 		ttl:          ttl,

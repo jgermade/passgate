@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -404,7 +405,7 @@ struct PendingCode {
 /// In-memory OTP store with single-use verification, attempt burning, and sliding-window rate limits.
 pub struct CodeStore {
     pending: Mutex<HashMap<String, PendingCode>>,
-    max_attempts: usize,
+    max_attempts: AtomicUsize,
     by_email: RateLimiter,
     by_ip: RateLimiter,
 }
@@ -425,7 +426,7 @@ impl CodeStore {
     pub fn with_limits(limits: &crate::config::RateLimits) -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),
-            max_attempts: limits.code_attempts,
+            max_attempts: AtomicUsize::new(limits.code_attempts),
             by_email: RateLimiter::new(
                 limits.codes_per_email.max,
                 limits.codes_per_email.window.as_secs() as i64,
@@ -435,6 +436,20 @@ impl CodeStore {
                 limits.codes_per_ip.window.as_secs() as i64,
             ),
         }
+    }
+
+    /// Change the limits; requests and guesses already counted keep counting.
+    pub fn set_limits(&self, limits: &crate::config::RateLimits) {
+        self.max_attempts
+            .store(limits.code_attempts, Ordering::Relaxed);
+        self.by_email.set(
+            limits.codes_per_email.max,
+            limits.codes_per_email.window.as_secs() as i64,
+        );
+        self.by_ip.set(
+            limits.codes_per_ip.max,
+            limits.codes_per_ip.window.as_secs() as i64,
+        );
     }
 
     pub fn allow_request(&self, email: &str, client_ip: &str, now_unix: i64) -> bool {
@@ -470,7 +485,7 @@ impl CodeStore {
             return CodeCheck::Ok;
         }
         entry.attempts += 1;
-        if entry.attempts >= self.max_attempts {
+        if entry.attempts >= self.max_attempts.load(Ordering::Relaxed) {
             pending.remove(flow_id);
             return CodeCheck::Expired;
         }
@@ -487,28 +502,34 @@ fn hash_code(flow_id: &str, code: &str) -> [u8; 32] {
 }
 
 struct RateLimiter {
-    max: usize,
-    window_secs: i64,
+    max: AtomicUsize,
+    window_secs: AtomicI64,
     hits: Mutex<HashMap<String, Vec<i64>>>,
 }
 
 impl RateLimiter {
     fn new(max: usize, window_secs: i64) -> Self {
         Self {
-            max,
-            window_secs,
+            max: AtomicUsize::new(max),
+            window_secs: AtomicI64::new(window_secs),
             hits: Mutex::new(HashMap::new()),
         }
     }
 
+    fn set(&self, max: usize, window_secs: i64) {
+        self.max.store(max, Ordering::Relaxed);
+        self.window_secs.store(window_secs, Ordering::Relaxed);
+    }
+
     fn allow(&self, key: &str, now_unix: i64) -> bool {
+        let window_secs = self.window_secs.load(Ordering::Relaxed);
         let mut hits = self.hits.lock().expect("rate limiter lock poisoned");
         if hits.len() > 10_000 {
-            hits.retain(|_, v| v.last().is_some_and(|t| now_unix - *t <= self.window_secs));
+            hits.retain(|_, v| v.last().is_some_and(|t| now_unix - *t <= window_secs));
         }
         let list = hits.entry(key.to_string()).or_default();
-        list.retain(|t| now_unix - *t <= self.window_secs);
-        if list.len() >= self.max {
+        list.retain(|t| now_unix - *t <= window_secs);
+        if list.len() >= self.max.load(Ordering::Relaxed) {
             return false;
         }
         list.push(now_unix);

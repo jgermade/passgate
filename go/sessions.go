@@ -132,7 +132,7 @@ type clientNoter struct {
 func (c *clientNoter) WriteHeader(status int) {
 	if !c.wrote {
 		c.wrote = true
-		name := c.s.cfg.CookieNames().Session
+		name := c.s.conf().CookieNames().Session
 		for _, ck := range (&http.Response{Header: c.Header()}).Cookies() {
 			if ck.Name != name || ck.Value == "" || ck.MaxAge < 0 {
 				continue
@@ -168,7 +168,7 @@ func (s *Service) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if id == a.Session.ID && !a.Session.Bearer {
-		s.clearCookie(w, s.cfg.CookieNames().Session)
+		s.clearCookie(w, s.conf().CookieNames().Session)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

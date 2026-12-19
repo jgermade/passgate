@@ -88,7 +88,7 @@ func (s *Service) setCookie(w http.ResponseWriter, name, value string, expires t
 		Path:     "/",
 		Expires:  expires,
 		HttpOnly: true,
-		Secure:   s.cfg.Secure(),
+		Secure:   s.conf().Secure(),
 		SameSite: http.SameSiteLaxMode,
 	}
 	if !expires.IsZero() {
@@ -109,13 +109,13 @@ func (s *Service) clearCookie(w http.ResponseWriter, name string) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   s.cfg.Secure(),
+		Secure:   s.conf().Secure(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
 func (s *Service) sameOrigin(r *http.Request) bool {
-	origin := s.cfg.Origin()
+	origin := s.conf().Origin()
 	if o := r.Header.Get("Origin"); o != "" {
 		return o == origin
 	}
@@ -161,9 +161,9 @@ func (s *Service) RequireSameOrigin(next http.Handler) http.Handler {
 // a bearer session's token, no cookie read, no Origin or CSRF check (a header the
 // browser never sends by itself).
 func (s *Service) RequireUser(next http.Handler) http.Handler {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if token := bearerToken(r); s.cfg.BearerSessions && token != "" {
+		if token := bearerToken(r); s.conf().BearerSessions && token != "" {
 			sess, user, err := s.AuthenticateBearer(r.Context(), token)
 			if err != nil {
 				s.writeAuthError(w, err)
@@ -361,8 +361,8 @@ func (s *Service) Routes() []Route {
 		{http.MethodPost, "/api/auth/step-up", h.StepUp},
 		{http.MethodPost, "/api/auth/step-up/totp", h.StepUpTOTP},
 
-		{http.MethodPost, s.cfg.DBSCRegisterPath, h.DBSCRegister},
-		{http.MethodPost, s.cfg.DBSCRefreshPath, h.DBSCRefresh},
+		{http.MethodPost, s.conf().DBSCRegisterPath, h.DBSCRegister},
+		{http.MethodPost, s.conf().DBSCRefreshPath, h.DBSCRefresh},
 	}
 }
 
@@ -386,7 +386,7 @@ func pathID(r *http.Request, name string) string {
 }
 
 func (s *Service) writeStartedSession(w http.ResponseWriter, started *StartedSession) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	if started.DBSCRegistrationHeader != "" {
 		w.Header().Set("Secure-Session-Registration", started.DBSCRegistrationHeader)
 	}
@@ -399,7 +399,7 @@ func (s *Service) writeStartedSession(w http.ResponseWriter, started *StartedSes
 
 func (s *Service) writeLoginOutcome(w http.ResponseWriter, outcome *LoginOutcome) {
 	if outcome.MFARequired {
-		s.setCookie(w, s.cfg.CookieNames().MFA, outcome.MFACookie, s.now().Add(s.cfg.MFAFlowTTL))
+		s.setCookie(w, s.conf().CookieNames().MFA, outcome.MFACookie, s.now().Add(s.conf().MFAFlowTTL))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"mfa_required": true,
 			"methods":      outcome.Methods,
@@ -432,17 +432,17 @@ func (s *Service) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().EmailLogin, flowCookie, s.now().Add(s.cfg.EmailCodeTTL))
+	s.setCookie(w, s.conf().CookieNames().EmailLogin, flowCookie, s.now().Add(s.conf().EmailCodeTTL))
 	writeJSON(w, http.StatusOK, map[string]string{"email": email})
 }
 
 func (s *Service) handleEmailCancel(w http.ResponseWriter, _ *http.Request) {
-	s.clearCookie(w, s.cfg.CookieNames().EmailLogin)
+	s.clearCookie(w, s.conf().CookieNames().EmailLogin)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Service) handleCodeLogin(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	fc, err := r.Cookie(names.EmailLogin)
 	if err != nil || fc.Value == "" {
 		s.writeAuthError(w, ErrCodeExpired)
@@ -490,7 +490,7 @@ func (s *Service) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 		ident = strings.TrimSpace(req.Username)
 	}
 	prevTok := ""
-	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
+	if sc, err := r.Cookie(s.conf().CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
 	outcome, err := s.LoginPassword(r.Context(), ident, req.Password, clientIP(r), prevTok)
@@ -510,7 +510,7 @@ func (s *Service) handleTOTPLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prevTok := ""
-	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
+	if sc, err := r.Cookie(s.conf().CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
 	outcome, err := s.LoginTOTP(r.Context(), req.Code, clientIP(r), prevTok)
@@ -533,7 +533,7 @@ func (s *Service) handlePasswordRegister(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	prevTok := ""
-	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
+	if sc, err := r.Cookie(s.conf().CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
 	out, err := s.RegisterPassword(r.Context(), req.Email, req.Username, req.Password, clientIP(r), localeOf(req.Locale, r), prevTok)
@@ -542,7 +542,7 @@ func (s *Service) handlePasswordRegister(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if out.VerificationRequired {
-		s.setCookie(w, s.cfg.CookieNames().EmailVerify, out.VerifyCookie, s.now().Add(s.cfg.EmailCodeTTL))
+		s.setCookie(w, s.conf().CookieNames().EmailVerify, out.VerifyCookie, s.now().Add(s.conf().EmailCodeTTL))
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"verification_required": true,
 			"email":                 out.Email,
@@ -553,7 +553,7 @@ func (s *Service) handlePasswordRegister(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Service) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	vc, err := r.Cookie(names.EmailVerify)
 	if err != nil || vc.Value == "" {
 		s.writeAuthError(w, ErrCodeExpired)
@@ -583,7 +583,7 @@ func (s *Service) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
@@ -610,7 +610,7 @@ func (s *Service) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMFAEmailStart(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
@@ -621,12 +621,12 @@ func (s *Service) handleMFAEmailStart(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, names.EmailLogin, flowCookie, s.now().Add(s.cfg.EmailCodeTTL))
+	s.setCookie(w, names.EmailLogin, flowCookie, s.now().Add(s.conf().EmailCodeTTL))
 	writeJSON(w, http.StatusOK, map[string]string{"email": email})
 }
 
 func (s *Service) handleMFAEmailFinish(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
@@ -662,7 +662,7 @@ func (s *Service) handleMFAEmailFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMFAPasskeyOptions(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
@@ -673,12 +673,12 @@ func (s *Service) handleMFAPasskeyOptions(w http.ResponseWriter, r *http.Request
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, names.Passkey, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	s.setCookie(w, names.Passkey, cookie, s.now().Add(s.conf().PasskeyCeremonyTTL))
 	writeJSON(w, http.StatusOK, opts)
 }
 
 func (s *Service) handleMFAPasskeyFinish(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
@@ -709,12 +709,12 @@ func (s *Service) handlePasskeyLoginOptions(w http.ResponseWriter, _ *http.Reque
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Passkey, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	s.setCookie(w, s.conf().CookieNames().Passkey, cookie, s.now().Add(s.conf().PasskeyCeremonyTTL))
 	writeJSON(w, http.StatusOK, opts)
 }
 
 func (s *Service) handlePasskeyLogin(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	pc, err := r.Cookie(names.Passkey)
 	s.clearCookie(w, names.Passkey)
 	if err != nil || pc.Value == "" {
@@ -741,7 +741,7 @@ func (s *Service) handlePasskeyLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
 	_ = s.RevokeSession(r.Context(), a.Session)
-	s.clearCookie(w, s.cfg.CookieNames().Session)
+	s.clearCookie(w, s.conf().CookieNames().Session)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -787,7 +787,7 @@ func (s *Service) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Session, newTok, rotated.ExpiresAt)
+	s.setCookie(w, s.conf().CookieNames().Session, newTok, rotated.ExpiresAt)
 	w.Header().Set(csrfHeader, rotated.CSRFToken)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf": rotated.CSRFToken})
 }
@@ -807,13 +807,13 @@ func (s *Service) handleEmailChange(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().EmailChange, flowCookie, s.now().Add(s.cfg.EmailCodeTTL))
+	s.setCookie(w, s.conf().CookieNames().EmailChange, flowCookie, s.now().Add(s.conf().EmailCodeTTL))
 	writeJSON(w, http.StatusOK, map[string]any{"email": email})
 }
 
 func (s *Service) handleEmailChangeVerify(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -864,7 +864,7 @@ func (s *Service) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
+	s.setCookie(w, s.conf().CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
 	w.Header().Set(csrfHeader, res.Session.CSRFToken)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"totp_enabled":   true,
@@ -896,7 +896,7 @@ func (s *Service) handleStepUpTOTP(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
+	s.setCookie(w, s.conf().CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
 	w.Header().Set(csrfHeader, res.Session.CSRFToken)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"step_up_token": res.StepUpToken,
@@ -911,13 +911,13 @@ func (s *Service) handlePasskeyRegisterOptions(w http.ResponseWriter, r *http.Re
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Passkey, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	s.setCookie(w, s.conf().CookieNames().Passkey, cookie, s.now().Add(s.conf().PasskeyCeremonyTTL))
 	writeJSON(w, http.StatusOK, opts)
 }
 
 func (s *Service) handlePasskeyRegister(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	pc, err := r.Cookie(names.Passkey)
 	s.clearCookie(w, names.Passkey)
 	if err != nil || pc.Value == "" {
@@ -960,13 +960,13 @@ func (s *Service) handleStepUpOptions(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().StepUp, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	s.setCookie(w, s.conf().CookieNames().StepUp, cookie, s.now().Add(s.conf().PasskeyCeremonyTTL))
 	writeJSON(w, http.StatusOK, opts)
 }
 
 func (s *Service) handleStepUp(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	sc, err := r.Cookie(names.StepUp)
 	s.clearCookie(w, names.StepUp)
 	if err != nil || sc.Value == "" {
@@ -993,7 +993,7 @@ func (s *Service) handleStepUp(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleDBSCRegister(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	c, err := r.Cookie(names.Session)
 	if err != nil || c.Value == "" {
 		writeJSON(w, http.StatusUnauthorized, TerminateDBSCInstructions())
@@ -1011,7 +1011,7 @@ func (s *Service) handleDBSCRegister(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleDBSCRefresh(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	outcome := s.DBSCRefresh(r.Context(), r.Header.Get("Sec-Secure-Session-Id"), r.Header.Get("Secure-Session-Response"))
 	switch outcome.Kind {
 	case DBSCRefreshChallenge:

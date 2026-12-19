@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::crypto::random_token;
@@ -16,15 +17,20 @@ struct StepUpGrant {
 /// Short-lived, single-use passkey step-up token store bound to a rotated session and user.
 pub struct StepUpStore {
     grants: Mutex<HashMap<String, StepUpGrant>>,
-    ttl: Duration,
+    ttl_secs: AtomicU64,
 }
 
 impl StepUpStore {
     pub fn new(ttl: Duration) -> Self {
         Self {
             grants: Mutex::new(HashMap::new()),
-            ttl,
+            ttl_secs: AtomicU64::new(ttl.as_secs()),
         }
+    }
+
+    /// Change how long new entries last.
+    pub fn set_ttl(&self, ttl: Duration) {
+        self.ttl_secs.store(ttl.as_secs(), Ordering::Relaxed);
     }
 
     /// Issue a fresh single-use step-up token bound to `(session_id, user_id)`.
@@ -39,7 +45,7 @@ impl StepUpStore {
             StepUpGrant {
                 session_id: session_id.to_string(),
                 user_id,
-                expires_unix: now_unix + self.ttl.as_secs() as i64,
+                expires_unix: now_unix + self.ttl_secs.load(Ordering::Relaxed) as i64,
             },
         );
         token

@@ -208,6 +208,12 @@ type codeStore struct {
 	byIP    map[string][]time.Time
 }
 
+func (c *codeStore) setLimits(limits RateLimits) {
+	c.mu.Lock()
+	c.limits = limits
+	c.mu.Unlock()
+}
+
 func newCodeStore(limits RateLimits) *codeStore {
 	return &codeStore{
 		limits:  limits,

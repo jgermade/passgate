@@ -31,12 +31,12 @@ func bearerToken(r *http.Request) string {
 // token or X-Session-Transport: bearer. (A browser never sends either header by
 // itself, so a cross-site request cannot claim it.)
 func (s *Service) wantsBearer(r *http.Request) bool {
-	return s.cfg.BearerSessions &&
+	return s.conf().BearerSessions &&
 		(bearerToken(r) != "" || strings.EqualFold(strings.TrimSpace(r.Header.Get(TransportHeader)), "bearer"))
 }
 
 func (s *Service) flowCookieNames() []string {
-	n := s.cfg.CookieNames()
+	n := s.conf().CookieNames()
 	return []string{n.EmailLogin, n.Passkey, n.StepUp, n.MFA, n.EmailVerify, n.EmailChange}
 }
 
@@ -93,7 +93,7 @@ func (s *Service) BearerTransport(next http.Handler) http.Handler {
 			}
 			out[k] = v
 		}
-		sessionName := s.cfg.CookieNames().Session
+		sessionName := s.conf().CookieNames().Session
 		sessionToken := ""
 		for _, c := range (&http.Response{Header: rec.header}).Cookies() {
 			switch {

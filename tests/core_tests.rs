@@ -935,3 +935,53 @@ async fn email_changes_only_once_the_new_address_confirms() {
         Err(AuthError::Conflict)
     ));
 }
+
+#[tokio::test]
+async fn reconfigure_takes_effect_without_a_restart() {
+    let store = Arc::new(MemoryStore::new());
+    let mailer = Arc::new(MemoryMailer::new());
+    let cfg = test_config("https://app.example.com");
+    let auth = PassGate::new(cfg.clone(), store.clone(), mailer.clone()).unwrap();
+    assert!(auth.passkeys_enabled());
+
+    // Tighter limits apply to the next request.
+    let mut next = cfg.clone();
+    next.rate_limits.codes_per_email = Limit {
+        max: 1,
+        window: Duration::from_secs(60),
+    };
+    next.passkeys_enabled = false;
+    next.cookie_base_name = "acct".into();
+    auth.reconfigure(next.clone()).unwrap();
+    assert!(!auth.passkeys_enabled());
+    assert_eq!(auth.config().cookie_names().session, "__Host-acct");
+    auth.start_email_login("a@example.com", "1.1.1.1", None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.start_email_login("a@example.com", "2.2.2.2", None)
+            .await,
+        Err(AuthError::RateLimited)
+    ));
+    assert!(matches!(
+        auth.begin_passkey_login(),
+        Err(AuthError::NotFound)
+    ));
+
+    // The secret stays; an invalid configuration changes nothing.
+    let mut other_secret = next.clone();
+    other_secret.secret = vec![9u8; 32];
+    assert!(matches!(
+        auth.reconfigure(other_secret),
+        Err(AuthError::InvalidConfig(_))
+    ));
+    let mut invalid = next.clone();
+    invalid.primary_factors.clear();
+    assert!(auth.reconfigure(invalid).is_err());
+    assert_eq!(auth.config().cookie_names().session, "__Host-acct");
+
+    // Passkeys back on.
+    auth.reconfigure(cfg).unwrap();
+    assert!(auth.passkeys_enabled());
+    assert!(auth.begin_passkey_login().is_ok());
+}

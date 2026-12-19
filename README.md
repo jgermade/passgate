@@ -297,6 +297,14 @@ that code moves the account to it (verified) and rotates the session. Nothing ch
 new address answers, so an account cannot be moved to a mailbox its owner does not read. A store
 of your own implements `set_user_email` / `SetUserEmail` for it.
 
+**Changing settings while running.** `PassGate::reconfigure(cfg)` / `Service.Reconfigure(cfg)`
+validates a new configuration and applies it to the next request: factors, identifiers,
+sign-up, lifetimes, rate limits, cookie names, the passkey relying party. Limits keep what they
+have counted. The `secret` cannot change this way (it encrypts stored TOTP secrets), and the
+routes are mounted once, so new DBSC paths need the router built again. Changing the relying
+party leaves passkeys registered for the old one unusable; changing the cookie base name signs
+browsers out. `config()` now returns the configuration in force (`Arc<AuthConfig>` in Rust).
+
 **Attempt limits.** `AuthConfig::rate_limits` / `Config.RateLimits`:
 
 | Limit | Default |

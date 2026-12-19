@@ -228,6 +228,12 @@ func newAttemptLimiter(maxAttempts int, windowSecs int64) *attemptLimiter {
 	}
 }
 
+func (l *attemptLimiter) setLimit(maxAttempts int, windowSecs int64) {
+	l.mu.Lock()
+	l.maxAttempts, l.windowSecs = maxAttempts, windowSecs
+	l.mu.Unlock()
+}
+
 func (l *attemptLimiter) isAllowed(key string, nowUnix int64) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()

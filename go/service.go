@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
@@ -66,7 +67,7 @@ type StepUpResult struct {
 // Service coordinates Email+OTP login, WebAuthn passkeys, DBSC device binding,
 // short-lived sessions, session rotation, and single-use passkey step-up.
 type Service struct {
-	cfg             Config
+	live            atomic.Pointer[liveConfig]
 	store           Store
 	mailer          Mailer
 	now             func() time.Time
@@ -77,7 +78,6 @@ type Service struct {
 	codes           *codeStore
 	dbsc            *dbscStore
 	stepUp          *stepUpStore
-	webauthn        *webauthn.WebAuthn
 	passwordLimiter *attemptLimiter
 	totpLimiter     *attemptLimiter
 }
@@ -94,7 +94,6 @@ func New(cfg Config, store Store, mailer Mailer, opts ...Option) (*Service, erro
 		return nil, err
 	}
 	s := &Service{
-		cfg:             cfg,
 		store:           store,
 		mailer:          mailer,
 		now:             time.Now,
@@ -113,22 +112,79 @@ func New(cfg Config, store Store, mailer Mailer, opts ...Option) (*Service, erro
 			opt(s)
 		}
 	}
-	if !cfg.DisablePasskeys {
-		wa, err := webauthn.New(&webauthn.Config{
-			RPID:          cfg.EffectiveRPID(),
-			RPDisplayName: cfg.RPName,
-			RPOrigins:     []string{cfg.Origin()},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("%w: webauthn: %v", ErrInvalidConfig, err)
-		}
-		s.webauthn = wa
+	wa, err := newWebAuthn(&cfg)
+	if err != nil {
+		return nil, err
 	}
+	s.live.Store(&liveConfig{cfg: cfg, webauthn: wa})
 	return s, nil
 }
 
-// Config returns a copy of the service configuration.
-func (s *Service) Config() Config { return s.cfg }
+// liveConfig is the configuration in force and what is built from it; Reconfigure
+// swaps it whole.
+type liveConfig struct {
+	cfg      Config
+	webauthn *webauthn.WebAuthn
+}
+
+func newWebAuthn(cfg *Config) (*webauthn.WebAuthn, error) {
+	if cfg.DisablePasskeys {
+		return nil, nil
+	}
+	wa, err := webauthn.New(&webauthn.Config{
+		RPID:          cfg.EffectiveRPID(),
+		RPDisplayName: cfg.RPName,
+		RPOrigins:     []string{cfg.Origin()},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: webauthn: %v", ErrInvalidConfig, err)
+	}
+	return wa, nil
+}
+
+// conf is the configuration in force (shared: never modify it).
+func (s *Service) conf() *Config { return &s.live.Load().cfg }
+
+// wa is the WebAuthn relying party in force, nil with passkeys off.
+func (s *Service) wa() *webauthn.WebAuthn { return s.live.Load().webauthn }
+
+// Config returns a copy of the configuration in force.
+func (s *Service) Config() Config { return *s.conf() }
+
+// Reconfigure applies a new configuration without restarting: factors,
+// identifiers, sign-up, session lifetimes, rate limits, cookie names, the passkey
+// relying party and the rest take effect for the next request. Requests already
+// running finish under the configuration they started with; limits keep what
+// they have counted. The Secret cannot change here (it encrypts stored TOTP
+// secrets and signs every flow): that needs a restart and a migration. Changing
+// the relying party (RPID or PublicURL) leaves passkeys registered for the old
+// one unusable, and changing CookieBaseName signs every browser out.
+func (s *Service) Reconfigure(cfg Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	current := s.live.Load()
+	if !bytes.Equal(cfg.Secret, current.cfg.Secret) {
+		return fmt.Errorf("%w: the secret cannot change while running", ErrInvalidConfig)
+	}
+	wa := current.webauthn
+	if cfg.DisablePasskeys != current.cfg.DisablePasskeys ||
+		cfg.EffectiveRPID() != current.cfg.EffectiveRPID() ||
+		cfg.Origin() != current.cfg.Origin() ||
+		cfg.RPName != current.cfg.RPName {
+		var err error
+		if wa, err = newWebAuthn(&cfg); err != nil {
+			return err
+		}
+	}
+	s.codes.setLimits(cfg.RateLimits)
+	s.passwordLimiter.setLimit(cfg.RateLimits.PasswordFailures.Max, int64(cfg.RateLimits.PasswordFailures.Window/time.Second))
+	s.totpLimiter.setLimit(cfg.RateLimits.TOTPFailures.Max, int64(cfg.RateLimits.TOTPFailures.Window/time.Second))
+	s.dbsc.setTTL(cfg.DBSCChallengeTTL)
+	s.stepUp.setTTL(cfg.StepUpTTL)
+	s.live.Store(&liveConfig{cfg: cfg, webauthn: wa})
+	return nil
+}
 
 // Store returns the backing Store.
 func (s *Service) Store() Store { return s.store }
@@ -137,7 +193,7 @@ func (s *Service) Store() Store { return s.store }
 func (s *Service) Now() time.Time { return s.now() }
 
 // PasskeysEnabled reports whether WebAuthn passkeys and step-up are enabled.
-func (s *Service) PasskeysEnabled() bool { return s.webauthn != nil }
+func (s *Service) PasskeysEnabled() bool { return s.wa() != nil }
 
 // StartEmailLogin initiates an Email+OTP sign-in flow and returns
 // (normalizedEmail, signedFlowCookieValue). Accepts an email address (or a
@@ -145,7 +201,7 @@ func (s *Service) PasskeysEnabled() bool { return s.webauthn != nil }
 // Disallowed or disabled accounts receive no email, but return the same
 // response shape to prevent enumeration.
 func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, locale string) (string, string, error) {
-	if !s.cfg.AllowsPrimary(FactorEmailOTP) {
+	if !s.conf().AllowsPrimary(FactorEmailOTP) {
 		return "", "", ErrNotFound
 	}
 	now := s.now()
@@ -153,7 +209,7 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, 
 	var existingUser *User
 
 	if email, ok := ValidateEmail(rawIdentifier); ok {
-		if !s.cfg.AllowEmailIdentifier {
+		if !s.conf().AllowEmailIdentifier {
 			return "", "", fmt.Errorf("%w: enter a valid username", ErrInvalidInput)
 		}
 		targetEmail = email
@@ -165,7 +221,7 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, 
 		default:
 			return "", "", err
 		}
-	} else if s.cfg.AllowUsernameIdentifier {
+	} else if s.conf().AllowUsernameIdentifier {
 		uname, ok := ValidateUsername(rawIdentifier)
 		if !ok {
 			return "", "", fmt.Errorf("%w: enter a valid email address or username", ErrInvalidInput)
@@ -177,7 +233,7 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, 
 					return "", "", ErrRateLimited
 				}
 				flow := emailFlow{ID: RandomToken(16), Email: ""}
-				return uname, s.signer.sign("email-login", flow, now, s.cfg.EmailCodeTTL), nil
+				return uname, s.signer.sign("email-login", flow, now, s.conf().EmailCodeTTL), nil
 			}
 			return "", "", err
 		}
@@ -186,7 +242,7 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, 
 				return "", "", ErrRateLimited
 			}
 			flow := emailFlow{ID: RandomToken(16), Email: ""}
-			return uname, s.signer.sign("email-login", flow, now, s.cfg.EmailCodeTTL), nil
+			return uname, s.signer.sign("email-login", flow, now, s.conf().EmailCodeTTL), nil
 		}
 		targetEmail = u.Email
 		existingUser = u
@@ -199,22 +255,22 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, 
 	}
 	flow := emailFlow{ID: RandomToken(16), Email: targetEmail}
 	maySignIn := s.allowEmail(targetEmail) &&
-		(existingUser != nil && !existingUser.Disabled || existingUser == nil && !s.cfg.DisableAutoCreateUsers)
+		(existingUser != nil && !existingUser.Disabled || existingUser == nil && !s.conf().DisableAutoCreateUsers)
 	if maySignIn {
 		code := sixDigits()
-		s.codes.add(flow.ID, code, now, s.cfg.EmailCodeTTL)
-		if err := s.mailer.SendCode(ctx, EmailCode{To: targetEmail, Code: code, TTL: s.cfg.EmailCodeTTL, Purpose: PurposeSignIn, Locale: locale, UserID: userIDOf(existingUser)}); err != nil {
+		s.codes.add(flow.ID, code, now, s.conf().EmailCodeTTL)
+		if err := s.mailer.SendCode(ctx, EmailCode{To: targetEmail, Code: code, TTL: s.conf().EmailCodeTTL, Purpose: PurposeSignIn, Locale: locale, UserID: userIDOf(existingUser)}); err != nil {
 			return "", "", err
 		}
 	}
-	signed := s.signer.sign("email-login", flow, now, s.cfg.EmailCodeTTL)
+	signed := s.signer.sign("email-login", flow, now, s.conf().EmailCodeTTL)
 	return targetEmail, signed, nil
 }
 
 // FinishEmailLoginOutcome validates the OTP code and flow cookie, returning
 // either a started session or a pending-2FA challenge when SecondFactors apply.
 func (s *Service) FinishEmailLoginOutcome(ctx context.Context, flowCookie, rawCode, prevSessionToken string) (*LoginOutcome, error) {
-	if !s.cfg.AllowsPrimary(FactorEmailOTP) {
+	if !s.conf().AllowsPrimary(FactorEmailOTP) {
 		return nil, ErrNotFound
 	}
 	now := s.now()
@@ -234,7 +290,7 @@ func (s *Service) FinishEmailLoginOutcome(ctx context.Context, flowCookie, rawCo
 	}
 	var u *User
 	var err error
-	if s.cfg.DisableAutoCreateUsers {
+	if s.conf().DisableAutoCreateUsers {
 		u, err = s.store.UserByEmail(ctx, flow.Email)
 		if errors.Is(err, ErrNotFound) {
 			return nil, ErrForbidden
@@ -302,9 +358,9 @@ func (s *Service) ExchangeForBearer(ctx context.Context, token string) (*Started
 // tokenTTL is how long a session's token lives: a cookie's short TTL, or a bearer token's idle window.
 func (s *Service) tokenTTL(bearer bool) time.Duration {
 	if bearer {
-		return s.cfg.SessionIdleTTL
+		return s.conf().SessionIdleTTL
 	}
-	return s.cfg.SessionCookieTTL
+	return s.conf().SessionCookieTTL
 }
 
 func (s *Service) openSession(ctx context.Context, user *User, prevSessionToken string, bearer bool) (*StartedSession, error) {
@@ -322,8 +378,8 @@ func (s *Service) openSession(ctx context.Context, user *User, prevSessionToken 
 		user.ID,
 		now,
 		s.tokenTTL(bearer),
-		s.cfg.SessionIdleTTL,
-		s.cfg.SessionMaxTTL,
+		s.conf().SessionIdleTTL,
+		s.conf().SessionMaxTTL,
 		bearer,
 	)
 	if err != nil {
@@ -335,7 +391,7 @@ func (s *Service) openSession(ctx context.Context, user *User, prevSessionToken 
 	started := &StartedSession{CookieToken: token, Session: sess, User: user}
 	if !bearer {
 		ch := s.dbsc.issue("reg", sess.ID, now)
-		started.DBSCRegistrationHeader = FormatDBSCRegistrationHeader(s.cfg.DBSCRegisterPath, ch)
+		started.DBSCRegistrationHeader = FormatDBSCRegistrationHeader(s.conf().DBSCRegisterPath, ch)
 	}
 	return started, nil
 }
@@ -365,15 +421,15 @@ func (s *Service) AuthenticateCookie(ctx context.Context, token string) (*Sessio
 	if err != nil {
 		return nil, nil, err
 	}
-	if !sess.DeviceBound() && !sess.PrevTokenUsed && sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < s.cfg.SessionCookieTTL/2 {
-		if newExp, updated, err := s.store.ExtendUnboundSession(ctx, sess.ID, now, s.cfg.SessionCookieTTL, s.cfg.SessionIdleTTL); err != nil {
+	if !sess.DeviceBound() && !sess.PrevTokenUsed && sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < s.conf().SessionCookieTTL/2 {
+		if newExp, updated, err := s.store.ExtendUnboundSession(ctx, sess.ID, now, s.conf().SessionCookieTTL, s.conf().SessionIdleTTL); err != nil {
 			s.log.Warn("passgate: extend unbound session", "err", err)
 		} else if updated {
 			sess.ExpiresAt = newExp
 			sess.CookieExtended = true
 		}
-	} else if sess.IdleExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.IdleExpiresAt.Sub(now) < s.cfg.SessionIdleTTL-time.Minute {
-		if err := s.store.TouchSessionIdle(ctx, sess.ID, now, s.cfg.SessionIdleTTL); err != nil {
+	} else if sess.IdleExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.IdleExpiresAt.Sub(now) < s.conf().SessionIdleTTL-time.Minute {
+		if err := s.store.TouchSessionIdle(ctx, sess.ID, now, s.conf().SessionIdleTTL); err != nil {
 			s.log.Warn("passgate: touch session idle", "err", err)
 		}
 	}
@@ -399,8 +455,8 @@ func (s *Service) AuthenticateBearer(ctx context.Context, token string) (*Sessio
 	if err != nil {
 		return nil, nil, err
 	}
-	if sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < s.cfg.SessionIdleTTL/2 {
-		if newExp, updated, err := s.store.ExtendUnboundSession(ctx, sess.ID, now, s.cfg.SessionIdleTTL, s.cfg.SessionIdleTTL); err != nil {
+	if sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < s.conf().SessionIdleTTL/2 {
+		if newExp, updated, err := s.store.ExtendUnboundSession(ctx, sess.ID, now, s.conf().SessionIdleTTL, s.conf().SessionIdleTTL); err != nil {
 			s.log.Warn("passgate: extend bearer session", "err", err)
 		} else if updated {
 			sess.ExpiresAt = newExp
@@ -492,12 +548,12 @@ func (s *Service) DBSCRegister(ctx context.Context, sessionCookie, proofHeader s
 		_ = s.RevokeSession(ctx, sess)
 		return "", nil, TerminateDBSCInstructions(), fmt.Errorf("%w: %v", ErrDBSCFailed, err)
 	}
-	newToken, bound, err := s.store.BindSessionDBSC(ctx, sess.ID, alg, pubJWK, now, s.cfg.SessionCookieTTL, s.cfg.SessionIdleTTL)
+	newToken, bound, err := s.store.BindSessionDBSC(ctx, sess.ID, alg, pubJWK, now, s.conf().SessionCookieTTL, s.conf().SessionIdleTTL)
 	if err != nil {
 		_ = s.RevokeSession(ctx, sess)
 		return "", nil, TerminateDBSCInstructions(), fmt.Errorf("%w: %v", ErrDBSCFailed, err)
 	}
-	return newToken, bound, ActiveDBSCInstructions(s.cfg, bound), nil
+	return newToken, bound, ActiveDBSCInstructions(*s.conf(), bound), nil
 }
 
 // DBSCRefresh handles POST /auth/dbsc/refresh.
@@ -551,7 +607,7 @@ func (s *Service) DBSCRefresh(ctx context.Context, rawDBSCID, proofHeader string
 		return DBSCRefreshOutcome{Kind: DBSCRefreshTerminated, Instructions: TerminateDBSCInstructions()}
 	}
 
-	token, refreshed, err := s.store.RefreshSessionDBSC(ctx, sess.ID, now, s.cfg.SessionCookieTTL, s.cfg.SessionIdleTTL)
+	token, refreshed, err := s.store.RefreshSessionDBSC(ctx, sess.ID, now, s.conf().SessionCookieTTL, s.conf().SessionIdleTTL)
 	if err != nil {
 		_ = s.RevokeSession(ctx, sess)
 		return DBSCRefreshOutcome{Kind: DBSCRefreshTerminated, Instructions: TerminateDBSCInstructions()}
@@ -560,36 +616,38 @@ func (s *Service) DBSCRefresh(ctx context.Context, rawDBSCID, proofHeader string
 		Kind:         DBSCRefreshRefreshed,
 		CookieToken:  token,
 		Session:      refreshed,
-		Instructions: ActiveDBSCInstructions(s.cfg, refreshed),
+		Instructions: ActiveDBSCInstructions(*s.conf(), refreshed),
 	}
 }
 
 // BeginPasskeyLogin starts a discoverable WebAuthn login ceremony.
 func (s *Service) BeginPasskeyLogin() (*protocol.CredentialAssertion, string, error) {
-	if !s.cfg.AllowsPrimary(FactorPasskey) || s.webauthn == nil {
+	wa := s.wa()
+	if !s.conf().AllowsPrimary(FactorPasskey) || wa == nil {
 		return nil, "", ErrNotFound
 	}
-	assertion, sessData, err := s.webauthn.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationRequired))
+	assertion, sessData, err := wa.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationRequired))
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %v", ErrWebAuthn, err)
 	}
-	cookie := s.signer.sign("passkey-login", passkeyCeremony{Session: *sessData}, s.now(), s.cfg.PasskeyCeremonyTTL)
+	cookie := s.signer.sign("passkey-login", passkeyCeremony{Session: *sessData}, s.now(), s.conf().PasskeyCeremonyTTL)
 	return assertion, cookie, nil
 }
 
 // FinishPasskeyLoginOutcome completes discoverable passkey login, returning either
 // a started session or a pending-2FA challenge when SecondFactors apply.
 func (s *Service) FinishPasskeyLoginOutcome(ctx context.Context, ceremonyCookie string, assertionJSON []byte, prevSessionToken string) (*LoginOutcome, error) {
-	if !s.cfg.AllowsPrimary(FactorPasskey) || s.webauthn == nil {
+	wa := s.wa()
+	if !s.conf().AllowsPrimary(FactorPasskey) || wa == nil {
 		return nil, ErrNotFound
 	}
 	now := s.now()
 	var pc passkeyCeremony
 	if err := s.signer.verify("passkey-login", ceremonyCookie, now, &pc); err != nil ||
-		!s.nonces.use("passkey-login:"+pc.Session.Challenge, now, now.Add(s.cfg.PasskeyCeremonyTTL)) {
+		!s.nonces.use("passkey-login:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
 		return nil, fmt.Errorf("%w: passkey login ceremony expired", ErrWebAuthn)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.Origin(), bytes.NewReader(assertionJSON))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.conf().Origin(), bytes.NewReader(assertionJSON))
 	if err != nil {
 		return nil, err
 	}
@@ -600,7 +658,7 @@ func (s *Service) FinishPasskeyLoginOutcome(ctx context.Context, ceremonyCookie 
 		}
 		return s.loadPasskeyUser(ctx, u)
 	}
-	wu, cred, err := s.webauthn.FinishPasskeyLogin(findUser, pc.Session, req)
+	wu, cred, err := wa.FinishPasskeyLogin(findUser, pc.Session, req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrWebAuthn, err)
 	}
@@ -631,7 +689,8 @@ func (s *Service) FinishPasskeyLogin(ctx context.Context, ceremonyCookie string,
 
 // BeginPasskeyRegister starts a passkey registration ceremony for user.
 func (s *Service) BeginPasskeyRegister(ctx context.Context, user *User) (*protocol.CredentialCreation, string, error) {
-	if s.webauthn == nil {
+	wa := s.wa()
+	if wa == nil {
 		return nil, "", ErrNotFound
 	}
 	pu, err := s.loadPasskeyUser(ctx, user)
@@ -642,7 +701,7 @@ func (s *Service) BeginPasskeyRegister(ctx context.Context, user *User) (*protoc
 	for i, c := range pu.creds {
 		exclude[i] = c.Descriptor()
 	}
-	creation, sessData, err := s.webauthn.BeginRegistration(pu,
+	creation, sessData, err := wa.BeginRegistration(pu,
 		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
 			ResidentKey:        protocol.ResidentKeyRequirementRequired,
 			RequireResidentKey: protocol.ResidentKeyRequired(),
@@ -653,32 +712,33 @@ func (s *Service) BeginPasskeyRegister(ctx context.Context, user *User) (*protoc
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %v", ErrWebAuthn, err)
 	}
-	cookie := s.signer.sign("passkey-register", passkeyCeremony{Session: *sessData, UserID: user.ID}, s.now(), s.cfg.PasskeyCeremonyTTL)
+	cookie := s.signer.sign("passkey-register", passkeyCeremony{Session: *sessData, UserID: user.ID}, s.now(), s.conf().PasskeyCeremonyTTL)
 	return creation, cookie, nil
 }
 
 // FinishPasskeyRegister completes passkey registration, persists the credential,
 // and rotates the session ID, cookie token, and CSRF token.
 func (s *Service) FinishPasskeyRegister(ctx context.Context, sess *Session, user *User, ceremonyCookie, name string, attestationJSON []byte) (*PasskeyRecord, string, *Session, error) {
-	if s.webauthn == nil {
+	wa := s.wa()
+	if wa == nil {
 		return nil, "", nil, ErrNotFound
 	}
 	now := s.now()
 	var pc passkeyCeremony
 	if err := s.signer.verify("passkey-register", ceremonyCookie, now, &pc); err != nil ||
 		pc.UserID != user.ID ||
-		!s.nonces.use("passkey-register:"+pc.Session.Challenge, now, now.Add(s.cfg.PasskeyCeremonyTTL)) {
+		!s.nonces.use("passkey-register:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
 		return nil, "", nil, fmt.Errorf("%w: passkey registration ceremony expired", ErrWebAuthn)
 	}
 	pu, err := s.loadPasskeyUser(ctx, user)
 	if err != nil {
 		return nil, "", nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.Origin(), bytes.NewReader(attestationJSON))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.conf().Origin(), bytes.NewReader(attestationJSON))
 	if err != nil {
 		return nil, "", nil, err
 	}
-	cred, err := s.webauthn.FinishRegistration(pu, pc.Session, req)
+	cred, err := wa.FinishRegistration(pu, pc.Session, req)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("%w: %v", ErrWebAuthn, err)
 	}
@@ -699,7 +759,8 @@ func (s *Service) FinishPasskeyRegister(ctx context.Context, sess *Session, user
 
 // BeginStepUp starts a user-verified passkey step-up ceremony for user.
 func (s *Service) BeginStepUp(ctx context.Context, user *User) (*protocol.CredentialAssertion, string, error) {
-	if !s.cfg.AllowsStepUp(FactorPasskey) || s.webauthn == nil {
+	wa := s.wa()
+	if !s.conf().AllowsStepUp(FactorPasskey) || wa == nil {
 		return nil, "", ErrNotFound
 	}
 	pu, err := s.loadPasskeyUser(ctx, user)
@@ -709,36 +770,37 @@ func (s *Service) BeginStepUp(ctx context.Context, user *User) (*protocol.Creden
 	if len(pu.creds) == 0 {
 		return nil, "", fmt.Errorf("%w: no passkeys registered", ErrInvalidInput)
 	}
-	assertion, sessData, err := s.webauthn.BeginLogin(pu, webauthn.WithUserVerification(protocol.VerificationRequired))
+	assertion, sessData, err := wa.BeginLogin(pu, webauthn.WithUserVerification(protocol.VerificationRequired))
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %v", ErrWebAuthn, err)
 	}
-	cookie := s.signer.sign("passkey-step-up", passkeyCeremony{Session: *sessData, UserID: user.ID}, s.now(), s.cfg.PasskeyCeremonyTTL)
+	cookie := s.signer.sign("passkey-step-up", passkeyCeremony{Session: *sessData, UserID: user.ID}, s.now(), s.conf().PasskeyCeremonyTTL)
 	return assertion, cookie, nil
 }
 
 // FinishStepUp verifies a user-verified passkey assertion, rotates the session
 // ID/cookie/CSRF, and issues a single-use short-lived X-Step-Up-Token.
 func (s *Service) FinishStepUp(ctx context.Context, sess *Session, user *User, ceremonyCookie string, assertionJSON []byte) (*StepUpResult, error) {
-	if !s.cfg.AllowsStepUp(FactorPasskey) || s.webauthn == nil {
+	wa := s.wa()
+	if !s.conf().AllowsStepUp(FactorPasskey) || wa == nil {
 		return nil, ErrNotFound
 	}
 	now := s.now()
 	var pc passkeyCeremony
 	if err := s.signer.verify("passkey-step-up", ceremonyCookie, now, &pc); err != nil ||
 		pc.UserID != user.ID ||
-		!s.nonces.use("passkey-step-up:"+pc.Session.Challenge, now, now.Add(s.cfg.PasskeyCeremonyTTL)) {
+		!s.nonces.use("passkey-step-up:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
 		return nil, fmt.Errorf("%w: step-up ceremony expired", ErrWebAuthn)
 	}
 	pu, err := s.loadPasskeyUser(ctx, user)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.Origin(), bytes.NewReader(assertionJSON))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.conf().Origin(), bytes.NewReader(assertionJSON))
 	if err != nil {
 		return nil, err
 	}
-	cred, err := s.webauthn.FinishLogin(pu, pc.Session, req)
+	cred, err := wa.FinishLogin(pu, pc.Session, req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrWebAuthn, err)
 	}
@@ -790,7 +852,7 @@ func (s *Service) DeletePasskey(ctx context.Context, user *User, passkeyID int64
 }
 
 func (s *Service) rotateSession(ctx context.Context, sess *Session, now time.Time) (string, *Session, error) {
-	newToken, rotated, err := s.store.RotateSession(ctx, sess.ID, now, s.tokenTTL(sess.Bearer), s.cfg.SessionIdleTTL)
+	newToken, rotated, err := s.store.RotateSession(ctx, sess.ID, now, s.tokenTTL(sess.Bearer), s.conf().SessionIdleTTL)
 	if err != nil {
 		return "", nil, err
 	}

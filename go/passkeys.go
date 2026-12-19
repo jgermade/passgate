@@ -73,6 +73,12 @@ func newStepUpStore(ttl time.Duration) *stepUpStore {
 	return &stepUpStore{ttl: ttl, grants: map[string]stepUpGrant{}}
 }
 
+func (st *stepUpStore) setTTL(ttl time.Duration) {
+	st.mu.Lock()
+	st.ttl = ttl
+	st.mu.Unlock()
+}
+
 func (st *stepUpStore) issue(sessionID string, userID int64, now time.Time) string {
 	st.mu.Lock()
 	defer st.mu.Unlock()

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{
@@ -174,7 +174,7 @@ struct EmailVerifyFlow {
 /// primary and second factors (Email+OTP, Password, TOTP, WebAuthn Passkeys),
 /// DBSC device-bound sessions, session rotation, and step-up.
 pub struct PassGate<S: AuthStore, M: Mailer> {
-    cfg: AuthConfig,
+    cfg: RwLock<Arc<AuthConfig>>,
     store: Arc<S>,
     mailer: Arc<M>,
     clock: Arc<dyn Clock>,
@@ -182,7 +182,7 @@ pub struct PassGate<S: AuthStore, M: Mailer> {
     codes: CodeStore,
     dbsc: DbscStore,
     step_up: StepUpStore,
-    passkeys: Option<PasskeyEngine>,
+    passkeys: RwLock<Option<Arc<PasskeyEngine>>>,
     allow_email: EmailPolicy,
     mfa_nonces: NonceSet,
     password_limiter: AttemptLimiter,
@@ -194,7 +194,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     pub fn new(cfg: AuthConfig, store: Arc<S>, mailer: Arc<M>) -> Result<Self> {
         cfg.validate()?;
         let passkeys = if cfg.passkeys_enabled {
-            Some(PasskeyEngine::new(&cfg)?)
+            Some(Arc::new(PasskeyEngine::new(&cfg)?))
         } else {
             None
         };
@@ -203,7 +203,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let step_up = StepUpStore::new(cfg.step_up_ttl);
         let rate_limits = cfg.rate_limits;
         Ok(Self {
-            cfg,
+            cfg: RwLock::new(Arc::new(cfg)),
             store,
             mailer,
             clock: Arc::new(SystemClock),
@@ -211,7 +211,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             codes: CodeStore::with_limits(&rate_limits),
             dbsc,
             step_up,
-            passkeys,
+            passkeys: RwLock::new(passkeys),
             allow_email: Arc::new(|_| true),
             mfa_nonces: NonceSet::default(),
             password_limiter: AttemptLimiter::new(
@@ -240,8 +240,61 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         self
     }
 
-    pub fn config(&self) -> &AuthConfig {
-        &self.cfg
+    /// The configuration in force now (see [`reconfigure`](Self::reconfigure)).
+    pub fn config(&self) -> Arc<AuthConfig> {
+        self.cfg()
+    }
+
+    fn cfg(&self) -> Arc<AuthConfig> {
+        self.cfg.read().expect("config lock poisoned").clone()
+    }
+
+    /// Apply a new configuration without restarting: factors, identifiers, sign-up, session
+    /// lifetimes, rate limits, cookie names, passkey relying party and the rest take effect for
+    /// the next request. Requests already running finish under the configuration they started
+    /// with; limits keep what they have counted. The `secret` cannot change here (it encrypts
+    /// stored TOTP secrets and signs every flow): that needs a restart and a migration. Changing
+    /// the relying party (`rp_id` or `public_url`) leaves passkeys registered for the old one
+    /// unusable, and changing `cookie_base_name` signs every browser out. Routes are mounted
+    /// once: new DBSC paths need the router built again.
+    pub fn reconfigure(&self, cfg: AuthConfig) -> Result<()> {
+        cfg.validate()?;
+        let current = self.cfg();
+        if cfg.secret != current.secret {
+            return Err(AuthError::InvalidConfig(
+                "the secret cannot change while running".into(),
+            ));
+        }
+        let same_relying_party = cfg.passkeys_enabled == current.passkeys_enabled
+            && cfg.rp_id() == current.rp_id()
+            && cfg.public_url == current.public_url
+            && cfg.rp_name == current.rp_name
+            && cfg.passkey_ceremony_ttl == current.passkey_ceremony_ttl;
+        let passkeys = if same_relying_party {
+            None
+        } else if cfg.passkeys_enabled {
+            Some(Some(Arc::new(PasskeyEngine::new(&cfg)?)))
+        } else {
+            Some(None)
+        };
+
+        let limits = cfg.rate_limits;
+        self.codes.set_limits(&limits);
+        self.password_limiter.set_limit(
+            limits.password_failures.max,
+            limits.password_failures.window.as_secs() as i64,
+        );
+        self.totp_limiter.set_limit(
+            limits.totp_failures.max,
+            limits.totp_failures.window.as_secs() as i64,
+        );
+        self.dbsc.set_ttl(cfg.dbsc_challenge_ttl);
+        self.step_up.set_ttl(cfg.step_up_ttl);
+        if let Some(engine) = passkeys {
+            *self.passkeys.write().expect("passkeys lock poisoned") = engine;
+        }
+        *self.cfg.write().expect("config lock poisoned") = Arc::new(cfg);
+        Ok(())
     }
 
     pub fn store(&self) -> &Arc<S> {
@@ -253,7 +306,10 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     }
 
     pub fn passkeys_enabled(&self) -> bool {
-        self.passkeys.is_some()
+        self.passkeys
+            .read()
+            .expect("passkeys lock poisoned")
+            .is_some()
     }
 
     fn email_policy_allows(&self, user: &User) -> bool {
@@ -264,11 +320,11 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     async fn eligible_second_factors(&self, user: &User, primary: Factor) -> Result<Vec<Factor>> {
         let mut out = Vec::new();
-        for &f in &self.cfg.second_factors {
+        for &f in &self.cfg().second_factors {
             if f == primary || out.contains(&f) {
                 continue;
             }
-            if !self.cfg.allows_second(f) {
+            if !self.cfg().allows_second(f) {
                 continue;
             }
             let available = match f {
@@ -299,13 +355,13 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if !self.email_policy_allows(user) {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
-        if self.cfg.second_factors.is_empty() {
+        if self.cfg().second_factors.is_empty() {
             let started = self.start_session(user, previous_session_token).await?;
             return Ok(LoginOutcome::Authenticated(Box::new(started)));
         }
         let methods = self.eligible_second_factors(user, primary).await?;
         if methods.is_empty() {
-            if self.cfg.require_second_factor {
+            if self.cfg().require_second_factor {
                 return Err(AuthError::Forbidden(
                     "second factor required; enroll a second factor to sign in".into(),
                 ));
@@ -314,7 +370,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             return Ok(LoginOutcome::Authenticated(Box::new(started)));
         }
         let now = self.now_unix();
-        let exp = now + self.cfg.mfa_flow_ttl.as_secs() as i64;
+        let exp = now + self.cfg().mfa_flow_ttl.as_secs() as i64;
         let flow = MfaFlow {
             nonce: random_token(16),
             user_id: user.id,
@@ -363,12 +419,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         client_ip: &str,
         locale: Option<&str>,
     ) -> Result<(String, String)> {
-        if !self.cfg.allows_primary(Factor::EmailOtp) {
+        if !self.cfg().allows_primary(Factor::EmailOtp) {
             return Err(AuthError::NotFound);
         }
         let now = self.now_unix();
         let (target_email, existing_user) = if let Some(email) = validate_email(raw_identifier) {
-            if !self.cfg.allow_email_identifier {
+            if !self.cfg().allow_email_identifier {
                 return Err(AuthError::InvalidInput("enter a valid username".into()));
             }
             let u = match self.store.user_by_email(&email).await {
@@ -377,7 +433,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 Err(err) => return Err(err),
             };
             (email, u)
-        } else if self.cfg.allow_username_identifier
+        } else if self.cfg().allow_username_identifier
             && let Some(uname) = validate_username(raw_identifier)
         {
             match self.store.user_by_username(&uname).await {
@@ -393,13 +449,13 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                     };
                     let signed =
                         self.signer
-                            .sign("email-login", &flow, now, self.cfg.email_code_ttl);
+                            .sign("email-login", &flow, now, self.cfg().email_code_ttl);
                     return Ok((uname, signed));
                 }
                 Err(err) => return Err(err),
             }
         } else {
-            let msg = if self.cfg.allow_username_identifier {
+            let msg = if self.cfg().allow_username_identifier {
                 "enter a valid email address or username"
             } else {
                 "enter a valid email address"
@@ -417,17 +473,17 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let may_sign_in = (self.allow_email)(&target_email)
             && match existing_user.as_ref() {
                 Some(u) => !u.disabled,
-                None => self.cfg.auto_create_users,
+                None => self.cfg().auto_create_users,
             };
         if may_sign_in {
             let code = six_digits();
             self.codes
-                .add(&flow.id, &code, now, self.cfg.email_code_ttl);
+                .add(&flow.id, &code, now, self.cfg().email_code_ttl);
             self.mailer
                 .send_code(EmailCode {
                     to: target_email.clone(),
                     code,
-                    ttl: self.cfg.email_code_ttl,
+                    ttl: self.cfg().email_code_ttl,
                     purpose: CodePurpose::SignIn,
                     locale: locale.map(str::to_string),
                     user_id: existing_user.as_ref().map(|u| u.id),
@@ -436,7 +492,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
         let signed = self
             .signer
-            .sign("email-login", &flow, now, self.cfg.email_code_ttl);
+            .sign("email-login", &flow, now, self.cfg().email_code_ttl);
         Ok((target_email, signed))
     }
 
@@ -448,7 +504,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         raw_code: &str,
         previous_session_token: Option<&str>,
     ) -> Result<LoginOutcome> {
-        if !self.cfg.allows_primary(Factor::EmailOtp) {
+        if !self.cfg().allows_primary(Factor::EmailOtp) {
             return Err(AuthError::NotFound);
         }
         let now = self.now_unix();
@@ -465,7 +521,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if flow.email.is_empty() || !(self.allow_email)(&flow.email) {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
-        let user = if self.cfg.auto_create_users {
+        let user = if self.cfg().auto_create_users {
             self.store.ensure_user(&flow.email, now).await?
         } else {
             match self.store.user_by_email(&flow.email).await {
@@ -567,14 +623,14 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         locale: Option<&str>,
         previous_session_token: Option<&str>,
     ) -> Result<PasswordSignupOutcome> {
-        if !self.cfg.allow_password_signup {
+        if !self.cfg().allow_password_signup {
             return Err(AuthError::NotFound);
         }
-        validate_password(password, self.cfg.min_password_len)?;
+        validate_password(password, self.cfg().min_password_len)?;
 
         let email = match raw_email.map(str::trim).filter(|s| !s.is_empty()) {
             Some(e) => {
-                if !self.cfg.allow_email_identifier {
+                if !self.cfg().allow_email_identifier {
                     return Err(AuthError::InvalidInput(
                         "email sign-up is not enabled".into(),
                     ));
@@ -590,7 +646,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         };
         let username = match raw_username.map(str::trim).filter(|s| !s.is_empty()) {
             Some(u) => {
-                if !self.cfg.allow_username_identifier {
+                if !self.cfg().allow_username_identifier {
                     return Err(AuthError::InvalidInput(
                         "username sign-up is not enabled".into(),
                     ));
@@ -611,7 +667,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
 
         let now = self.now_unix();
-        let needs_email_verify = email.is_some() && self.cfg.require_email_verification;
+        let needs_email_verify = email.is_some() && self.cfg().require_email_verification;
         if let Some(ref e) = email
             && needs_email_verify
             && !self.codes.allow_request(e, client_ip, now)
@@ -645,12 +701,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             };
             let code = six_digits();
             self.codes
-                .add(&flow.flow_id, &code, now, self.cfg.email_code_ttl);
+                .add(&flow.flow_id, &code, now, self.cfg().email_code_ttl);
             self.mailer
                 .send_code(EmailCode {
                     to: target.clone(),
                     code,
-                    ttl: self.cfg.email_code_ttl,
+                    ttl: self.cfg().email_code_ttl,
                     purpose: CodePurpose::VerifyEmail,
                     locale: locale.map(str::to_string),
                     user_id: Some(user.id),
@@ -658,7 +714,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 .await?;
             let verify_cookie =
                 self.signer
-                    .sign("email-verify", &flow, now, self.cfg.email_code_ttl);
+                    .sign("email-verify", &flow, now, self.cfg().email_code_ttl);
             return Ok(PasswordSignupOutcome::VerificationRequired {
                 email: target,
                 verify_cookie,
@@ -702,7 +758,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         client_ip: &str,
         previous_session_token: Option<&str>,
     ) -> Result<LoginOutcome> {
-        if !self.cfg.allows_primary(Factor::Password) {
+        if !self.cfg().allows_primary(Factor::Password) {
             return Err(AuthError::NotFound);
         }
         let ident = raw_identifier.trim();
@@ -721,12 +777,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
 
         let user_opt = if ident.contains('@') {
-            if self.cfg.allow_email_identifier {
+            if self.cfg().allow_email_identifier {
                 self.store.user_by_email(ident).await.ok()
             } else {
                 None
             }
-        } else if self.cfg.allow_username_identifier {
+        } else if self.cfg().allow_username_identifier {
             self.store.user_by_username(ident).await.ok()
         } else {
             None
@@ -755,7 +811,8 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if user.disabled || !self.email_policy_allows(&user) {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
-        if !user.email.is_empty() && self.cfg.require_email_verification && !user.email_verified() {
+        if !user.email.is_empty() && self.cfg().require_email_verification && !user.email_verified()
+        {
             return Err(AuthError::Forbidden(
                 "email address must be verified before signing in".into(),
             ));
@@ -779,7 +836,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         client_ip: &str,
         previous_session_token: Option<&str>,
     ) -> Result<LoginOutcome> {
-        if !self.cfg.allows_primary(Factor::Totp) {
+        if !self.cfg().allows_primary(Factor::Totp) {
             return Err(AuthError::NotFound);
         }
         let now = self.now_unix();
@@ -793,7 +850,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let mut match_count: usize = 0;
 
         for rec in entries {
-            let Ok(secret) = decrypt_secret(&self.cfg.secret, &rec.secret_enc) else {
+            let Ok(secret) = decrypt_secret(&self.cfg().secret, &rec.secret_enc) else {
                 continue;
             };
             if let Some(step) = verify_totp_code(&secret, raw_code, now, rec.last_step) {
@@ -845,7 +902,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if rec.confirmed_at <= 0 {
             return Err(AuthError::Unauthenticated);
         }
-        let secret = decrypt_secret(&self.cfg.secret, &rec.secret_enc)?;
+        let secret = decrypt_secret(&self.cfg().secret, &rec.secret_enc)?;
 
         if let Some(step) = verify_totp_code(&secret, raw_code, now, rec.last_step) {
             self.consume_mfa_nonce(&flow)?;
@@ -895,12 +952,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         };
         let code = six_digits();
         self.codes
-            .add(&ef.flow_id, &code, now, self.cfg.email_code_ttl);
+            .add(&ef.flow_id, &code, now, self.cfg().email_code_ttl);
         self.mailer
             .send_code(EmailCode {
                 to: user.email.clone(),
                 code,
-                ttl: self.cfg.email_code_ttl,
+                ttl: self.cfg().email_code_ttl,
                 purpose: CodePurpose::SecondFactor,
                 locale: locale.map(str::to_string),
                 user_id: Some(user.id),
@@ -908,7 +965,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .await?;
         let signed = self
             .signer
-            .sign("mfa-email", &ef, now, self.cfg.email_code_ttl);
+            .sign("mfa-email", &ef, now, self.cfg().email_code_ttl);
         Ok((user.email, signed))
     }
 
@@ -952,7 +1009,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let (rcr, cookie) = engine.begin_step_up(flow.user_id, &passkeys, now)?;
         let signed = self
             .signer
-            .sign("mfa-passkey", &cookie, now, self.cfg.passkey_ceremony_ttl);
+            .sign("mfa-passkey", &cookie, now, self.cfg().passkey_ceremony_ttl);
         Ok((rcr, signed))
     }
 
@@ -993,10 +1050,10 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         current_password: Option<&str>,
         new_password: &str,
     ) -> Result<(String, Session)> {
-        if !self.cfg.password_enabled() {
+        if !self.cfg().password_enabled() {
             return Err(AuthError::NotFound);
         }
-        validate_password(new_password, self.cfg.min_password_len)?;
+        validate_password(new_password, self.cfg().min_password_len)?;
         if let Some(existing_hash) = self.store.user_password_hash(user.id).await? {
             let supplied = current_password.unwrap_or_default();
             if !verify_password(supplied, &existing_hash) {
@@ -1047,12 +1104,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         };
         let code = six_digits();
         self.codes
-            .add(&flow.flow_id, &code, now, self.cfg.email_code_ttl);
+            .add(&flow.flow_id, &code, now, self.cfg().email_code_ttl);
         self.mailer
             .send_code(EmailCode {
                 to: email.clone(),
                 code,
-                ttl: self.cfg.email_code_ttl,
+                ttl: self.cfg().email_code_ttl,
                 purpose: CodePurpose::ChangeEmail,
                 locale: locale.map(str::to_string),
                 user_id: Some(user.id),
@@ -1060,7 +1117,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .await?;
         let cookie = self
             .signer
-            .sign("email-change", &flow, now, self.cfg.email_code_ttl);
+            .sign("email-change", &flow, now, self.cfg().email_code_ttl);
         Ok((email, cookie))
     }
 
@@ -1097,15 +1154,15 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     /// Generate a fresh TOTP secret for `user`, persist it encrypted as pending,
     /// and return `{ secret, otpauth_url }`.
     pub async fn begin_totp_setup(&self, user: &User) -> Result<TotpSetup> {
-        if !self.cfg.totp_enabled() {
+        if !self.cfg().totp_enabled() {
             return Err(AuthError::NotFound);
         }
         let secret = generate_secret();
-        let enc = encrypt_secret(&self.cfg.secret, &secret)?;
+        let enc = encrypt_secret(&self.cfg().secret, &secret)?;
         self.store.set_totp_pending(user.id, &enc).await?;
         Ok(TotpSetup {
             secret: base32_encode(&secret),
-            otpauth_url: otpauth_uri(self.cfg.totp_issuer(), user.account_label(), &secret),
+            otpauth_url: otpauth_uri(self.cfg().totp_issuer(), user.account_label(), &secret),
         })
     }
 
@@ -1117,7 +1174,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         user: &User,
         raw_code: &str,
     ) -> Result<TotpConfirmResult> {
-        if !self.cfg.totp_enabled() {
+        if !self.cfg().totp_enabled() {
             return Err(AuthError::NotFound);
         }
         let Some(rec) = self.store.totp_by_user(user.id).await? else {
@@ -1126,7 +1183,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if rec.confirmed_at > 0 {
             return Err(AuthError::Conflict);
         }
-        let secret = decrypt_secret(&self.cfg.secret, &rec.secret_enc)?;
+        let secret = decrypt_secret(&self.cfg().secret, &rec.secret_enc)?;
         let now = self.now_unix();
         let Some(step) = verify_totp_code(&secret, raw_code, now, 0) else {
             return Err(AuthError::InvalidCode);
@@ -1219,15 +1276,15 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 user.id,
                 now,
                 self.token_ttl(bearer),
-                self.cfg.session_idle_ttl,
-                self.cfg.session_max_ttl,
+                self.cfg().session_idle_ttl,
+                self.cfg().session_max_ttl,
                 bearer,
             )
             .await?;
         self.store.record_login(user.id, now).await?;
         let dbsc_registration_header = (!bearer).then(|| {
             let challenge = self.dbsc.issue("reg", &session.id, now);
-            format_registration_header(&self.cfg.dbsc_register_path, &challenge)
+            format_registration_header(&self.cfg().dbsc_register_path, &challenge)
         });
         Ok(StartedSession {
             cookie_token,
@@ -1240,9 +1297,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     /// How long a session's token lives: a cookie's short TTL, or a bearer token's idle window.
     fn token_ttl(&self, bearer: bool) -> std::time::Duration {
         if bearer {
-            self.cfg.session_idle_ttl
+            self.cfg().session_idle_ttl
         } else {
-            self.cfg.session_cookie_ttl
+            self.cfg().session_cookie_ttl
         }
     }
 
@@ -1269,8 +1326,8 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             return Err(AuthError::Unauthenticated);
         }
         let user = self.session_user(&sess).await?;
-        let idle_secs = self.cfg.session_idle_ttl.as_secs() as i64;
-        let cookie_secs = self.cfg.session_cookie_ttl.as_secs() as i64;
+        let idle_secs = self.cfg().session_idle_ttl.as_secs() as i64;
+        let cookie_secs = self.cfg().session_cookie_ttl.as_secs() as i64;
         if !sess.is_device_bound()
             && !sess.prev_token_used
             && sess.expires_at < sess.absolute_expires_at
@@ -1281,8 +1338,8 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 .extend_unbound_session(
                     &sess.id,
                     now,
-                    self.cfg.session_cookie_ttl,
-                    self.cfg.session_idle_ttl,
+                    self.cfg().session_cookie_ttl,
+                    self.cfg().session_idle_ttl,
                 )
                 .await
             {
@@ -1294,7 +1351,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         {
             let _ = self
                 .store
-                .touch_session_idle(&sess.id, now, self.cfg.session_idle_ttl)
+                .touch_session_idle(&sess.id, now, self.cfg().session_idle_ttl)
                 .await;
         }
         Ok((sess, user))
@@ -1317,7 +1374,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             return Err(AuthError::Unauthenticated);
         }
         let user = self.session_user(&sess).await?;
-        let idle_secs = self.cfg.session_idle_ttl.as_secs() as i64;
+        let idle_secs = self.cfg().session_idle_ttl.as_secs() as i64;
         if sess.expires_at < sess.absolute_expires_at
             && (sess.expires_at - now) < idle_secs / 2
             && let Ok(Some(new_exp)) = self
@@ -1325,8 +1382,8 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 .extend_unbound_session(
                     &sess.id,
                     now,
-                    self.cfg.session_idle_ttl,
-                    self.cfg.session_idle_ttl,
+                    self.cfg().session_idle_ttl,
+                    self.cfg().session_idle_ttl,
                 )
                 .await
         {
@@ -1501,8 +1558,8 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 &verified.alg,
                 &verified.canonical_jwk,
                 now,
-                self.cfg.session_cookie_ttl,
-                self.cfg.session_idle_ttl,
+                self.cfg().session_cookie_ttl,
+                self.cfg().session_idle_ttl,
             )
             .await
         {
@@ -1512,7 +1569,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 return Err(err);
             }
         };
-        let instructions = DbscInstructions::active(&self.cfg, &bound);
+        let instructions = DbscInstructions::active(&self.cfg(), &bound);
         Ok((new_token, bound, instructions))
     }
 
@@ -1590,13 +1647,13 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .refresh_session_dbsc(
                 &sess.id,
                 now,
-                self.cfg.session_cookie_ttl,
-                self.cfg.session_idle_ttl,
+                self.cfg().session_cookie_ttl,
+                self.cfg().session_idle_ttl,
             )
             .await
         {
             Ok((cookie_token, refreshed)) => {
-                let instructions = DbscInstructions::active(&self.cfg, &refreshed);
+                let instructions = DbscInstructions::active(&self.cfg(), &refreshed);
                 Ok(DbscRefreshOutcome::Refreshed {
                     cookie_token,
                     session: refreshed,
@@ -1614,8 +1671,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     // --- Passkeys & Step-Up ---
 
-    fn passkey_engine(&self) -> Result<&PasskeyEngine> {
-        self.passkeys.as_ref().ok_or(AuthError::NotFound)
+    fn passkey_engine(&self) -> Result<Arc<PasskeyEngine>> {
+        self.passkeys
+            .read()
+            .expect("passkeys lock poisoned")
+            .clone()
+            .ok_or(AuthError::NotFound)
     }
 
     async fn load_user_passkeys(&self, user_id: i64) -> Result<Vec<Passkey>> {
@@ -1631,15 +1692,18 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     /// Begin a discoverable passkey login ceremony. Returns `(options, signed_ceremony_cookie)`.
     pub fn begin_passkey_login(&self) -> Result<(RequestChallengeResponse, String)> {
-        if !self.cfg.allows_primary(Factor::Passkey) {
+        if !self.cfg().allows_primary(Factor::Passkey) {
             return Err(AuthError::NotFound);
         }
         let engine = self.passkey_engine()?;
         let now = self.now_unix();
         let (rcr, cookie) = engine.begin_login(now)?;
-        let signed = self
-            .signer
-            .sign("passkey-login", &cookie, now, self.cfg.passkey_ceremony_ttl);
+        let signed = self.signer.sign(
+            "passkey-login",
+            &cookie,
+            now,
+            self.cfg().passkey_ceremony_ttl,
+        );
         Ok((rcr, signed))
     }
 
@@ -1651,7 +1715,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         credential: &PublicKeyCredential,
         previous_session_token: Option<&str>,
     ) -> Result<LoginOutcome> {
-        if !self.cfg.allows_primary(Factor::Passkey) {
+        if !self.cfg().allows_primary(Factor::Passkey) {
             return Err(AuthError::NotFound);
         }
         let engine = self.passkey_engine()?;
@@ -1715,7 +1779,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             "passkey-register",
             &cookie,
             now,
-            self.cfg.passkey_ceremony_ttl,
+            self.cfg().passkey_ceremony_ttl,
         );
         Ok((ccr, signed))
     }
@@ -1750,7 +1814,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     /// Begin a user-verified passkey step-up ceremony for the signed-in user.
     pub async fn begin_step_up(&self, user: &User) -> Result<(RequestChallengeResponse, String)> {
-        if !self.cfg.allows_step_up(Factor::Passkey) {
+        if !self.cfg().allows_step_up(Factor::Passkey) {
             return Err(AuthError::NotFound);
         }
         let engine = self.passkey_engine()?;
@@ -1761,7 +1825,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             "passkey-step-up",
             &cookie,
             now,
-            self.cfg.passkey_ceremony_ttl,
+            self.cfg().passkey_ceremony_ttl,
         );
         Ok((rcr, signed))
     }
@@ -1775,7 +1839,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         ceremony_cookie: &str,
         credential: &PublicKeyCredential,
     ) -> Result<StepUpResult> {
-        if !self.cfg.allows_step_up(Factor::Passkey) {
+        if !self.cfg().allows_step_up(Factor::Passkey) {
             return Err(AuthError::NotFound);
         }
         let engine = self.passkey_engine()?;
@@ -1808,7 +1872,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         user: &User,
         raw_code: &str,
     ) -> Result<StepUpResult> {
-        if !self.cfg.allows_step_up(Factor::Totp) {
+        if !self.cfg().allows_step_up(Factor::Totp) {
             return Err(AuthError::NotFound);
         }
         let now = self.now_unix();
@@ -1826,7 +1890,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 "TOTP is not enabled on this account".into(),
             ));
         }
-        let secret = decrypt_secret(&self.cfg.secret, &rec.secret_enc)?;
+        let secret = decrypt_secret(&self.cfg().secret, &rec.secret_enc)?;
         let Some(step) = verify_totp_code(&secret, raw_code, now, rec.last_step) else {
             self.totp_limiter.record_failure(&key, now);
             return Err(AuthError::InvalidCode);
@@ -1845,12 +1909,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     /// Return the step-up factors currently enrolled for `user` and permitted by config.
     pub async fn available_step_up_factors(&self, user: &User) -> Result<Vec<Factor>> {
         let mut out = Vec::new();
-        if self.cfg.allows_step_up(Factor::Passkey)
+        if self.cfg().allows_step_up(Factor::Passkey)
             && !self.store.passkeys_by_user(user.id).await?.is_empty()
         {
             out.push(Factor::Passkey);
         }
-        if self.cfg.allows_step_up(Factor::Totp) && self.has_confirmed_totp(user.id).await? {
+        if self.cfg().allows_step_up(Factor::Totp) && self.has_confirmed_totp(user.id).await? {
             out.push(Factor::Totp);
         }
         Ok(out)
@@ -1893,7 +1957,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 &sess.id,
                 now,
                 self.token_ttl(sess.bearer),
-                self.cfg.session_idle_ttl,
+                self.cfg().session_idle_ttl,
             )
             .await?;
         self.step_up.revoke_session(&sess.id);

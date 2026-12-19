@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -236,35 +237,41 @@ pub fn decrypt_secret(app_secret: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
 
 /// Sliding-window rate limiter for password and TOTP login attempts.
 pub struct AttemptLimiter {
-    window_secs: i64,
-    max_attempts: usize,
+    window_secs: AtomicI64,
+    max_attempts: AtomicUsize,
     hits: Mutex<HashMap<String, Vec<i64>>>,
 }
 
 impl AttemptLimiter {
     pub fn new(max_attempts: usize, window_secs: i64) -> Self {
         Self {
-            window_secs,
-            max_attempts,
+            window_secs: AtomicI64::new(window_secs),
+            max_attempts: AtomicUsize::new(max_attempts),
             hits: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Change the limit; attempts already counted keep counting.
+    pub fn set_limit(&self, max_attempts: usize, window_secs: i64) {
+        self.max_attempts.store(max_attempts, Ordering::Relaxed);
+        self.window_secs.store(window_secs, Ordering::Relaxed);
     }
 
     /// Returns `true` if `key` is currently under the failure threshold.
     pub fn is_allowed(&self, key: &str, now_unix: i64) -> bool {
         let mut map = self.hits.lock().expect("limiter lock poisoned");
-        let cutoff = now_unix - self.window_secs;
+        let cutoff = now_unix - self.window_secs.load(Ordering::Relaxed);
         let Some(entries) = map.get_mut(key) else {
             return true;
         };
         entries.retain(|&t| t > cutoff);
-        entries.len() < self.max_attempts
+        entries.len() < self.max_attempts.load(Ordering::Relaxed)
     }
 
     /// Record a failed attempt for `key`.
     pub fn record_failure(&self, key: &str, now_unix: i64) {
         let mut map = self.hits.lock().expect("limiter lock poisoned");
-        let cutoff = now_unix - self.window_secs;
+        let cutoff = now_unix - self.window_secs.load(Ordering::Relaxed);
         if map.len() > 2048 {
             map.retain(|_, v| {
                 v.retain(|&t| t > cutoff);

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -35,7 +36,7 @@ pub enum RefreshProofError {
 /// Single-use, expiring in-memory DBSC challenge store.
 pub struct DbscStore {
     inner: Mutex<DbscState>,
-    ttl: Duration,
+    ttl_secs: AtomicU64,
 }
 
 #[derive(Default)]
@@ -55,8 +56,13 @@ impl DbscStore {
     pub fn new(ttl: Duration) -> Self {
         Self {
             inner: Mutex::new(DbscState::default()),
-            ttl,
+            ttl_secs: AtomicU64::new(ttl.as_secs()),
         }
+    }
+
+    /// Change how long new entries last.
+    pub fn set_ttl(&self, ttl: Duration) {
+        self.ttl_secs.store(ttl.as_secs(), Ordering::Relaxed);
     }
 
     /// Issue a fresh single-use challenge for `(kind, target)`, replacing any unused previous one.
@@ -88,7 +94,7 @@ impl DbscStore {
             DbscChallenge {
                 kind,
                 target: target.to_string(),
-                expires_unix: now_unix + self.ttl.as_secs() as i64,
+                expires_unix: now_unix + self.ttl_secs.load(Ordering::Relaxed) as i64,
             },
         );
         st.by_target.insert(key, nonce.clone());
