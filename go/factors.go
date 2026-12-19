@@ -1,0 +1,721 @@
+package passgate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/webauthn"
+)
+
+// LoginOutcome is returned when a primary authentication factor completes.
+// Either Session is non-nil (authenticated immediately) or MFARequired is true
+// with MFACookie and Methods populated.
+type LoginOutcome struct {
+	Session     *StartedSession
+	MFARequired bool
+	MFACookie   string
+	Methods     []Factor
+}
+
+// PasswordSignupOutcome is returned by Service.RegisterPassword.
+type PasswordSignupOutcome struct {
+	VerificationRequired bool
+	Email                string
+	VerifyCookie         string
+	Login                *LoginOutcome
+}
+
+// TOTPSetup is returned by Service.BeginTOTPSetup.
+type TOTPSetup struct {
+	Secret     string `json:"secret"`
+	OTPAuthURL string `json:"otpauth_url"`
+}
+
+// TOTPConfirmResult is returned by Service.ConfirmTOTPSetup.
+type TOTPConfirmResult struct {
+	RecoveryCodes []string
+	CookieToken   string
+	Session       *Session
+}
+
+type mfaFlow struct {
+	Nonce   string   `json:"n"`
+	UserID  int64    `json:"u"`
+	Primary Factor   `json:"p"`
+	Methods []Factor `json:"m"`
+	Exp     int64    `json:"e"`
+}
+
+type mfaEmailFlow struct {
+	FlowID   string `json:"i"`
+	UserID   int64  `json:"u"`
+	MFANonce string `json:"n"`
+}
+
+type emailVerifyFlow struct {
+	FlowID string `json:"i"`
+	UserID int64  `json:"u"`
+	Email  string `json:"e"`
+}
+
+func (s *Service) emailPolicyAllows(u *User) bool {
+	return u.Email == "" || s.allowEmail(u.Email)
+}
+
+func (s *Service) eligibleSecondFactors(ctx context.Context, user *User, primary Factor) ([]Factor, error) {
+	var out []Factor
+	for _, f := range s.cfg.SecondFactors {
+		if f == primary || slices.Contains(out, f) {
+			continue
+		}
+		if !s.cfg.AllowsSecond(f) {
+			continue
+		}
+		var available bool
+		switch f {
+		case FactorTOTP:
+			available = user.TOTPEnabled
+		case FactorPasskey:
+			if s.PasskeysEnabled() {
+				keys, err := s.store.PasskeysByUser(ctx, user.ID)
+				if err != nil {
+					return nil, err
+				}
+				available = len(keys) > 0
+			}
+		case FactorEmailOTP:
+			available = user.Email != ""
+		case FactorPassword:
+			available = user.HasPassword
+		}
+		if available {
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) completePrimaryFactor(ctx context.Context, user *User, primary Factor, prevSessionToken string) (*LoginOutcome, error) {
+	if user.Disabled {
+		return nil, fmt.Errorf("%w: account is disabled", ErrForbidden)
+	}
+	if !s.emailPolicyAllows(user) {
+		return nil, fmt.Errorf("%w: account is not allowed", ErrForbidden)
+	}
+	if len(s.cfg.SecondFactors) == 0 {
+		started, err := s.StartSession(ctx, user, prevSessionToken)
+		if err != nil {
+			return nil, err
+		}
+		return &LoginOutcome{Session: started}, nil
+	}
+	methods, err := s.eligibleSecondFactors(ctx, user, primary)
+	if err != nil {
+		return nil, err
+	}
+	if len(methods) == 0 {
+		if s.cfg.RequireSecondFactor {
+			return nil, fmt.Errorf("%w: second factor required; enroll a second factor to sign in", ErrForbidden)
+		}
+		started, err := s.StartSession(ctx, user, prevSessionToken)
+		if err != nil {
+			return nil, err
+		}
+		return &LoginOutcome{Session: started}, nil
+	}
+	now := s.now()
+	exp := now.Add(s.cfg.MFAFlowTTL)
+	flow := mfaFlow{
+		Nonce:   RandomToken(16),
+		UserID:  user.ID,
+		Primary: primary,
+		Methods: methods,
+		Exp:     exp.Unix(),
+	}
+	mfaCookie := s.signer.sign("mfa-flow", flow, now, s.cfg.MFAFlowTTL)
+	return &LoginOutcome{
+		MFARequired: true,
+		MFACookie:   mfaCookie,
+		Methods:     methods,
+	}, nil
+}
+
+func (s *Service) verifyMFAFlow(mfaCookie string, expected Factor) (mfaFlow, error) {
+	var flow mfaFlow
+	if err := s.signer.verify("mfa-flow", mfaCookie, s.now(), &flow); err != nil {
+		return mfaFlow{}, ErrUnauthenticated
+	}
+	if !slices.Contains(flow.Methods, expected) || flow.Primary == expected {
+		return mfaFlow{}, fmt.Errorf("%w: that second factor is not permitted for this sign-in", ErrForbidden)
+	}
+	return flow, nil
+}
+
+func (s *Service) consumeMFANonce(flow mfaFlow) error {
+	if !s.nonces.use("mfa:"+flow.Nonce, s.now(), time.Unix(flow.Exp, 0)) {
+		return ErrUnauthenticated
+	}
+	return nil
+}
+
+// RegisterPassword creates a new account with email and/or username + Argon2id password.
+// When email is provided and Config.RequireEmailVerification is true, an OTP is emailed
+// to verify ownership and VerificationRequired is returned.
+func (s *Service) RegisterPassword(ctx context.Context, rawEmail, rawUsername, password, clientIP, prevSessionToken string) (*PasswordSignupOutcome, error) {
+	if !s.cfg.AllowPasswordSignup {
+		return nil, ErrNotFound
+	}
+	if err := ValidatePassword(password, s.cfg.MinPasswordLen); err != nil {
+		return nil, err
+	}
+
+	var email, username string
+	if trimmed := strings.TrimSpace(rawEmail); trimmed != "" {
+		if !s.cfg.AllowEmailIdentifier {
+			return nil, fmt.Errorf("%w: email sign-up is not enabled", ErrInvalidInput)
+		}
+		norm, ok := ValidateEmail(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("%w: enter a valid email address", ErrInvalidInput)
+		}
+		if !s.allowEmail(norm) {
+			return nil, fmt.Errorf("%w: account is not allowed", ErrForbidden)
+		}
+		email = norm
+	}
+	if trimmed := strings.TrimSpace(rawUsername); trimmed != "" {
+		if !s.cfg.AllowUsernameIdentifier {
+			return nil, fmt.Errorf("%w: username sign-up is not enabled", ErrInvalidInput)
+		}
+		norm, ok := ValidateUsername(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("%w: username must be 3-32 characters (a-z, 0-9, ., _, -)", ErrInvalidInput)
+		}
+		username = norm
+	}
+	if email == "" && username == "" {
+		return nil, fmt.Errorf("%w: email or username is required", ErrInvalidInput)
+	}
+
+	now := s.now()
+	needsVerify := email != "" && s.cfg.RequireEmailVerification
+	if needsVerify && !s.codes.allowRequest(email, clientIP, now) {
+		return nil, ErrRateLimited
+	}
+
+	pwHash, err := HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	var verifiedAt int64
+	if email != "" && !needsVerify {
+		verifiedAt = now.Unix()
+	}
+	user, err := s.store.CreateUser(ctx, email, username, pwHash, verifiedAt, now)
+	if err != nil {
+		return nil, err
+	}
+
+	if needsVerify {
+		flow := emailVerifyFlow{
+			FlowID: RandomToken(16),
+			UserID: user.ID,
+			Email:  email,
+		}
+		code := sixDigits()
+		s.codes.add(flow.FlowID, code, now, s.cfg.EmailCodeTTL)
+		if err := s.mailer.SendCode(ctx, EmailCode{To: email, Code: code, TTL: s.cfg.EmailCodeTTL}); err != nil {
+			return nil, err
+		}
+		verifyCookie := s.signer.sign("email-verify", flow, now, s.cfg.EmailCodeTTL)
+		return &PasswordSignupOutcome{
+			VerificationRequired: true,
+			Email:                email,
+			VerifyCookie:         verifyCookie,
+		}, nil
+	}
+
+	outcome, err := s.completePrimaryFactor(ctx, user, FactorPassword, prevSessionToken)
+	if err != nil {
+		return nil, err
+	}
+	return &PasswordSignupOutcome{Login: outcome}, nil
+}
+
+// VerifyEmailOwnership completes email ownership verification after password sign-up
+// and signs the user in (or prompts for 2FA if configured).
+func (s *Service) VerifyEmailOwnership(ctx context.Context, verifyCookie, rawCode, prevSessionToken string) (*LoginOutcome, error) {
+	now := s.now()
+	var flow emailVerifyFlow
+	if err := s.signer.verify("email-verify", verifyCookie, now, &flow); err != nil {
+		return nil, ErrCodeExpired
+	}
+	code := strings.Join(strings.Fields(rawCode), "")
+	switch s.codes.check(flow.FlowID, code, now) {
+	case codeWrong:
+		return nil, ErrInvalidCode
+	case codeExpired:
+		return nil, ErrCodeExpired
+	}
+	user, err := s.store.MarkEmailVerified(ctx, flow.UserID, now)
+	if err != nil {
+		return nil, err
+	}
+	return s.completePrimaryFactor(ctx, user, FactorPassword, prevSessionToken)
+}
+
+// LoginPassword authenticates with email or username + Argon2id password.
+func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, clientIP, prevSessionToken string) (*LoginOutcome, error) {
+	if !s.cfg.AllowsPrimary(FactorPassword) {
+		return nil, ErrNotFound
+	}
+	ident := strings.TrimSpace(rawIdentifier)
+	if ident == "" || password == "" {
+		return nil, fmt.Errorf("%w: identifier and password are required", ErrInvalidInput)
+	}
+	now := s.now()
+	nowUnix := now.Unix()
+	ipKey := "ip:" + clientIP
+	idKey := "id:" + strings.ToLower(ident)
+	if !s.passwordLimiter.isAllowed(ipKey, nowUnix) || !s.passwordLimiter.isAllowed(idKey, nowUnix) {
+		return nil, ErrRateLimited
+	}
+
+	var user *User
+	var err error
+	if strings.Contains(ident, "@") {
+		if s.cfg.AllowEmailIdentifier {
+			user, err = s.store.UserByEmail(ctx, ident)
+		} else {
+			err = ErrNotFound
+		}
+	} else if s.cfg.AllowUsernameIdentifier {
+		user, err = s.store.UserByUsername(ctx, ident)
+	} else {
+		err = ErrNotFound
+	}
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			VerifyDummyPassword(password)
+			s.passwordLimiter.recordFailure(ipKey, nowUnix)
+			s.passwordLimiter.recordFailure(idKey, nowUnix)
+			return nil, ErrUnauthenticated
+		}
+		return nil, err
+	}
+
+	hash, err := s.store.UserPasswordHash(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	var valid bool
+	if hash != "" {
+		valid = VerifyPassword(password, hash)
+	} else {
+		VerifyDummyPassword(password)
+	}
+	if !valid {
+		s.passwordLimiter.recordFailure(ipKey, nowUnix)
+		s.passwordLimiter.recordFailure(idKey, nowUnix)
+		return nil, ErrUnauthenticated
+	}
+	if user.Disabled || !s.emailPolicyAllows(user) {
+		return nil, fmt.Errorf("%w: account is not allowed", ErrForbidden)
+	}
+	if user.Email != "" && s.cfg.RequireEmailVerification && !user.EmailVerified() {
+		return nil, fmt.Errorf("%w: email address must be verified before signing in", ErrForbidden)
+	}
+	s.passwordLimiter.reset(idKey)
+	return s.completePrimaryFactor(ctx, user, FactorPassword, prevSessionToken)
+}
+
+// LoginTOTP authenticates with a standalone 6-digit TOTP code (no email or username).
+// Scans all confirmed TOTP enrollments without early exit so collisions (> 1 match in
+// the same 30 s step) are safely rejected. Enforces a strict per-IP rate limit (5 / 15 min).
+func (s *Service) LoginTOTP(ctx context.Context, rawCode, clientIP, prevSessionToken string) (*LoginOutcome, error) {
+	if !s.cfg.AllowsPrimary(FactorTOTP) {
+		return nil, ErrNotFound
+	}
+	nowUnix := s.now().Unix()
+	ipKey := "totp-ip:" + clientIP
+	if !s.totpLimiter.isAllowed(ipKey, nowUnix) {
+		return nil, ErrRateLimited
+	}
+
+	entries, err := s.store.ListConfirmedTOTPs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var matchedUser *User
+	var matchedStep int64
+	matchCount := 0
+	for _, entry := range entries {
+		secret, err := DecryptTOTPSecret(s.cfg.Secret, entry.Record.SecretEnc)
+		if err != nil {
+			continue
+		}
+		if step, ok := VerifyTOTPCode(secret, rawCode, nowUnix, entry.Record.LastStep); ok {
+			matchCount++
+			if matchCount == 1 {
+				matchedUser = entry.User
+				matchedStep = step
+			}
+		}
+	}
+	if matchCount != 1 {
+		s.totpLimiter.recordFailure(ipKey, nowUnix)
+		return nil, ErrInvalidCode
+	}
+	if err := s.store.UpdateTOTPStep(ctx, matchedUser.ID, matchedStep); err != nil {
+		return nil, err
+	}
+	s.totpLimiter.reset(ipKey)
+	return s.completePrimaryFactor(ctx, matchedUser, FactorTOTP, prevSessionToken)
+}
+
+// FinishMFATOTP completes 2FA using a 6-digit TOTP code or a single-use recovery code.
+func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientIP, prevSessionToken string) (*StartedSession, error) {
+	flow, err := s.verifyMFAFlow(mfaCookie, FactorTOTP)
+	if err != nil {
+		return nil, err
+	}
+	nowUnix := s.now().Unix()
+	key := fmt.Sprintf("totp-mfa:%d:%s", flow.UserID, clientIP)
+	if !s.totpLimiter.isAllowed(key, nowUnix) {
+		return nil, ErrRateLimited
+	}
+	rec, err := s.store.TOTPByUser(ctx, flow.UserID)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.ConfirmedAt <= 0 {
+		return nil, ErrUnauthenticated
+	}
+	secret, err := DecryptTOTPSecret(s.cfg.Secret, rec.SecretEnc)
+	if err != nil {
+		return nil, err
+	}
+	if step, ok := VerifyTOTPCode(secret, rawCode, nowUnix, rec.LastStep); ok {
+		if err := s.consumeMFANonce(flow); err != nil {
+			return nil, err
+		}
+		if err := s.store.UpdateTOTPStep(ctx, flow.UserID, step); err != nil {
+			return nil, err
+		}
+		s.totpLimiter.reset(key)
+		user, err := s.store.UserByID(ctx, flow.UserID)
+		if err != nil {
+			return nil, err
+		}
+		return s.StartSession(ctx, user, prevSessionToken)
+	}
+	recHash := HashRecoveryCode(rawCode)
+	consumed, err := s.store.ConsumeTOTPRecovery(ctx, flow.UserID, recHash)
+	if err != nil {
+		return nil, err
+	}
+	if consumed {
+		if err := s.consumeMFANonce(flow); err != nil {
+			return nil, err
+		}
+		s.totpLimiter.reset(key)
+		user, err := s.store.UserByID(ctx, flow.UserID)
+		if err != nil {
+			return nil, err
+		}
+		return s.StartSession(ctx, user, prevSessionToken)
+	}
+	s.totpLimiter.recordFailure(key, nowUnix)
+	return nil, ErrInvalidCode
+}
+
+// StartMFAEmail sends a 6-digit OTP to the pending 2FA user's email address.
+func (s *Service) StartMFAEmail(ctx context.Context, mfaCookie, clientIP string) (string, string, error) {
+	flow, err := s.verifyMFAFlow(mfaCookie, FactorEmailOTP)
+	if err != nil {
+		return "", "", err
+	}
+	user, err := s.store.UserByID(ctx, flow.UserID)
+	if err != nil {
+		return "", "", err
+	}
+	if user.Email == "" {
+		return "", "", fmt.Errorf("%w: no email address on account", ErrForbidden)
+	}
+	now := s.now()
+	if !s.codes.allowRequest(user.Email, clientIP, now) {
+		return "", "", ErrRateLimited
+	}
+	ef := mfaEmailFlow{
+		FlowID:   RandomToken(16),
+		UserID:   user.ID,
+		MFANonce: flow.Nonce,
+	}
+	code := sixDigits()
+	s.codes.add(ef.FlowID, code, now, s.cfg.EmailCodeTTL)
+	if err := s.mailer.SendCode(ctx, EmailCode{To: user.Email, Code: code, TTL: s.cfg.EmailCodeTTL}); err != nil {
+		return "", "", err
+	}
+	signed := s.signer.sign("mfa-email", ef, now, s.cfg.EmailCodeTTL)
+	return user.Email, signed, nil
+}
+
+// FinishMFAEmail completes Email-OTP 2FA and establishes the full session.
+func (s *Service) FinishMFAEmail(ctx context.Context, mfaCookie, mfaEmailCookie, rawCode, prevSessionToken string) (*StartedSession, error) {
+	flow, err := s.verifyMFAFlow(mfaCookie, FactorEmailOTP)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	var ef mfaEmailFlow
+	if err := s.signer.verify("mfa-email", mfaEmailCookie, now, &ef); err != nil {
+		return nil, ErrCodeExpired
+	}
+	if ef.UserID != flow.UserID || ef.MFANonce != flow.Nonce {
+		return nil, ErrUnauthenticated
+	}
+	code := strings.Join(strings.Fields(rawCode), "")
+	switch s.codes.check(ef.FlowID, code, now) {
+	case codeWrong:
+		return nil, ErrInvalidCode
+	case codeExpired:
+		return nil, ErrCodeExpired
+	}
+	if err := s.consumeMFANonce(flow); err != nil {
+		return nil, err
+	}
+	user, err := s.store.MarkEmailVerified(ctx, flow.UserID, now)
+	if err != nil {
+		return nil, err
+	}
+	return s.StartSession(ctx, user, prevSessionToken)
+}
+
+// BeginMFAPasskey starts a passkey 2FA ceremony for the user in mfaCookie.
+func (s *Service) BeginMFAPasskey(ctx context.Context, mfaCookie string) (*protocol.CredentialAssertion, string, error) {
+	flow, err := s.verifyMFAFlow(mfaCookie, FactorPasskey)
+	if err != nil {
+		return nil, "", err
+	}
+	if s.webauthn == nil {
+		return nil, "", ErrNotFound
+	}
+	user, err := s.store.UserByID(ctx, flow.UserID)
+	if err != nil {
+		return nil, "", err
+	}
+	pu, err := s.loadPasskeyUser(ctx, user)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(pu.creds) == 0 {
+		return nil, "", fmt.Errorf("%w: no passkeys registered", ErrForbidden)
+	}
+	options, sessionData, err := s.webauthn.BeginLogin(pu, webauthn.WithUserVerification(protocol.VerificationRequired))
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %v", ErrWebAuthn, err)
+	}
+	signed := s.signer.sign("mfa-passkey", passkeyCeremony{Session: *sessionData, UserID: user.ID}, s.now(), s.cfg.PasskeyCeremonyTTL)
+	return options, signed, nil
+}
+
+// FinishMFAPasskey completes a passkey 2FA ceremony and establishes the full session.
+func (s *Service) FinishMFAPasskey(ctx context.Context, mfaCookie, ceremonyCookie string, r *http.Request, prevSessionToken string) (*StartedSession, error) {
+	flow, err := s.verifyMFAFlow(mfaCookie, FactorPasskey)
+	if err != nil {
+		return nil, err
+	}
+	if s.webauthn == nil {
+		return nil, ErrNotFound
+	}
+	now := s.now()
+	var c passkeyCeremony
+	if err := s.signer.verify("mfa-passkey", ceremonyCookie, now, &c); err != nil {
+		return nil, fmt.Errorf("%w: passkey 2FA ceremony expired", ErrWebAuthn)
+	}
+	if c.UserID != flow.UserID || !s.nonces.use("mfa-pk:"+c.Session.Challenge, now, now.Add(s.cfg.PasskeyCeremonyTTL)) {
+		return nil, fmt.Errorf("%w: passkey 2FA ceremony expired", ErrWebAuthn)
+	}
+	user, err := s.store.UserByID(ctx, flow.UserID)
+	if err != nil {
+		return nil, err
+	}
+	pu, err := s.loadPasskeyUser(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	cred, err := s.webauthn.FinishLogin(pu, c.Session, r)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrWebAuthn, err)
+	}
+	if cred.Authenticator.CloneWarning {
+		return nil, fmt.Errorf("%w: passkey signature counter anomaly", ErrWebAuthn)
+	}
+	if err := s.consumeMFANonce(flow); err != nil {
+		return nil, err
+	}
+	if raw, err := json.Marshal(cred); err == nil {
+		_ = s.store.UpdatePasskey(ctx, cred.ID, raw, now)
+	}
+	return s.StartSession(ctx, user, prevSessionToken)
+}
+
+// SetPassword sets or changes user's Argon2id password and rotates the session.
+// If user already has a password, currentPassword must match.
+func (s *Service) SetPassword(ctx context.Context, sess *Session, user *User, currentPassword, newPassword string) (string, *Session, error) {
+	if !s.cfg.PasswordEnabled() {
+		return "", nil, ErrNotFound
+	}
+	if err := ValidatePassword(newPassword, s.cfg.MinPasswordLen); err != nil {
+		return "", nil, err
+	}
+	existing, err := s.store.UserPasswordHash(ctx, user.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	if existing != "" && !VerifyPassword(currentPassword, existing) {
+		return "", nil, fmt.Errorf("%w: current password is incorrect", ErrForbidden)
+	}
+	hash, err := HashPassword(newPassword)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := s.store.SetUserPassword(ctx, user.ID, hash); err != nil {
+		return "", nil, err
+	}
+	return s.rotateSession(ctx, sess, s.now())
+}
+
+// BeginTOTPSetup generates a fresh TOTP secret, stores it encrypted as pending,
+// and returns the Base32 secret and otpauth:// URI.
+func (s *Service) BeginTOTPSetup(ctx context.Context, user *User) (*TOTPSetup, error) {
+	if !s.cfg.TOTPEnabled() {
+		return nil, ErrNotFound
+	}
+	secret := GenerateTOTPSecret()
+	enc, err := EncryptTOTPSecret(s.cfg.Secret, secret)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.store.SetTOTPPending(ctx, user.ID, enc); err != nil {
+		return nil, err
+	}
+	return &TOTPSetup{
+		Secret:     Base32Encode(secret),
+		OTPAuthURL: OTPAuthURI(s.cfg.EffectiveTOTPIssuer(), user.AccountLabel(), secret),
+	}, nil
+}
+
+// ConfirmTOTPSetup verifies the first 6-digit TOTP code, activates TOTP,
+// generates single-use recovery codes, and rotates the session.
+func (s *Service) ConfirmTOTPSetup(ctx context.Context, sess *Session, user *User, rawCode string) (*TOTPConfirmResult, error) {
+	if !s.cfg.TOTPEnabled() {
+		return nil, ErrNotFound
+	}
+	rec, err := s.store.TOTPByUser(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, fmt.Errorf("%w: no pending TOTP setup", ErrInvalidInput)
+	}
+	if rec.ConfirmedAt > 0 {
+		return nil, ErrConflict
+	}
+	secret, err := DecryptTOTPSecret(s.cfg.Secret, rec.SecretEnc)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	step, ok := VerifyTOTPCode(secret, rawCode, now.Unix(), 0)
+	if !ok {
+		return nil, ErrInvalidCode
+	}
+	plainCodes, hashes := GenerateRecoveryCodes(TOTPRecoveryCodeCount)
+	if err := s.store.ConfirmTOTP(ctx, user.ID, now.Unix(), step, hashes); err != nil {
+		return nil, err
+	}
+	cookieTok, rotated, err := s.rotateSession(ctx, sess, now)
+	if err != nil {
+		return nil, err
+	}
+	return &TOTPConfirmResult{
+		RecoveryCodes: plainCodes,
+		CookieToken:   cookieTok,
+		Session:       rotated,
+	}, nil
+}
+
+// DisableTOTP removes user's TOTP enrollment and recovery codes.
+func (s *Service) DisableTOTP(ctx context.Context, user *User) error {
+	return s.store.DeleteTOTP(ctx, user.ID)
+}
+
+// StepUpTOTP completes step-up verification using a 6-digit TOTP code, rotating
+// the session and issuing a single-use X-Step-Up-Token.
+func (s *Service) StepUpTOTP(ctx context.Context, sess *Session, user *User, rawCode string) (*StepUpResult, error) {
+	if !s.cfg.AllowsStepUp(FactorTOTP) {
+		return nil, ErrNotFound
+	}
+	now := s.now()
+	nowUnix := now.Unix()
+	key := fmt.Sprintf("totp-stepup:%d", user.ID)
+	if !s.totpLimiter.isAllowed(key, nowUnix) {
+		return nil, ErrRateLimited
+	}
+	rec, err := s.store.TOTPByUser(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.ConfirmedAt <= 0 {
+		return nil, fmt.Errorf("%w: TOTP is not enabled on this account", ErrForbidden)
+	}
+	secret, err := DecryptTOTPSecret(s.cfg.Secret, rec.SecretEnc)
+	if err != nil {
+		return nil, err
+	}
+	step, ok := VerifyTOTPCode(secret, rawCode, nowUnix, rec.LastStep)
+	if !ok {
+		s.totpLimiter.recordFailure(key, nowUnix)
+		return nil, ErrInvalidCode
+	}
+	if err := s.store.UpdateTOTPStep(ctx, user.ID, step); err != nil {
+		return nil, err
+	}
+	s.totpLimiter.reset(key)
+	cookieTok, rotated, err := s.rotateSession(ctx, sess, now)
+	if err != nil {
+		return nil, err
+	}
+	stepUpTok := s.stepUp.issue(rotated.ID, user.ID, now)
+	return &StepUpResult{
+		StepUpToken: stepUpTok,
+		CookieToken: cookieTok,
+		Session:     rotated,
+	}, nil
+}
+
+// AvailableStepUpFactors returns the step-up factors enrolled for user and permitted by Config.
+func (s *Service) AvailableStepUpFactors(ctx context.Context, user *User) ([]Factor, error) {
+	var out []Factor
+	if s.cfg.AllowsStepUp(FactorPasskey) && s.PasskeysEnabled() {
+		keys, err := s.store.PasskeysByUser(ctx, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(keys) > 0 {
+			out = append(out, FactorPasskey)
+		}
+	}
+	if s.cfg.AllowsStepUp(FactorTOTP) && user.TOTPEnabled {
+		out = append(out, FactorTOTP)
+	}
+	return out, nil
+}

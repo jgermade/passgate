@@ -3,6 +3,7 @@ package passgate
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -18,7 +19,23 @@ const (
 	DBSCRotationGrace = 30 * time.Second
 )
 
-// Config configures an passgate Service.
+// Factor identifies an authentication factor that an integration may enable as
+// a primary login method, a second factor (2FA), or a step-up verification factor.
+type Factor string
+
+const (
+	// FactorEmailOTP is a 6-digit OTP sent to the user's email address.
+	FactorEmailOTP Factor = "email_otp"
+	// FactorPassword is email and/or username + Argon2id password.
+	FactorPassword Factor = "password"
+	// FactorTOTP is an RFC 6238 6-digit Time-based OTP (authenticator app).
+	// Usable standalone without email/username as a primary factor, as 2FA, or for step-up.
+	FactorTOTP Factor = "totp"
+	// FactorPasskey is a WebAuthn resident passkey (UserVerificationRequired).
+	FactorPasskey Factor = "passkey"
+)
+
+// Config configures a passgate Service.
 type Config struct {
 	// PublicURL is the bare public origin where auth endpoints are hosted,
 	// e.g. "https://app.example.com".
@@ -27,7 +44,8 @@ type Config struct {
 	RPName string
 	// RPID optionally overrides the WebAuthn RP ID (defaults to PublicURL's host).
 	RPID string
-	// Secret (at least 32 bytes) signs short-lived flow and ceremony cookies (HMAC-SHA256).
+	// Secret (at least 32 bytes) signs short-lived flow and ceremony cookies (HMAC-SHA256)
+	// and derives the AES-256-GCM key used to encrypt TOTP secrets at rest.
 	Secret []byte
 	// CookieBaseName is the base cookie name (default "passgate"). Over HTTPS,
 	// "__Host-" is prepended automatically.
@@ -44,13 +62,43 @@ type Config struct {
 	EmailCodeTTL time.Duration
 	// DBSCChallengeTTL is how long a single-use DBSC challenge stays valid (default 2m).
 	DBSCChallengeTTL time.Duration
-	// StepUpTTL is how long a single-use passkey step-up token stays valid (default 2m).
+	// StepUpTTL is how long a single-use step-up token stays valid (default 2m).
 	StepUpTTL time.Duration
 	// PasskeyCeremonyTTL is how long a WebAuthn ceremony cookie stays valid (default 5m).
 	PasskeyCeremonyTTL time.Duration
+	// MFAFlowTTL is how long a pending-2FA signed cookie stays valid (default 5m).
+	MFAFlowTTL time.Duration
 
 	// DisablePasskeys disables WebAuthn passkeys and step-up when true.
 	DisablePasskeys bool
+
+	// PrimaryFactors lists allowed primary login factors (default [FactorEmailOTP, FactorPasskey]).
+	PrimaryFactors []Factor
+	// SecondFactors lists allowed second factors (2FA) after a primary factor succeeds (default none).
+	// The factor already used in step 1 is excluded automatically.
+	SecondFactors []Factor
+	// RequireSecondFactor makes 2FA mandatory when SecondFactors is non-empty:
+	// users without an eligible second factor cannot sign in. When false (default),
+	// 2FA is prompted whenever the user has at least one eligible second factor enrolled.
+	RequireSecondFactor bool
+	// StepUpFactors lists factors accepted for sensitive-action step-up verification
+	// (default [FactorPasskey]; supported: FactorPasskey, FactorTOTP).
+	StepUpFactors []Factor
+
+	// AllowEmailIdentifier allows identifying users by email address (default true).
+	AllowEmailIdentifier bool
+	// AllowUsernameIdentifier allows identifying users by unique username (default false).
+	AllowUsernameIdentifier bool
+	// AllowPasswordSignup enables public registration via POST /api/register/password (default false).
+	AllowPasswordSignup bool
+	// RequireEmailVerification requires verifying email ownership via sent OTP when
+	// signing up with email + password (default true in DefaultConfig).
+	RequireEmailVerification bool
+	// MinPasswordLen is the minimum password length in runes (8..=128; default 12).
+	MinPasswordLen int
+	// TOTPIssuer optionally overrides the issuer label in otpauth:// URIs (defaults to RPName).
+	TOTPIssuer string
+
 	// DBSCIncludeSite controls DBSC scope.include_site (default false — host-only origin).
 	DBSCIncludeSite bool
 	// DBSCAllowedRefreshInitiators lists host patterns permitted to trigger
@@ -66,28 +114,36 @@ type Config struct {
 
 // CookieNames holds the resolved names for all passgate cookies.
 type CookieNames struct {
-	Session    string
-	EmailLogin string
-	Passkey    string
-	StepUp     string
+	Session     string
+	EmailLogin  string
+	Passkey     string
+	StepUp      string
+	MFA         string
+	EmailVerify string
 }
 
 // DefaultConfig builds a Config with secure defaults for publicURL, rpName, and secret.
 func DefaultConfig(publicURL, rpName string, secret []byte) Config {
 	return Config{
-		PublicURL:          publicURL,
-		RPName:             rpName,
-		Secret:             append([]byte(nil), secret...),
-		CookieBaseName:     "passgate",
-		SessionCookieTTL:   10 * time.Minute,
-		SessionIdleTTL:     time.Hour,
-		SessionMaxTTL:      12 * time.Hour,
-		EmailCodeTTL:       10 * time.Minute,
-		DBSCChallengeTTL:   2 * time.Minute,
-		StepUpTTL:          2 * time.Minute,
-		PasskeyCeremonyTTL: 5 * time.Minute,
-		DBSCRegisterPath:   "/auth/dbsc/register",
-		DBSCRefreshPath:    "/auth/dbsc/refresh",
+		PublicURL:                publicURL,
+		RPName:                   rpName,
+		Secret:                   append([]byte(nil), secret...),
+		CookieBaseName:           "passgate",
+		SessionCookieTTL:         10 * time.Minute,
+		SessionIdleTTL:           time.Hour,
+		SessionMaxTTL:            12 * time.Hour,
+		EmailCodeTTL:             10 * time.Minute,
+		DBSCChallengeTTL:         2 * time.Minute,
+		StepUpTTL:                2 * time.Minute,
+		PasskeyCeremonyTTL:       5 * time.Minute,
+		MFAFlowTTL:               5 * time.Minute,
+		PrimaryFactors:           []Factor{FactorEmailOTP, FactorPasskey},
+		StepUpFactors:            []Factor{FactorPasskey},
+		AllowEmailIdentifier:     true,
+		RequireEmailVerification: true,
+		MinPasswordLen:           12,
+		DBSCRegisterPath:         "/auth/dbsc/register",
+		DBSCRefreshPath:          "/auth/dbsc/refresh",
 	}
 }
 
@@ -115,6 +171,21 @@ func (c *Config) applyDefaults() {
 	}
 	if c.PasskeyCeremonyTTL == 0 {
 		c.PasskeyCeremonyTTL = 5 * time.Minute
+	}
+	if c.MFAFlowTTL == 0 {
+		c.MFAFlowTTL = 5 * time.Minute
+	}
+	if len(c.PrimaryFactors) == 0 {
+		c.PrimaryFactors = []Factor{FactorEmailOTP, FactorPasskey}
+	}
+	if c.StepUpFactors == nil {
+		c.StepUpFactors = []Factor{FactorPasskey}
+	}
+	if !c.AllowEmailIdentifier && !c.AllowUsernameIdentifier {
+		c.AllowEmailIdentifier = true
+	}
+	if c.MinPasswordLen == 0 {
+		c.MinPasswordLen = 12
 	}
 	if c.DBSCRegisterPath == "" {
 		c.DBSCRegisterPath = "/auth/dbsc/register"
@@ -162,10 +233,64 @@ func (c *Config) Validate() error {
 	if c.EmailCodeTTL < time.Minute || c.EmailCodeTTL > time.Hour {
 		return fmt.Errorf("%w: email_code_ttl must be between 1m and 1h", ErrInvalidConfig)
 	}
-	if c.DBSCChallengeTTL <= 0 || c.StepUpTTL <= 0 || c.PasskeyCeremonyTTL <= 0 {
-		return fmt.Errorf("%w: challenge, step-up and ceremony TTLs must be positive", ErrInvalidConfig)
+	if c.DBSCChallengeTTL <= 0 || c.StepUpTTL <= 0 || c.PasskeyCeremonyTTL <= 0 || c.MFAFlowTTL <= 0 {
+		return fmt.Errorf("%w: challenge, step-up, ceremony and mfa TTLs must be positive", ErrInvalidConfig)
+	}
+	if c.MinPasswordLen < MinAllowedPasswordLen || c.MinPasswordLen > MaxPasswordLen {
+		return fmt.Errorf("%w: min_password_len must be between %d and %d", ErrInvalidConfig, MinAllowedPasswordLen, MaxPasswordLen)
+	}
+	for _, f := range c.StepUpFactors {
+		if f != FactorPasskey && f != FactorTOTP {
+			return fmt.Errorf("%w: unsupported step_up factor %q", ErrInvalidConfig, f)
+		}
 	}
 	return nil
+}
+
+// AllowsPrimary reports whether f is enabled as a primary login factor.
+func (c Config) AllowsPrimary(f Factor) bool {
+	if f == FactorPasskey && c.DisablePasskeys {
+		return false
+	}
+	return slices.Contains(c.PrimaryFactors, f)
+}
+
+// AllowsSecond reports whether f is enabled as a second factor (2FA).
+func (c Config) AllowsSecond(f Factor) bool {
+	if f == FactorPasskey && c.DisablePasskeys {
+		return false
+	}
+	return slices.Contains(c.SecondFactors, f)
+}
+
+// AllowsStepUp reports whether f is enabled for sensitive-action step-up.
+func (c Config) AllowsStepUp(f Factor) bool {
+	if f == FactorPasskey && c.DisablePasskeys {
+		return false
+	}
+	return slices.Contains(c.StepUpFactors, f)
+}
+
+// TOTPEnabled reports whether FactorTOTP is enabled in any role (primary, 2FA, or step-up).
+func (c Config) TOTPEnabled() bool {
+	return slices.Contains(c.PrimaryFactors, FactorTOTP) ||
+		slices.Contains(c.SecondFactors, FactorTOTP) ||
+		slices.Contains(c.StepUpFactors, FactorTOTP)
+}
+
+// PasswordEnabled reports whether FactorPassword is enabled in any role.
+func (c Config) PasswordEnabled() bool {
+	return slices.Contains(c.PrimaryFactors, FactorPassword) ||
+		slices.Contains(c.SecondFactors, FactorPassword) ||
+		c.AllowPasswordSignup
+}
+
+// EffectiveTOTPIssuer returns TOTPIssuer or RPName.
+func (c Config) EffectiveTOTPIssuer() string {
+	if s := strings.TrimSpace(c.TOTPIssuer); s != "" {
+		return s
+	}
+	return c.RPName
 }
 
 // Secure reports whether PublicURL uses https:// (enables Secure and __Host- cookies).
@@ -184,7 +309,7 @@ func (c Config) Origin() string {
 	return strings.TrimSuffix(strings.TrimSpace(c.PublicURL), "/")
 }
 
-// RPID returns the effective WebAuthn RP ID.
+// EffectiveRPID returns the effective WebAuthn RP ID.
 func (c Config) EffectiveRPID() string {
 	if strings.TrimSpace(c.RPID) != "" {
 		return strings.ToLower(strings.TrimSpace(c.RPID))
@@ -210,9 +335,11 @@ func (c Config) CookieNames() CookieNames {
 		prefix = "__Host-"
 	}
 	return CookieNames{
-		Session:    prefix + base,
-		EmailLogin: prefix + base + "-email",
-		Passkey:    prefix + base + "-passkey",
-		StepUp:     prefix + base + "-stepup",
+		Session:     prefix + base,
+		EmailLogin:  prefix + base + "-email",
+		Passkey:     prefix + base + "-passkey",
+		StepUp:      prefix + base + "-stepup",
+		MFA:         prefix + base + "-2fa",
+		EmailVerify: prefix + base + "-verify",
 	}
 }

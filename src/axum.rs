@@ -16,7 +16,9 @@ use crate::crypto::ct_eq;
 use crate::dbsc::DbscInstructions;
 use crate::email::Mailer;
 use crate::error::AuthError;
-use crate::service::{DbscRefreshOutcome, PassGate};
+use crate::service::{
+    DbscRefreshOutcome, LoginOutcome, PassGate, PasswordSignupOutcome, StartedSession,
+};
 use crate::stepup::STEP_UP_HEADER;
 use crate::store::{AuthStore, PasskeyRecord, Session, User};
 
@@ -155,8 +157,8 @@ fn check_same_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
     false
 }
 
-/// Build an Axum [`Router`] exposing all Email+OTP, WebAuthn passkey, step-up,
-/// and DBSC endpoints.
+/// Build an Axum [`Router`] exposing all composable auth endpoints (Email+OTP,
+/// Password, TOTP, WebAuthn passkeys, 2FA, step-up, and DBSC).
 pub fn router<S, M>(auth: Arc<PassGate<S, M>>) -> Router
 where
     S: AuthStore + 'static,
@@ -169,11 +171,32 @@ where
         .route("/api/login/email", post(handle_email_login::<S, M>))
         .route("/api/login/email", delete(handle_email_cancel::<S, M>))
         .route("/api/login/code", post(handle_code_login::<S, M>))
+        .route("/api/login/password", post(handle_password_login::<S, M>))
+        .route("/api/login/totp", post(handle_totp_login::<S, M>))
         .route(
             "/api/login/passkey/options",
             post(handle_passkey_login_options::<S, M>),
         )
         .route("/api/login/passkey", post(handle_passkey_login::<S, M>))
+        .route("/api/login/2fa/totp", post(handle_mfa_totp::<S, M>))
+        .route("/api/login/2fa/email", post(handle_mfa_email_start::<S, M>))
+        .route(
+            "/api/login/2fa/email/verify",
+            post(handle_mfa_email_finish::<S, M>),
+        )
+        .route(
+            "/api/login/2fa/passkey/options",
+            post(handle_mfa_passkey_options::<S, M>),
+        )
+        .route(
+            "/api/login/2fa/passkey",
+            post(handle_mfa_passkey_finish::<S, M>),
+        )
+        .route(
+            "/api/register/password",
+            post(handle_password_register::<S, M>),
+        )
+        .route("/api/verify-email", post(handle_verify_email::<S, M>))
         .layer(middleware::from_fn_with_state(
             auth.clone(),
             require_same_origin::<S, M>,
@@ -188,6 +211,8 @@ where
             "/api/account/passkeys/{id}",
             delete(handle_delete_passkey::<S, M>),
         )
+        .route("/api/account/password", post(handle_set_password::<S, M>))
+        .route("/api/account/totp", delete(handle_delete_totp::<S, M>))
         .layer(middleware::from_fn_with_state(
             auth.clone(),
             require_step_up::<S, M>,
@@ -200,11 +225,17 @@ where
             "/api/account/passkeys/options",
             post(handle_passkey_register_options::<S, M>),
         )
+        .route("/api/account/totp/setup", post(handle_totp_setup::<S, M>))
+        .route(
+            "/api/account/totp/confirm",
+            post(handle_totp_confirm::<S, M>),
+        )
         .route(
             "/api/auth/step-up/options",
             post(handle_step_up_options::<S, M>),
         )
         .route("/api/auth/step-up", post(handle_step_up::<S, M>))
+        .route("/api/auth/step-up/totp", post(handle_step_up_totp::<S, M>))
         .merge(sensitive_user)
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -325,9 +356,99 @@ where
     next.run(req).await
 }
 
+fn client_ip_from_headers(headers: &HeaderMap) -> &str {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next_back())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+}
+
+fn started_session_response<S: AuthStore, M: Mailer>(
+    auth: &PassGate<S, M>,
+    started: StartedSession,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let mut resp = json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "user": started.user,
+            "csrf": started.session.csrf_token,
+        }),
+    );
+    let max_age = started.session.expires_at - auth.now_unix();
+    resp.headers_mut().append(
+        SET_COOKIE,
+        build_set_cookie(
+            &names.session,
+            &started.cookie_token,
+            max_age,
+            auth.config().secure(),
+        ),
+    );
+    if let Some(reg_hdr) = started.dbsc_registration_header
+        && let Ok(val) = HeaderValue::from_str(&reg_hdr)
+    {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("secure-session-registration"), val);
+    }
+    resp
+}
+
+fn login_outcome_response<S: AuthStore, M: Mailer>(
+    auth: &PassGate<S, M>,
+    outcome: LoginOutcome,
+) -> Response {
+    let names = auth.config().cookie_names();
+    match outcome {
+        LoginOutcome::Authenticated(started) => started_session_response(auth, *started),
+        LoginOutcome::MfaRequired {
+            mfa_cookie,
+            methods,
+        } => {
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "mfa_required": true,
+                    "methods": methods,
+                }),
+            );
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.mfa,
+                    &mfa_cookie,
+                    auth.config().mfa_flow_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct EmailLoginReq {
+    #[serde(default)]
     email: String,
+    #[serde(default)]
+    identifier: String,
+    #[serde(default)]
+    username: String,
+}
+
+impl EmailLoginReq {
+    fn identifier(&self) -> &str {
+        if !self.identifier.trim().is_empty() {
+            &self.identifier
+        } else if !self.email.trim().is_empty() {
+            &self.email
+        } else {
+            &self.username
+        }
+    }
 }
 
 async fn handle_email_login<S: AuthStore, M: Mailer>(
@@ -335,15 +456,8 @@ async fn handle_email_login<S: AuthStore, M: Mailer>(
     headers: HeaderMap,
     Json(req): Json<EmailLoginReq>,
 ) -> Response {
-    let client_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next_back())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
-
-    match auth.start_email_login(&req.email, client_ip).await {
+    let client_ip = client_ip_from_headers(&headers);
+    match auth.start_email_login(req.identifier(), client_ip).await {
         Ok((email, flow_cookie)) => {
             let names = auth.config().cookie_names();
             let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
@@ -390,37 +504,15 @@ async fn handle_code_login<S: AuthStore, M: Mailer>(
     };
     let prev_session = read_cookie(&headers, &names.session);
     match auth
-        .finish_email_login(&flow_cookie, &req.code, prev_session.as_deref())
+        .finish_email_login_outcome(&flow_cookie, &req.code, prev_session.as_deref())
         .await
     {
-        Ok(started) => {
-            let mut resp = json_response(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "user": started.user,
-                    "csrf": started.session.csrf_token,
-                }),
-            );
+        Ok(outcome) => {
+            let mut resp = login_outcome_response(&auth, outcome);
             resp.headers_mut().append(
                 SET_COOKIE,
                 build_clear_cookie(&names.email_login, auth.config().secure()),
             );
-            let max_age = started.session.expires_at - auth.now_unix();
-            resp.headers_mut().append(
-                SET_COOKIE,
-                build_set_cookie(
-                    &names.session,
-                    &started.cookie_token,
-                    max_age,
-                    auth.config().secure(),
-                ),
-            );
-            if let Some(reg_hdr) = started.dbsc_registration_header
-                && let Ok(val) = HeaderValue::from_str(&reg_hdr)
-            {
-                resp.headers_mut()
-                    .insert(HeaderName::from_static("secure-session-registration"), val);
-            }
             resp
         }
         Err(err @ AuthError::CodeExpired) => {
@@ -433,6 +525,321 @@ async fn handle_code_login<S: AuthStore, M: Mailer>(
         }
         Err(err) => map_error(err),
     }
+}
+
+#[derive(Deserialize)]
+struct PasswordLoginReq {
+    #[serde(default)]
+    identifier: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    username: String,
+    password: String,
+}
+
+impl PasswordLoginReq {
+    fn identifier(&self) -> &str {
+        if !self.identifier.trim().is_empty() {
+            &self.identifier
+        } else if !self.email.trim().is_empty() {
+            &self.email
+        } else {
+            &self.username
+        }
+    }
+}
+
+async fn handle_password_login<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let client_ip = client_ip_from_headers(&headers);
+    let prev_session = read_cookie(&headers, &names.session);
+    match auth
+        .login_password(
+            req.identifier(),
+            &req.password,
+            client_ip,
+            prev_session.as_deref(),
+        )
+        .await
+    {
+        Ok(outcome) => login_outcome_response(&auth, outcome),
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_totp_login<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    headers: HeaderMap,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let client_ip = client_ip_from_headers(&headers);
+    let prev_session = read_cookie(&headers, &names.session);
+    match auth
+        .login_totp(&req.code, client_ip, prev_session.as_deref())
+        .await
+    {
+        Ok(outcome) => login_outcome_response(&auth, outcome),
+        Err(err) => map_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct PasswordRegisterReq {
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    password: String,
+}
+
+async fn handle_password_register<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordRegisterReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let client_ip = client_ip_from_headers(&headers);
+    let prev_session = read_cookie(&headers, &names.session);
+    match auth
+        .register_password(
+            req.email.as_deref(),
+            req.username.as_deref(),
+            &req.password,
+            client_ip,
+            prev_session.as_deref(),
+        )
+        .await
+    {
+        Ok(PasswordSignupOutcome::VerificationRequired {
+            email,
+            verify_cookie,
+        }) => {
+            let mut resp = json_response(
+                StatusCode::CREATED,
+                &serde_json::json!({
+                    "verification_required": true,
+                    "email": email,
+                }),
+            );
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.email_verify,
+                    &verify_cookie,
+                    auth.config().email_code_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Ok(PasswordSignupOutcome::Login(outcome)) => login_outcome_response(&auth, outcome),
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_verify_email<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    headers: HeaderMap,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(verify_cookie) = read_cookie(&headers, &names.email_verify) else {
+        return map_error(AuthError::CodeExpired);
+    };
+    let prev_session = read_cookie(&headers, &names.session);
+    match auth
+        .verify_email_ownership(&verify_cookie, &req.code, prev_session.as_deref())
+        .await
+    {
+        Ok(outcome) => {
+            let mut resp = login_outcome_response(&auth, outcome);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.email_verify, auth.config().secure()),
+            );
+            resp
+        }
+        Err(err @ AuthError::CodeExpired) => {
+            let mut resp = map_error(err);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.email_verify, auth.config().secure()),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    headers: HeaderMap,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(mfa_cookie) = read_cookie(&headers, &names.mfa) else {
+        return map_error(AuthError::Unauthenticated);
+    };
+    let client_ip = client_ip_from_headers(&headers);
+    let prev_session = read_cookie(&headers, &names.session);
+    match auth
+        .finish_mfa_totp(&mfa_cookie, &req.code, client_ip, prev_session.as_deref())
+        .await
+    {
+        Ok(started) => {
+            let mut resp = started_session_response(&auth, started);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.mfa, auth.config().secure()),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    headers: HeaderMap,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(mfa_cookie) = read_cookie(&headers, &names.mfa) else {
+        return map_error(AuthError::Unauthenticated);
+    };
+    let client_ip = client_ip_from_headers(&headers);
+    match auth.start_mfa_email(&mfa_cookie, client_ip).await {
+        Ok((email, mfa_email_cookie)) => {
+            let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.email_login,
+                    &mfa_email_cookie,
+                    auth.config().email_code_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_mfa_email_finish<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    headers: HeaderMap,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(mfa_cookie) = read_cookie(&headers, &names.mfa) else {
+        return map_error(AuthError::Unauthenticated);
+    };
+    let Some(mfa_email_cookie) = read_cookie(&headers, &names.email_login) else {
+        return map_error(AuthError::CodeExpired);
+    };
+    let prev_session = read_cookie(&headers, &names.session);
+    match auth
+        .finish_mfa_email(
+            &mfa_cookie,
+            &mfa_email_cookie,
+            &req.code,
+            prev_session.as_deref(),
+        )
+        .await
+    {
+        Ok(started) => {
+            let mut resp = started_session_response(&auth, started);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.email_login, auth.config().secure()),
+            );
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.mfa, auth.config().secure()),
+            );
+            resp
+        }
+        Err(err @ AuthError::CodeExpired) => {
+            let mut resp = map_error(err);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.email_login, auth.config().secure()),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_mfa_passkey_options<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    headers: HeaderMap,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(mfa_cookie) = read_cookie(&headers, &names.mfa) else {
+        return map_error(AuthError::Unauthenticated);
+    };
+    match auth.begin_mfa_passkey(&mfa_cookie).await {
+        Ok((options, ceremony_cookie)) => {
+            let mut resp = json_response(StatusCode::OK, &options);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.passkey,
+                    &ceremony_cookie,
+                    auth.config().passkey_ceremony_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_mfa_passkey_finish<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    headers: HeaderMap,
+    Json(cred): Json<PublicKeyCredential>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let Some(mfa_cookie) = read_cookie(&headers, &names.mfa) else {
+        return map_error(AuthError::Unauthenticated);
+    };
+    let Some(ceremony_cookie) = read_cookie(&headers, &names.passkey) else {
+        return json_error(StatusCode::BAD_REQUEST, "2FA attempt expired.");
+    };
+    let prev_session = read_cookie(&headers, &names.session);
+    let mut resp = match auth
+        .finish_mfa_passkey(
+            &mfa_cookie,
+            &ceremony_cookie,
+            &cred,
+            prev_session.as_deref(),
+        )
+        .await
+    {
+        Ok(started) => {
+            let mut resp = started_session_response(&auth, started);
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_clear_cookie(&names.mfa, auth.config().secure()),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    };
+    resp.headers_mut().append(
+        SET_COOKIE,
+        build_clear_cookie(&names.passkey, auth.config().secure()),
+    );
+    resp
 }
 
 async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
@@ -468,35 +875,10 @@ async fn handle_passkey_login<S: AuthStore, M: Mailer>(
     };
     let prev_session = read_cookie(&headers, &names.session);
     let mut resp = match auth
-        .finish_passkey_login(&ceremony_cookie, &cred, prev_session.as_deref())
+        .finish_passkey_login_outcome(&ceremony_cookie, &cred, prev_session.as_deref())
         .await
     {
-        Ok(started) => {
-            let mut resp = json_response(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "user": started.user,
-                    "csrf": started.session.csrf_token,
-                }),
-            );
-            let max_age = started.session.expires_at - auth.now_unix();
-            resp.headers_mut().append(
-                SET_COOKIE,
-                build_set_cookie(
-                    &names.session,
-                    &started.cookie_token,
-                    max_age,
-                    auth.config().secure(),
-                ),
-            );
-            if let Some(reg_hdr) = started.dbsc_registration_header
-                && let Ok(val) = HeaderValue::from_str(&reg_hdr)
-            {
-                resp.headers_mut()
-                    .insert(HeaderName::from_static("secure-session-registration"), val);
-            }
-            resp
-        }
+        Ok(outcome) => login_outcome_response(&auth, outcome),
         Err(err) => map_error(err),
     };
     resp.headers_mut().append(
@@ -543,18 +925,161 @@ async fn handle_account<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
-    match auth.list_passkeys(&authed.user).await {
-        Ok(list) => {
-            let passkeys: Vec<PasskeyView> = list.into_iter().map(PasskeyView::from).collect();
-            json_response(
+    let list = match auth.list_passkeys(&authed.user).await {
+        Ok(l) => l,
+        Err(err) => return map_error(err),
+    };
+    let step_up_methods = match auth.available_step_up_factors(&authed.user).await {
+        Ok(m) => m,
+        Err(err) => return map_error(err),
+    };
+    let passkeys: Vec<PasskeyView> = list.into_iter().map(PasskeyView::from).collect();
+    json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "user": authed.user,
+            "csrf": authed.session.csrf_token,
+            "device_bound": authed.session.is_device_bound(),
+            "passkeys": passkeys,
+            "step_up_methods": step_up_methods,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct SetPasswordReq {
+    #[serde(default)]
+    current_password: Option<String>,
+    new_password: String,
+}
+
+async fn handle_set_password<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Json(req): Json<SetPasswordReq>,
+) -> Response {
+    match auth
+        .set_password(
+            &authed.session,
+            &authed.user,
+            req.current_password.as_deref(),
+            &req.new_password,
+        )
+        .await
+    {
+        Ok((new_cookie, rotated)) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "ok": true, "csrf": rotated.csrf_token }),
+            );
+            let max_age = rotated.expires_at - auth.now_unix();
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(&names.session, &new_cookie, max_age, auth.config().secure()),
+            );
+            if let Ok(val) = HeaderValue::from_str(&rotated.csrf_token) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("x-csrf-token"), val);
+            }
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_totp_setup<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth.begin_totp_setup(&authed.user).await {
+        Ok(setup) => json_response(StatusCode::OK, &setup),
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_totp_confirm<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    match auth
+        .confirm_totp_setup(&authed.session, &authed.user, &req.code)
+        .await
+    {
+        Ok(res) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(
                 StatusCode::OK,
                 &serde_json::json!({
-                    "user": authed.user,
-                    "csrf": authed.session.csrf_token,
-                    "device_bound": authed.session.is_device_bound(),
-                    "passkeys": passkeys,
+                    "totp_enabled": true,
+                    "recovery_codes": res.recovery_codes,
+                    "csrf": res.session.csrf_token,
                 }),
-            )
+            );
+            let max_age = res.session.expires_at - auth.now_unix();
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.session,
+                    &res.cookie_token,
+                    max_age,
+                    auth.config().secure(),
+                ),
+            );
+            if let Ok(val) = HeaderValue::from_str(&res.session.csrf_token) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("x-csrf-token"), val);
+            }
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_delete_totp<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth.disable_totp(&authed.user).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_error(err),
+    }
+}
+
+async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    match auth
+        .step_up_totp(&authed.session, &authed.user, &req.code)
+        .await
+    {
+        Ok(res) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "step_up_token": res.step_up_token,
+                    "csrf": res.session.csrf_token,
+                }),
+            );
+            let max_age = res.session.expires_at - auth.now_unix();
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.session,
+                    &res.cookie_token,
+                    max_age,
+                    auth.config().secure(),
+                ),
+            );
+            if let Ok(val) = HeaderValue::from_str(&res.session.csrf_token) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("x-csrf-token"), val);
+            }
+            resp
         }
         Err(err) => map_error(err),
     }

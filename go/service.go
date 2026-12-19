@@ -64,18 +64,20 @@ type StepUpResult struct {
 // Service coordinates Email+OTP login, WebAuthn passkeys, DBSC device binding,
 // short-lived sessions, session rotation, and single-use passkey step-up.
 type Service struct {
-	cfg        Config
-	store      Store
-	mailer     Mailer
-	now        func() time.Time
-	allowEmail func(string) bool
-	log        *slog.Logger
-	signer     signer
-	nonces     *nonceSet
-	codes      *codeStore
-	dbsc       *dbscStore
-	stepUp     *stepUpStore
-	webauthn   *webauthn.WebAuthn
+	cfg             Config
+	store           Store
+	mailer          Mailer
+	now             func() time.Time
+	allowEmail      func(string) bool
+	log             *slog.Logger
+	signer          signer
+	nonces          *nonceSet
+	codes           *codeStore
+	dbsc            *dbscStore
+	stepUp          *stepUpStore
+	webauthn        *webauthn.WebAuthn
+	passwordLimiter *attemptLimiter
+	totpLimiter     *attemptLimiter
 }
 
 // New validates cfg and creates a ready-to-use Service.
@@ -90,17 +92,19 @@ func New(cfg Config, store Store, mailer Mailer, opts ...Option) (*Service, erro
 		return nil, err
 	}
 	s := &Service{
-		cfg:        cfg,
-		store:      store,
-		mailer:     mailer,
-		now:        time.Now,
-		allowEmail: func(string) bool { return true },
-		log:        slog.Default(),
-		signer:     signer{key: append([]byte(nil), cfg.Secret...)},
-		nonces:     newNonceSet(),
-		codes:      newCodeStore(),
-		dbsc:       newDBSCStore(cfg.DBSCChallengeTTL),
-		stepUp:     newStepUpStore(cfg.StepUpTTL),
+		cfg:             cfg,
+		store:           store,
+		mailer:          mailer,
+		now:             time.Now,
+		allowEmail:      func(string) bool { return true },
+		log:             slog.Default(),
+		signer:          signer{key: append([]byte(nil), cfg.Secret...)},
+		nonces:          newNonceSet(),
+		codes:           newCodeStore(),
+		dbsc:            newDBSCStore(cfg.DBSCChallengeTTL),
+		stepUp:          newStepUpStore(cfg.StepUpTTL),
+		passwordLimiter: newAttemptLimiter(10, 15*60),
+		totpLimiter:     newAttemptLimiter(5, 15*60),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -134,44 +138,82 @@ func (s *Service) Now() time.Time { return s.now() }
 func (s *Service) PasskeysEnabled() bool { return s.webauthn != nil }
 
 // StartEmailLogin initiates an Email+OTP sign-in flow and returns
-// (normalizedEmail, signedFlowCookieValue). Disallowed or disabled accounts
-// receive no email, but return the same response shape to prevent enumeration.
-func (s *Service) StartEmailLogin(ctx context.Context, rawEmail, clientIP string) (string, string, error) {
-	email, ok := ValidateEmail(rawEmail)
-	if !ok {
-		return "", "", fmt.Errorf("%w: enter a valid email address", ErrInvalidInput)
+// (normalizedEmail, signedFlowCookieValue). Accepts an email address (or a
+// username when AllowUsernameIdentifier is enabled, resolving its email).
+// Disallowed or disabled accounts receive no email, but return the same
+// response shape to prevent enumeration.
+func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP string) (string, string, error) {
+	if !s.cfg.AllowsPrimary(FactorEmailOTP) {
+		return "", "", ErrNotFound
 	}
 	now := s.now()
-	if !s.codes.allowRequest(email, clientIP, now) {
-		return "", "", ErrRateLimited
-	}
-	flow := emailFlow{ID: RandomToken(16), Email: email}
-	maySignIn := s.allowEmail(email)
-	if maySignIn {
+	var targetEmail string
+	var existingUser *User
+
+	if email, ok := ValidateEmail(rawIdentifier); ok {
+		if !s.cfg.AllowEmailIdentifier {
+			return "", "", fmt.Errorf("%w: enter a valid username", ErrInvalidInput)
+		}
+		targetEmail = email
 		u, err := s.store.UserByEmail(ctx, email)
 		switch {
 		case err == nil:
-			maySignIn = !u.Disabled
+			existingUser = u
 		case errors.Is(err, ErrNotFound):
-			maySignIn = true
 		default:
 			return "", "", err
 		}
+	} else if s.cfg.AllowUsernameIdentifier {
+		uname, ok := ValidateUsername(rawIdentifier)
+		if !ok {
+			return "", "", fmt.Errorf("%w: enter a valid email address or username", ErrInvalidInput)
+		}
+		u, err := s.store.UserByUsername(ctx, uname)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				if !s.codes.allowRequest(uname, clientIP, now) {
+					return "", "", ErrRateLimited
+				}
+				flow := emailFlow{ID: RandomToken(16), Email: ""}
+				return uname, s.signer.sign("email-login", flow, now, s.cfg.EmailCodeTTL), nil
+			}
+			return "", "", err
+		}
+		if u.Email == "" {
+			if !s.codes.allowRequest(uname, clientIP, now) {
+				return "", "", ErrRateLimited
+			}
+			flow := emailFlow{ID: RandomToken(16), Email: ""}
+			return uname, s.signer.sign("email-login", flow, now, s.cfg.EmailCodeTTL), nil
+		}
+		targetEmail = u.Email
+		existingUser = u
+	} else {
+		return "", "", fmt.Errorf("%w: enter a valid email address", ErrInvalidInput)
 	}
+
+	if !s.codes.allowRequest(targetEmail, clientIP, now) {
+		return "", "", ErrRateLimited
+	}
+	flow := emailFlow{ID: RandomToken(16), Email: targetEmail}
+	maySignIn := s.allowEmail(targetEmail) && (existingUser == nil || !existingUser.Disabled)
 	if maySignIn {
 		code := sixDigits()
 		s.codes.add(flow.ID, code, now, s.cfg.EmailCodeTTL)
-		if err := s.mailer.SendCode(ctx, EmailCode{To: email, Code: code, TTL: s.cfg.EmailCodeTTL}); err != nil {
+		if err := s.mailer.SendCode(ctx, EmailCode{To: targetEmail, Code: code, TTL: s.cfg.EmailCodeTTL}); err != nil {
 			return "", "", err
 		}
 	}
 	signed := s.signer.sign("email-login", flow, now, s.cfg.EmailCodeTTL)
-	return email, signed, nil
+	return targetEmail, signed, nil
 }
 
-// FinishEmailLogin validates the OTP code and flow cookie and starts a fresh session.
-// If prevSessionToken is non-empty and valid, the prior session is revoked.
-func (s *Service) FinishEmailLogin(ctx context.Context, flowCookie, rawCode, prevSessionToken string) (*StartedSession, error) {
+// FinishEmailLoginOutcome validates the OTP code and flow cookie, returning
+// either a started session or a pending-2FA challenge when SecondFactors apply.
+func (s *Service) FinishEmailLoginOutcome(ctx context.Context, flowCookie, rawCode, prevSessionToken string) (*LoginOutcome, error) {
+	if !s.cfg.AllowsPrimary(FactorEmailOTP) {
+		return nil, ErrNotFound
+	}
 	now := s.now()
 	var flow emailFlow
 	if err := s.signer.verify("email-login", flowCookie, now, &flow); err != nil {
@@ -184,20 +226,33 @@ func (s *Service) FinishEmailLogin(ctx context.Context, flowCookie, rawCode, pre
 	case codeExpired:
 		return nil, ErrCodeExpired
 	}
-	if !s.allowEmail(flow.Email) {
+	if flow.Email == "" || !s.allowEmail(flow.Email) {
 		return nil, ErrForbidden
 	}
 	u, err := s.store.EnsureUser(ctx, flow.Email, now)
 	if err != nil {
 		return nil, err
 	}
-	return s.StartSession(ctx, u, prevSessionToken)
+	return s.completePrimaryFactor(ctx, u, FactorEmailOTP, prevSessionToken)
+}
+
+// FinishEmailLogin validates the OTP code and flow cookie and starts a fresh session.
+// Returns ErrForbidden if 2FA is required; use FinishEmailLoginOutcome for 2FA-enabled flows.
+func (s *Service) FinishEmailLogin(ctx context.Context, flowCookie, rawCode, prevSessionToken string) (*StartedSession, error) {
+	outcome, err := s.FinishEmailLoginOutcome(ctx, flowCookie, rawCode, prevSessionToken)
+	if err != nil {
+		return nil, err
+	}
+	if outcome.MFARequired {
+		return nil, fmt.Errorf("%w: second factor required", ErrForbidden)
+	}
+	return outcome.Session, nil
 }
 
 // StartSession creates a short-lived session for user, revoking any previous
 // session identified by prevSessionToken, and prepares a DBSC registration header.
 func (s *Service) StartSession(ctx context.Context, user *User, prevSessionToken string) (*StartedSession, error) {
-	if user.Disabled || !s.allowEmail(user.Email) {
+	if user.Disabled || !s.emailPolicyAllows(user) {
 		return nil, ErrForbidden
 	}
 	now := s.now()
@@ -242,7 +297,7 @@ func (s *Service) AuthenticateCookie(ctx context.Context, token string) (*Sessio
 		}
 		return nil, nil, err
 	}
-	if user.Disabled || !s.allowEmail(user.Email) {
+	if user.Disabled || !s.emailPolicyAllows(user) {
 		return nil, nil, ErrUnauthenticated
 	}
 	if !sess.DeviceBound() && !sess.PrevTokenUsed && sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < s.cfg.SessionCookieTTL/2 {
@@ -311,7 +366,7 @@ func (s *Service) DBSCRefresh(ctx context.Context, rawDBSCID, proofHeader string
 	}
 	now := s.now()
 	sess, user, err := s.store.SessionByDBSCID(ctx, dbscID, now)
-	if err != nil || user.Disabled || !s.allowEmail(user.Email) {
+	if err != nil || user.Disabled || !s.emailPolicyAllows(user) {
 		if sess != nil {
 			_ = s.RevokeSession(ctx, sess)
 		} else {
@@ -359,7 +414,7 @@ func (s *Service) DBSCRefresh(ctx context.Context, rawDBSCID, proofHeader string
 
 // BeginPasskeyLogin starts a discoverable WebAuthn login ceremony.
 func (s *Service) BeginPasskeyLogin() (*protocol.CredentialAssertion, string, error) {
-	if s.webauthn == nil {
+	if !s.cfg.AllowsPrimary(FactorPasskey) || s.webauthn == nil {
 		return nil, "", ErrNotFound
 	}
 	assertion, sessData, err := s.webauthn.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationRequired))
@@ -370,10 +425,10 @@ func (s *Service) BeginPasskeyLogin() (*protocol.CredentialAssertion, string, er
 	return assertion, cookie, nil
 }
 
-// FinishPasskeyLogin completes discoverable passkey login from raw JSON body
-// and starts a fresh session.
-func (s *Service) FinishPasskeyLogin(ctx context.Context, ceremonyCookie string, assertionJSON []byte, prevSessionToken string) (*StartedSession, error) {
-	if s.webauthn == nil {
+// FinishPasskeyLoginOutcome completes discoverable passkey login, returning either
+// a started session or a pending-2FA challenge when SecondFactors apply.
+func (s *Service) FinishPasskeyLoginOutcome(ctx context.Context, ceremonyCookie string, assertionJSON []byte, prevSessionToken string) (*LoginOutcome, error) {
+	if !s.cfg.AllowsPrimary(FactorPasskey) || s.webauthn == nil {
 		return nil, ErrNotFound
 	}
 	now := s.now()
@@ -406,7 +461,20 @@ func (s *Service) FinishPasskeyLogin(ctx context.Context, ceremonyCookie string,
 	if data, err := json.Marshal(cred); err == nil {
 		_ = s.store.UpdatePasskey(ctx, cred.ID, data, now)
 	}
-	return s.StartSession(ctx, wu.(*passkeyUser).user, prevSessionToken)
+	return s.completePrimaryFactor(ctx, wu.(*passkeyUser).user, FactorPasskey, prevSessionToken)
+}
+
+// FinishPasskeyLogin completes discoverable passkey login from raw JSON body
+// and starts a fresh session. Returns ErrForbidden if 2FA is required.
+func (s *Service) FinishPasskeyLogin(ctx context.Context, ceremonyCookie string, assertionJSON []byte, prevSessionToken string) (*StartedSession, error) {
+	outcome, err := s.FinishPasskeyLoginOutcome(ctx, ceremonyCookie, assertionJSON, prevSessionToken)
+	if err != nil {
+		return nil, err
+	}
+	if outcome.MFARequired {
+		return nil, fmt.Errorf("%w: second factor required", ErrForbidden)
+	}
+	return outcome.Session, nil
 }
 
 // BeginPasskeyRegister starts a passkey registration ceremony for user.
@@ -479,7 +547,7 @@ func (s *Service) FinishPasskeyRegister(ctx context.Context, sess *Session, user
 
 // BeginStepUp starts a user-verified passkey step-up ceremony for user.
 func (s *Service) BeginStepUp(ctx context.Context, user *User) (*protocol.CredentialAssertion, string, error) {
-	if s.webauthn == nil {
+	if !s.cfg.AllowsStepUp(FactorPasskey) || s.webauthn == nil {
 		return nil, "", ErrNotFound
 	}
 	pu, err := s.loadPasskeyUser(ctx, user)
@@ -500,7 +568,7 @@ func (s *Service) BeginStepUp(ctx context.Context, user *User) (*protocol.Creden
 // FinishStepUp verifies a user-verified passkey assertion, rotates the session
 // ID/cookie/CSRF, and issues a single-use short-lived X-Step-Up-Token.
 func (s *Service) FinishStepUp(ctx context.Context, sess *Session, user *User, ceremonyCookie string, assertionJSON []byte) (*StepUpResult, error) {
-	if s.webauthn == nil {
+	if !s.cfg.AllowsStepUp(FactorPasskey) || s.webauthn == nil {
 		return nil, ErrNotFound
 	}
 	now := s.now()
@@ -543,17 +611,14 @@ func (s *Service) FinishStepUp(ctx context.Context, sess *Session, user *User, c
 	}, nil
 }
 
-// VerifyStepUp consumes a single-use step-up token when passkeys are enabled
-// and the user has at least one passkey registered.
+// VerifyStepUp consumes a single-use step-up token when user has at least one
+// enrolled factor permitted by Config.StepUpFactors.
 func (s *Service) VerifyStepUp(ctx context.Context, sess *Session, user *User, token string) error {
-	if s.webauthn == nil {
-		return nil
-	}
-	keys, err := s.store.PasskeysByUser(ctx, user.ID)
+	methods, err := s.AvailableStepUpFactors(ctx, user)
 	if err != nil {
 		return err
 	}
-	if len(keys) == 0 {
+	if len(methods) == 0 {
 		return nil
 	}
 	if !s.stepUp.consume(strings.TrimSpace(token), sess.ID, user.ID, s.now()) {

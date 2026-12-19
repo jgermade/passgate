@@ -9,7 +9,8 @@ use uuid::Uuid;
 use crate::crypto::{hash_token, random_token};
 use crate::error::{AuthError, Result};
 use crate::store::{
-    AuthStore, DBSC_ROTATION_GRACE_SECS, PasskeyRecord, Session, User, normalize_email,
+    AuthStore, DBSC_ROTATION_GRACE_SECS, PasskeyRecord, Session, TotpRecord, User, normalize_email,
+    normalize_username,
 };
 
 /// SQLite-backed [`AuthStore`] with automatic migrations, foreign keys, and WAL mode.
@@ -61,6 +62,34 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE sessions ADD COLUMN prev_token_expires_at INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX sessions_prev_token ON sessions(prev_token_hash) WHERE prev_token_hash IS NOT NULL;
     "#,
+    r#"
+    CREATE TABLE users_v3 (
+        id                INTEGER PRIMARY KEY,
+        email             TEXT NOT NULL DEFAULT '',
+        username          TEXT NOT NULL DEFAULT '',
+        webauthn_id       BLOB NOT NULL UNIQUE,
+        disabled          INTEGER NOT NULL DEFAULT 0,
+        created_at        INTEGER NOT NULL,
+        last_login_at     INTEGER NOT NULL DEFAULT 0,
+        email_verified_at INTEGER NOT NULL DEFAULT 0,
+        password_hash     TEXT NOT NULL DEFAULT ''
+    );
+    INSERT INTO users_v3 (id, email, username, webauthn_id, disabled, created_at, last_login_at, email_verified_at, password_hash)
+        SELECT id, email, '', webauthn_id, disabled, created_at, last_login_at,
+               CASE WHEN email != '' THEN created_at ELSE 0 END, ''
+        FROM users;
+    DROP TABLE users;
+    ALTER TABLE users_v3 RENAME TO users;
+    CREATE UNIQUE INDEX users_email ON users(email) WHERE email != '';
+    CREATE UNIQUE INDEX users_username ON users(username) WHERE username != '';
+    CREATE TABLE user_totp (
+        user_id         INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        secret_enc      BLOB NOT NULL,
+        confirmed_at    INTEGER NOT NULL DEFAULT 0,
+        last_step       INTEGER NOT NULL DEFAULT 0,
+        recovery_hashes TEXT NOT NULL DEFAULT '[]'
+    );
+    "#,
 ];
 
 fn map_err(err: rusqlite::Error) -> AuthError {
@@ -87,8 +116,7 @@ impl SqliteStore {
 
     fn init(mut conn: Connection) -> Result<Self> {
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
+            "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = NORMAL;",
         )
@@ -97,45 +125,84 @@ impl SqliteStore {
         let version: usize = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(map_err)?;
-        for (idx, sql) in MIGRATIONS.iter().enumerate().skip(version) {
-            let tx = conn.transaction().map_err(map_err)?;
-            tx.execute_batch(sql).map_err(map_err)?;
-            tx.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))
+        if version < MIGRATIONS.len() {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")
                 .map_err(map_err)?;
-            tx.commit().map_err(map_err)?;
+            for (idx, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+                let tx = conn.transaction().map_err(map_err)?;
+                tx.execute_batch(sql).map_err(map_err)?;
+                tx.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))
+                    .map_err(map_err)?;
+                tx.commit().map_err(map_err)?;
+            }
         }
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(map_err)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 }
 
+const USER_SELECT_COLS: &str = "
+    u.id, u.email, u.username, u.webauthn_id, u.disabled, u.created_at, u.last_login_at,
+    u.email_verified_at, (u.password_hash != ''), COALESCE(t.confirmed_at > 0, 0) ";
+
+const USER_FROM: &str = "
+    FROM users u
+    LEFT JOIN user_totp t ON t.user_id = u.id ";
+
 fn scan_user(row: &Row<'_>, offset: usize) -> rusqlite::Result<User> {
-    let raw_uuid: Vec<u8> = row.get(offset + 2)?;
+    let raw_uuid: Vec<u8> = row.get(offset + 3)?;
     let webauthn_id = Uuid::from_slice(&raw_uuid).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(
-            offset + 2,
+            offset + 3,
             rusqlite::types::Type::Blob,
             Box::new(e),
         )
     })?;
-    let disabled_int: i64 = row.get(offset + 3)?;
+    let username_raw: String = row.get(offset + 2)?;
+    let disabled_int: i64 = row.get(offset + 4)?;
+    let has_pw_int: i64 = row.get(offset + 8)?;
+    let totp_int: i64 = row.get(offset + 9)?;
     Ok(User {
         id: row.get(offset)?,
         email: row.get(offset + 1)?,
+        username: if username_raw.is_empty() {
+            None
+        } else {
+            Some(username_raw)
+        },
         webauthn_id,
         disabled: disabled_int != 0,
-        created_at: row.get(offset + 4)?,
-        last_login_at: row.get(offset + 5)?,
+        created_at: row.get(offset + 5)?,
+        last_login_at: row.get(offset + 6)?,
+        email_verified_at: row.get(offset + 7)?,
+        has_password: has_pw_int != 0,
+        totp_enabled: totp_int != 0,
+    })
+}
+
+fn scan_totp(row: &Row<'_>, offset: usize) -> rusqlite::Result<TotpRecord> {
+    let rec_json: String = row.get(offset + 4)?;
+    let recovery_hashes: Vec<String> = serde_json::from_str(&rec_json).unwrap_or_default();
+    Ok(TotpRecord {
+        user_id: row.get(offset)?,
+        secret_enc: row.get(offset + 1)?,
+        confirmed_at: row.get(offset + 2)?,
+        last_step: row.get(offset + 3)?,
+        recovery_hashes,
     })
 }
 
 const SESSION_USER_SELECT: &str = "
     SELECT s.id, s.user_id, s.csrf_token, s.created_at, s.expires_at,
            s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg,
-           u.id, u.email, u.webauthn_id, u.disabled, u.created_at, u.last_login_at
+           u.id, u.email, u.username, u.webauthn_id, u.disabled, u.created_at, u.last_login_at,
+           u.email_verified_at, (u.password_hash != ''), COALESCE(t.confirmed_at > 0, 0)
     FROM sessions s
-    JOIN users u ON u.id = s.user_id ";
+    JOIN users u ON u.id = s.user_id
+    LEFT JOIN user_totp t ON t.user_id = u.id ";
 
 fn scan_session_user(row: &Row<'_>) -> rusqlite::Result<(Session, User)> {
     let sess = Session {
@@ -156,79 +223,172 @@ fn scan_session_user(row: &Row<'_>) -> rusqlite::Result<(Session, User)> {
     Ok((sess, user))
 }
 
+fn query_user_by_id(conn: &Connection, id: i64) -> Result<User> {
+    let sql = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.id = ?1");
+    conn.query_row(&sql, params![id], |r| scan_user(r, 0))
+        .optional()
+        .map_err(map_err)?
+        .ok_or(AuthError::NotFound)
+}
+
 #[async_trait]
 impl AuthStore for SqliteStore {
     async fn ensure_user(&self, email: &str, now_unix: i64) -> Result<User> {
         let email = normalize_email(email);
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        if let Some(u) = conn
-            .query_row(
-                "SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE email = ?1",
-                params![email],
-                |r| scan_user(r, 0),
-            )
+        let sel = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.email = ?1");
+        if let Some(mut u) = conn
+            .query_row(&sel, params![email], |r| scan_user(r, 0))
             .optional()
             .map_err(map_err)?
         {
+            if u.email_verified_at == 0 {
+                conn.execute(
+                    "UPDATE users SET email_verified_at = ?1 WHERE id = ?2",
+                    params![now_unix, u.id],
+                )
+                .map_err(map_err)?;
+                u.email_verified_at = now_unix;
+            }
             return Ok(u);
         }
         let webauthn_id = Uuid::new_v4();
-        let res = conn.query_row(
-            "INSERT INTO users (email, webauthn_id, created_at) VALUES (?1, ?2, ?3)
-             RETURNING id, email, webauthn_id, disabled, created_at, last_login_at",
+        let res = conn.execute(
+            "INSERT INTO users (email, webauthn_id, created_at, email_verified_at)
+             VALUES (?1, ?2, ?3, ?3)",
             params![email, webauthn_id.as_bytes().as_slice(), now_unix],
-            |r| scan_user(r, 0),
         );
         match res {
-            Ok(u) => Ok(u),
+            Ok(_) => {
+                let id = conn.last_insert_rowid();
+                query_user_by_id(&conn, id)
+            }
             Err(err) => match map_err(err) {
                 AuthError::Conflict => conn
-                    .query_row(
-                        "SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE email = ?1",
-                        params![email],
-                        |r| scan_user(r, 0),
-                    )
+                    .query_row(&sel, params![email], |r| scan_user(r, 0))
                     .map_err(map_err),
                 other => Err(other),
             },
         }
     }
 
+    async fn create_user(
+        &self,
+        email: Option<&str>,
+        username: Option<&str>,
+        password_hash: Option<&str>,
+        email_verified_at: i64,
+        now_unix: i64,
+    ) -> Result<User> {
+        let email_norm = email.map(normalize_email).unwrap_or_default();
+        let username_norm = username.map(normalize_username).unwrap_or_default();
+        if email_norm.is_empty() && username_norm.is_empty() {
+            return Err(AuthError::InvalidInput(
+                "email or username is required".into(),
+            ));
+        }
+        let pw_hash = password_hash.unwrap_or_default();
+        let webauthn_id = Uuid::new_v4();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO users (email, username, webauthn_id, created_at, email_verified_at, password_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                email_norm,
+                username_norm,
+                webauthn_id.as_bytes().as_slice(),
+                now_unix,
+                email_verified_at,
+                pw_hash
+            ],
+        )
+        .map_err(map_err)?;
+        let id = conn.last_insert_rowid();
+        query_user_by_id(&conn, id)
+    }
+
     async fn user_by_id(&self, id: i64) -> Result<User> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        conn.query_row(
-            "SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE id = ?1",
-            params![id],
-            |r| scan_user(r, 0),
-        )
-        .optional()
-        .map_err(map_err)?
-        .ok_or(AuthError::NotFound)
+        query_user_by_id(&conn, id)
     }
 
     async fn user_by_email(&self, email: &str) -> Result<User> {
         let email = normalize_email(email);
+        if email.is_empty() {
+            return Err(AuthError::NotFound);
+        }
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        conn.query_row(
-            "SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE email = ?1",
-            params![email],
-            |r| scan_user(r, 0),
-        )
+        let sql = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.email = ?1");
+        conn.query_row(&sql, params![email], |r| scan_user(r, 0))
+            .optional()
+            .map_err(map_err)?
+            .ok_or(AuthError::NotFound)
+    }
+
+    async fn user_by_username(&self, username: &str) -> Result<User> {
+        let username = normalize_username(username);
+        if username.is_empty() {
+            return Err(AuthError::NotFound);
+        }
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let sql = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.username = ?1");
+        conn.query_row(&sql, params![username], |r| scan_user(r, 0))
+            .optional()
+            .map_err(map_err)?
+            .ok_or(AuthError::NotFound)
+    }
+
+    async fn user_by_webauthn_id(&self, webauthn_id: Uuid) -> Result<User> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let sql = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.webauthn_id = ?1");
+        conn.query_row(&sql, params![webauthn_id.as_bytes().as_slice()], |r| {
+            scan_user(r, 0)
+        })
         .optional()
         .map_err(map_err)?
         .ok_or(AuthError::NotFound)
     }
 
-    async fn user_by_webauthn_id(&self, webauthn_id: Uuid) -> Result<User> {
+    async fn user_password_hash(&self, user_id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        conn.query_row(
-            "SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE webauthn_id = ?1",
-            params![webauthn_id.as_bytes().as_slice()],
-            |r| scan_user(r, 0),
-        )
-        .optional()
-        .map_err(map_err)?
-        .ok_or(AuthError::NotFound)
+        let raw: String = conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_err)?
+            .ok_or(AuthError::NotFound)?;
+        Ok(if raw.is_empty() { None } else { Some(raw) })
+    }
+
+    async fn set_user_password(&self, user_id: i64, password_hash: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let n = conn
+            .execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                params![password_hash, user_id],
+            )
+            .map_err(map_err)?;
+        if n == 0 {
+            return Err(AuthError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn mark_email_verified(&self, user_id: i64, now_unix: i64) -> Result<User> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let n = conn
+            .execute(
+                "UPDATE users SET email_verified_at = CASE WHEN email_verified_at = 0 THEN ?1 ELSE email_verified_at END WHERE id = ?2",
+                params![now_unix, user_id],
+            )
+            .map_err(map_err)?;
+        if n == 0 {
+            return Err(AuthError::NotFound);
+        }
+        query_user_by_id(&conn, user_id)
     }
 
     async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
@@ -259,6 +419,151 @@ impl AuthStore for SqliteStore {
         if n == 0 {
             return Err(AuthError::NotFound);
         }
+        Ok(())
+    }
+
+    async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_err)?;
+        if exists.is_none() {
+            return Err(AuthError::NotFound);
+        }
+        conn.execute(
+            "INSERT INTO user_totp (user_id, secret_enc, confirmed_at, last_step, recovery_hashes)
+             VALUES (?1, ?2, 0, 0, '[]')
+             ON CONFLICT(user_id) DO UPDATE SET
+               secret_enc = excluded.secret_enc,
+               confirmed_at = 0,
+               last_step = 0,
+               recovery_hashes = '[]'",
+            params![user_id, secret_enc],
+        )
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn confirm_totp(
+        &self,
+        user_id: i64,
+        confirmed_at: i64,
+        last_step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<()> {
+        let rec_json = serde_json::to_string(recovery_hashes)
+            .map_err(|e| AuthError::Store(format!("encode recovery hashes: {e}")))?;
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let n = conn
+            .execute(
+                "UPDATE user_totp SET confirmed_at = ?1, last_step = ?2, recovery_hashes = ?3 WHERE user_id = ?4",
+                params![confirmed_at, last_step, rec_json, user_id],
+            )
+            .map_err(map_err)?;
+        if n == 0 {
+            return Err(AuthError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn totp_by_user(&self, user_id: i64) -> Result<Option<TotpRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_err)?;
+        if exists.is_none() {
+            return Err(AuthError::NotFound);
+        }
+        conn.query_row(
+            "SELECT user_id, secret_enc, confirmed_at, last_step, recovery_hashes FROM user_totp WHERE user_id = ?1",
+            params![user_id],
+            |r| scan_totp(r, 0),
+        )
+        .optional()
+        .map_err(map_err)
+    }
+
+    async fn list_confirmed_totps(&self) -> Result<Vec<(User, TotpRecord)>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let sql = format!(
+            "SELECT {USER_SELECT_COLS}, t.user_id, t.secret_enc, t.confirmed_at, t.last_step, t.recovery_hashes
+             FROM user_totp t
+             JOIN users u ON u.id = t.user_id
+             WHERE t.confirmed_at > 0 AND u.disabled = 0"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((scan_user(r, 0)?, scan_totp(r, 10)?)))
+            .map_err(map_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_err)?);
+        }
+        Ok(out)
+    }
+
+    async fn update_totp_step(&self, user_id: i64, last_step: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let n = conn
+            .execute(
+                "UPDATE user_totp SET last_step = MAX(last_step, ?1) WHERE user_id = ?2",
+                params![last_step, user_id],
+            )
+            .map_err(map_err)?;
+        if n == 0 {
+            return Err(AuthError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn consume_totp_recovery(&self, user_id: i64, code_hash: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("sqlite lock poisoned");
+        let tx = conn.transaction().map_err(map_err)?;
+        let row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT confirmed_at, recovery_hashes FROM user_totp WHERE user_id = ?1",
+                params![user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_err)?;
+        let Some((confirmed_at, rec_json)) = row else {
+            return Ok(false);
+        };
+        if confirmed_at <= 0 {
+            return Ok(false);
+        }
+        let mut hashes: Vec<String> = serde_json::from_str(&rec_json).unwrap_or_default();
+        let before = hashes.len();
+        hashes.retain(|h| h != code_hash);
+        if hashes.len() == before {
+            return Ok(false);
+        }
+        let updated = serde_json::to_string(&hashes)
+            .map_err(|e| AuthError::Store(format!("encode recovery hashes: {e}")))?;
+        tx.execute(
+            "UPDATE user_totp SET recovery_hashes = ?1 WHERE user_id = ?2",
+            params![updated, user_id],
+        )
+        .map_err(map_err)?;
+        tx.commit().map_err(map_err)?;
+        Ok(true)
+    }
+
+    async fn delete_totp(&self, user_id: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute("DELETE FROM user_totp WHERE user_id = ?1", params![user_id])
+            .map_err(map_err)?;
         Ok(())
     }
 

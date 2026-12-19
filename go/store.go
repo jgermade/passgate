@@ -15,14 +15,74 @@ func NormalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
-// User is an account identified by a verified email address.
+// NormalizeUsername lowercases and trims a username.
+func NormalizeUsername(username string) string {
+	return strings.ToLower(strings.TrimSpace(username))
+}
+
+// ValidateUsername validates and normalizes a username (3..=32 chars, [a-z0-9._-],
+// no @, cannot start or end with '.' or contain "..").
+func ValidateUsername(raw string) (string, bool) {
+	s := NormalizeUsername(raw)
+	if len(s) < 3 || len(s) > 32 {
+		return "", false
+	}
+	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+		if !ok {
+			return "", false
+		}
+	}
+	return s, true
+}
+
+// User is an account identified by email and/or username.
 type User struct {
-	ID          int64     `json:"id"`
-	Email       string    `json:"email"`
-	WebAuthnID  []byte    `json:"-"`
-	Disabled    bool      `json:"disabled"`
-	CreatedAt   time.Time `json:"created_at"`
-	LastLoginAt time.Time `json:"last_login_at"`
+	ID              int64     `json:"id"`
+	Email           string    `json:"email"`
+	Username        string    `json:"username,omitempty"`
+	WebAuthnID      []byte    `json:"-"`
+	Disabled        bool      `json:"disabled"`
+	CreatedAt       time.Time `json:"created_at"`
+	LastLoginAt     time.Time `json:"last_login_at"`
+	EmailVerifiedAt int64     `json:"email_verified_at"`
+	HasPassword     bool      `json:"has_password"`
+	TOTPEnabled     bool      `json:"totp_enabled"`
+}
+
+// AccountLabel returns a human-readable identifier for WebAuthn and otpauth:// URIs.
+func (u *User) AccountLabel() string {
+	if u.Email != "" {
+		return u.Email
+	}
+	if u.Username != "" {
+		return u.Username
+	}
+	return "user"
+}
+
+// EmailVerified reports whether the user has an email address whose ownership has been verified.
+func (u *User) EmailVerified() bool {
+	return u.Email != "" && u.EmailVerifiedAt > 0
+}
+
+// TOTPRecord is a persisted TOTP enrollment (pending or confirmed).
+type TOTPRecord struct {
+	UserID         int64
+	SecretEnc      []byte
+	ConfirmedAt    int64
+	LastStep       int64
+	RecoveryHashes []string
+}
+
+// ConfirmedTOTP pairs a non-disabled User with their confirmed TOTPRecord.
+type ConfirmedTOTP struct {
+	User   *User
+	Record *TOTPRecord
 }
 
 // PasskeyRecord is a persisted WebAuthn credential belonging to a User.
@@ -62,17 +122,30 @@ func (s *Session) DeviceBound() bool {
 	return s.DBSCID != "" && len(s.DBSCPublicKey) > 0
 }
 
-// Store persists users, passkeys, and sessions. Built-in MemoryStore and
+// Store persists users, passkeys, TOTP enrollments, and sessions. Built-in MemoryStore and
 // github.com/jgermade/passgate/go/sqlite.Store implement this interface.
 type Store interface {
 	EnsureUser(ctx context.Context, email string, now time.Time) (*User, error)
+	CreateUser(ctx context.Context, email, username, passwordHash string, emailVerifiedAt int64, now time.Time) (*User, error)
 	UserByID(ctx context.Context, id int64) (*User, error)
 	UserByEmail(ctx context.Context, email string) (*User, error)
+	UserByUsername(ctx context.Context, username string) (*User, error)
 	UserByWebAuthnID(ctx context.Context, webAuthnID []byte) (*User, error)
+	UserPasswordHash(ctx context.Context, userID int64) (string, error)
+	SetUserPassword(ctx context.Context, userID int64, passwordHash string) error
+	MarkEmailVerified(ctx context.Context, userID int64, now time.Time) (*User, error)
 	// SetUserDisabled enables or disables a user. Disabling MUST revoke all of the user's sessions and DBSC keys.
 	SetUserDisabled(ctx context.Context, userID int64, disabled bool) error
-	// DeleteUser deletes a user and cascade-deletes their passkeys, sessions, and DBSC keys.
+	// DeleteUser deletes a user and cascade-deletes their passkeys, TOTP, sessions, and DBSC keys.
 	DeleteUser(ctx context.Context, userID int64) error
+
+	SetTOTPPending(ctx context.Context, userID int64, secretEnc []byte) error
+	ConfirmTOTP(ctx context.Context, userID int64, confirmedAt, lastStep int64, recoveryHashes []string) error
+	TOTPByUser(ctx context.Context, userID int64) (*TOTPRecord, error)
+	ListConfirmedTOTPs(ctx context.Context) ([]ConfirmedTOTP, error)
+	UpdateTOTPStep(ctx context.Context, userID int64, lastStep int64) error
+	ConsumeTOTPRecovery(ctx context.Context, userID int64, codeHash string) (bool, error)
+	DeleteTOTP(ctx context.Context, userID int64) error
 
 	AddPasskey(ctx context.Context, userID int64, name string, credentialID, credentialJSON []byte, now time.Time) (*PasskeyRecord, error)
 	PasskeysByUser(ctx context.Context, userID int64) ([]*PasskeyRecord, error)
@@ -126,12 +199,14 @@ func newWebAuthnID() []byte {
 
 // MemoryStore is a thread-safe in-memory Store for tests and prototypes.
 type MemoryStore struct {
-	mu            sync.Mutex
-	nextUserID    int64
-	nextPasskeyID int64
-	users         map[int64]*User
-	passkeys      map[int64]*PasskeyRecord
-	sessions      map[string]*memSessionEntry
+	mu             sync.Mutex
+	nextUserID     int64
+	nextPasskeyID  int64
+	users          map[int64]*User
+	passwordHashes map[int64]string
+	totps          map[int64]*TOTPRecord
+	passkeys       map[int64]*PasskeyRecord
+	sessions       map[string]*memSessionEntry
 }
 
 type memSessionEntry struct {
@@ -145,15 +220,24 @@ type memSessionEntry struct {
 // NewMemoryStore creates an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		users:    map[int64]*User{},
-		passkeys: map[int64]*PasskeyRecord{},
-		sessions: map[string]*memSessionEntry{},
+		users:          map[int64]*User{},
+		passwordHashes: map[int64]string{},
+		totps:          map[int64]*TOTPRecord{},
+		passkeys:       map[int64]*PasskeyRecord{},
+		sessions:       map[string]*memSessionEntry{},
 	}
 }
 
 func cloneUser(u *User) *User {
 	cp := *u
 	cp.WebAuthnID = append([]byte(nil), u.WebAuthnID...)
+	return &cp
+}
+
+func cloneTOTP(t *TOTPRecord) *TOTPRecord {
+	cp := *t
+	cp.SecretEnc = append([]byte(nil), t.SecretEnc...)
+	cp.RecoveryHashes = append([]string(nil), t.RecoveryHashes...)
 	return &cp
 }
 
@@ -175,18 +259,55 @@ func (m *MemoryStore) EnsureUser(_ context.Context, rawEmail string, now time.Ti
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, u := range m.users {
-		if u.Email == email {
+		if u.Email != "" && u.Email == email {
+			if u.EmailVerifiedAt == 0 {
+				u.EmailVerifiedAt = now.Unix()
+			}
 			return cloneUser(u), nil
 		}
 	}
 	m.nextUserID++
 	u := &User{
-		ID:         m.nextUserID,
-		Email:      email,
-		WebAuthnID: newWebAuthnID(),
-		CreatedAt:  now.Truncate(time.Second),
+		ID:              m.nextUserID,
+		Email:           email,
+		WebAuthnID:      newWebAuthnID(),
+		CreatedAt:       now.Truncate(time.Second),
+		EmailVerifiedAt: now.Unix(),
 	}
 	m.users[u.ID] = u
+	return cloneUser(u), nil
+}
+
+func (m *MemoryStore) CreateUser(_ context.Context, rawEmail, rawUsername, passwordHash string, emailVerifiedAt int64, now time.Time) (*User, error) {
+	email := NormalizeEmail(rawEmail)
+	username := NormalizeUsername(rawUsername)
+	if email == "" && username == "" {
+		return nil, ErrInvalidInput
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, u := range m.users {
+		if email != "" && u.Email == email {
+			return nil, ErrConflict
+		}
+		if username != "" && u.Username == username {
+			return nil, ErrConflict
+		}
+	}
+	m.nextUserID++
+	u := &User{
+		ID:              m.nextUserID,
+		Email:           email,
+		Username:        username,
+		WebAuthnID:      newWebAuthnID(),
+		CreatedAt:       now.Truncate(time.Second),
+		EmailVerifiedAt: emailVerifiedAt,
+		HasPassword:     passwordHash != "",
+	}
+	m.users[u.ID] = u
+	if passwordHash != "" {
+		m.passwordHashes[u.ID] = passwordHash
+	}
 	return cloneUser(u), nil
 }
 
@@ -202,10 +323,28 @@ func (m *MemoryStore) UserByID(_ context.Context, id int64) (*User, error) {
 
 func (m *MemoryStore) UserByEmail(_ context.Context, rawEmail string) (*User, error) {
 	email := NormalizeEmail(rawEmail)
+	if email == "" {
+		return nil, ErrNotFound
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, u := range m.users {
 		if u.Email == email {
+			return cloneUser(u), nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) UserByUsername(_ context.Context, rawUsername string) (*User, error) {
+	username := NormalizeUsername(rawUsername)
+	if username == "" {
+		return nil, ErrNotFound
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, u := range m.users {
+		if u.Username == username {
 			return cloneUser(u), nil
 		}
 	}
@@ -221,6 +360,44 @@ func (m *MemoryStore) UserByWebAuthnID(_ context.Context, webAuthnID []byte) (*U
 		}
 	}
 	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) UserPasswordHash(_ context.Context, userID int64) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.users[userID]; !ok {
+		return "", ErrNotFound
+	}
+	return m.passwordHashes[userID], nil
+}
+
+func (m *MemoryStore) SetUserPassword(_ context.Context, userID int64, passwordHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.HasPassword = passwordHash != ""
+	if passwordHash == "" {
+		delete(m.passwordHashes, userID)
+	} else {
+		m.passwordHashes[userID] = passwordHash
+	}
+	return nil
+}
+
+func (m *MemoryStore) MarkEmailVerified(_ context.Context, userID int64, now time.Time) (*User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if u.EmailVerifiedAt == 0 {
+		u.EmailVerifiedAt = now.Unix()
+	}
+	return cloneUser(u), nil
 }
 
 func (m *MemoryStore) SetUserDisabled(_ context.Context, userID int64, disabled bool) error {
@@ -248,6 +425,8 @@ func (m *MemoryStore) DeleteUser(_ context.Context, userID int64) error {
 		return ErrNotFound
 	}
 	delete(m.users, userID)
+	delete(m.passwordHashes, userID)
+	delete(m.totps, userID)
 	for id, p := range m.passkeys {
 		if p.UserID == userID {
 			delete(m.passkeys, id)
@@ -258,6 +437,112 @@ func (m *MemoryStore) DeleteUser(_ context.Context, userID int64) error {
 			delete(m.sessions, id)
 		}
 	}
+	return nil
+}
+
+func (m *MemoryStore) SetTOTPPending(_ context.Context, userID int64, secretEnc []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.TOTPEnabled = false
+	m.totps[userID] = &TOTPRecord{
+		UserID:    userID,
+		SecretEnc: append([]byte(nil), secretEnc...),
+	}
+	return nil
+}
+
+func (m *MemoryStore) ConfirmTOTP(_ context.Context, userID int64, confirmedAt, lastStep int64, recoveryHashes []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	rec, ok := m.totps[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	rec.ConfirmedAt = confirmedAt
+	rec.LastStep = lastStep
+	rec.RecoveryHashes = append([]string(nil), recoveryHashes...)
+	u.TOTPEnabled = true
+	return nil
+}
+
+func (m *MemoryStore) TOTPByUser(_ context.Context, userID int64) (*TOTPRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.users[userID]; !ok {
+		return nil, ErrNotFound
+	}
+	rec, ok := m.totps[userID]
+	if !ok {
+		return nil, nil
+	}
+	return cloneTOTP(rec), nil
+}
+
+func (m *MemoryStore) ListConfirmedTOTPs(_ context.Context) ([]ConfirmedTOTP, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []ConfirmedTOTP
+	for uid, rec := range m.totps {
+		if rec.ConfirmedAt <= 0 {
+			continue
+		}
+		u, ok := m.users[uid]
+		if !ok || u.Disabled {
+			continue
+		}
+		out = append(out, ConfirmedTOTP{User: cloneUser(u), Record: cloneTOTP(rec)})
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateTOTPStep(_ context.Context, userID int64, lastStep int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.totps[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	if lastStep > rec.LastStep {
+		rec.LastStep = lastStep
+	}
+	return nil
+}
+
+func (m *MemoryStore) ConsumeTOTPRecovery(_ context.Context, userID int64, codeHash string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.totps[userID]
+	if !ok || rec.ConfirmedAt <= 0 {
+		return false, nil
+	}
+	kept := rec.RecoveryHashes[:0]
+	found := false
+	for _, h := range rec.RecoveryHashes {
+		if h == codeHash && !found {
+			found = true
+			continue
+		}
+		kept = append(kept, h)
+	}
+	rec.RecoveryHashes = kept
+	return found, nil
+}
+
+func (m *MemoryStore) DeleteTOTP(_ context.Context, userID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if u, ok := m.users[userID]; ok {
+		u.TOTPEnabled = false
+	}
+	delete(m.totps, userID)
 	return nil
 }
 

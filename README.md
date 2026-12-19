@@ -1,29 +1,41 @@
 # passgate
 
-Reusable **Rust crate** and **Go module** implementing **Email + 6-digit OTP**, **WebAuthn Passkeys**, **Device Bound Session Credentials (DBSC)**, **short-lived sessions with idle & absolute expiration**, **session ID rotation**, and **passkey step-up** for sensitive actions.
+Reusable **Rust crate** and **Go module** implementing composable authentication factors — **Email/Username + 6-digit OTP**, **Email/Username + Password (Argon2id)**, **TOTP (RFC 6238)**, and **WebAuthn Passkeys** — backed by **Device Bound Session Credentials (DBSC)**, **short-lived sessions with idle & absolute expiration**, **session ID rotation**, and **passkey / TOTP step-up** for sensitive actions.
 
-## Features
+## Composable Authentication Factors
+
+Every integration picks which factors are allowed for **primary login** (`primary_factors`), **second factor / 2FA** (`second_factors`), and **sensitive-action step-up** (`step_up_factors`):
+
+| Factor | Wire name | Primary login | 2FA | Step-up |
+| --- | --- | --- | --- | --- |
+| **Email / Username + OTP** | `email_otp` | 6-digit OTP sent to email (username resolves email) | Yes | — |
+| **Password** | `password` | Email and/or username + Argon2id password | Yes | — |
+| **TOTP (RFC 6238)** | `totp` | Standalone 6-digit TOTP (no email/username) | Yes (+ recovery codes) | Yes |
+| **Passkey (WebAuthn)** | `passkey` | Discoverable resident passkey (`UV=required`) | Yes | Yes |
+
+Example policies per application:
+- `email + password`, 2FA `TOTP` or optional `passkey?`: `primary: [Password]`, `second: [Totp, Passkey]`
+- `email + password`, 2FA `email` or optional `passkey?`: `primary: [Password]`, `second: [EmailOtp, Passkey]`
+- `email/username + password`, 2FA `TOTP`: `allow_username_identifier: true`, `primary: [Password]`, `second: [Totp]`
+- `email + OTP`, 2FA `TOTP`: `primary: [EmailOtp]`, `second: [Totp]`
+- `TOTP` (no email/username), 2FA `email` or `passkey?`: `primary: [Totp]`, `second: [EmailOtp, Passkey]`
+
+Defaults remain `[EmailOtp, Passkey]` primary with no 2FA and `[Passkey]` step-up.
+
+## Security Features
 
 - **Email + OTP:** 6-digit CSPRNG codes, single-use, 5-attempt burn, browser-bound HMAC-SHA256 flow cookies, per-email (5 / 15 min) and per-IP (20 / 1 h) sliding-window rate limits, anti-enumeration responses.
+- **Passwords (Argon2id):** OWASP-recommended PHC format (`m=19456, t=2, p=1`, cross-compatible between Rust and Go), dummy hash verification on unknown users to prevent timing enumeration, per-IP/per-identifier rate limiting, optional self-signup (`allow_password_signup`) with email ownership verification via sent OTP (`require_email_verification`).
+- **TOTP (RFC 6238):** 160-bit CSPRNG secrets encrypted at rest with AES-256-GCM (derived from `secret`, wire-compatible between Rust and Go), `otpauth://` provisioning URIs, anti-replay per 30 s time step, 8 single-use SHA-256-hashed recovery codes, strict per-IP rate limiting (5 / 15 min), and constant-time collision rejection in standalone TOTP-only mode.
 - **Passkeys (WebAuthn):** resident keys (`Discoverable`), `UserVerificationPolicy::Required`, strict exact-origin verification, signature counter / clone checks, single-use ceremonies.
 - **Device Bound Session Credentials (DBSC):**
   - Emits `Secure-Session-Registration: (ES256 RS256);path="/auth/dbsc/register";challenge="..."` on sign-in.
   - `POST /auth/dbsc/register` verifies the self-signed `dbsc+jwt` proof (`ES256` P-256 or `RS256` ≥ 2048-bit), persists the canonical public JWK alongside the session, and returns W3C DBSC instructions (`include_site: false` by default, configurable `allowed_refresh_initiators`).
   - `POST /auth/dbsc/refresh` issues single-use, expiring (`2m`) challenges (`403` + `Secure-Session-Challenge`), rejects embedded `jwk` on refresh, and rotates the short-lived cookie only upon valid signature verification.
-  - When a browser re-sends its cached challenge from the previous refresh (normal Chromium behavior) with a **valid cryptographic signature**, the server responds `403` with a fresh challenge so the browser retries seamlessly (revoking the session after > 3 consecutive stale retries).
-  - Any cryptographic failure (wrong key, tampered JWT, embedded `jwk`, or excess retries) **immediately revokes the session and deletes its stored public key** (`401 Unauthorized` + `{"continue": false}` per W3C DBSC §8.8).
-  - **30-second DBSC rotation grace window:** keeps the immediately preceding session token valid for 30 s across asynchronous DBSC bind/refresh rotations so concurrent in-flight SPA requests do not cause spurious `401`s (cleared immediately on explicit logout or privilege rotation).
-- **Session lifecycle:**
-  - Short-lived cookie (`5m`–`10m`, default `10m`) with `HttpOnly`, `Secure` (HTTPS), `SameSite=Lax`, `Path=/`, `Max-Age`, and `__Host-` prefix over HTTPS.
-  - Inactivity timeout (`1h`) and hard absolute ceiling (`12h`).
-  - **Active non-DBSC sessions** (e.g. Firefox, Safari, or environments without DBSC) automatically slide their short-lived cookie forward when less than half the cookie TTL remains, capped by both the idle timeout and the 12 h absolute ceiling. **DBSC-bound sessions never slide on normal traffic** — they only renew via a signed `/auth/dbsc/refresh` proof.
-  - Session ID, cookie token, and CSRF rotation on re-login, passkey registration, and step-up; public key deleted on every revocation.
-- **Passkey step-up:** `POST /api/auth/step-up/options` + `POST /api/auth/step-up` require user verification, rotate the session, and emit a single-use, short-lived (`2m`) `X-Step-Up-Token`. Mount `require_step_up` / `RequireStepUp` on any sensitive route in your app.
-- **Built-in email providers (Rust & Go):**
-  - `log` (dev logger),
-  - `sendmail` (local Postfix `/usr/sbin/sendmail -i -t`, zero extra deps),
-  - `smtp` (Postfix / external relay with `starttls`, implicit `tls`, or plain localhost `none`),
-  - `mailgun` (Mailgun HTTP API, US & EU regions).
+  - Re-sent cached challenges with a valid cryptographic signature receive `403` + a fresh challenge (revoking after > 3 consecutive stale retries); cryptographic failures immediately revoke the session and delete its stored public key (`401 Unauthorized` + `{"continue": false}` per W3C DBSC §8.8).
+  - **30-second DBSC rotation grace window** across asynchronous bind/refresh rotations (cleared immediately on explicit logout or privilege rotation).
+- **Session lifecycle:** short-lived cookie (`5m`–`10m`, default `10m`) with `HttpOnly`, `Secure` (HTTPS), `SameSite=Lax`, `Path=/`, `Max-Age`, and `__Host-` prefix over HTTPS; inactivity timeout (`1h`); hard absolute ceiling (`12h`); active non-DBSC sessions slide forward within the idle and 12 h absolute ceilings while DBSC-bound sessions never slide on normal traffic; session ID, cookie token, and CSRF rotate on re-login, passkey/TOTP enrollment, password change, and step-up.
+- **Built-in email providers (Rust & Go):** `log`, `sendmail` (local Postfix `/usr/sbin/sendmail -i -t`), `smtp` (`starttls`, implicit `tls`, or plain localhost `none`), and `mailgun` (US & EU regions).
 
 ---
 
@@ -34,38 +46,13 @@ Reusable **Rust crate** and **Go module** implementing **Email + 6-digit OTP**, 
 ```toml
 [dependencies]
 # Default (axum + sqlite + sendmail/log mailers):
-passgate = { git = "https://github.com/jgermade/passgate" }
+passgate = "0.1"
 
 # Enable SMTP (Postfix/relays) and/or Mailgun HTTP API:
-# passgate = { git = "https://github.com/jgermade/passgate", features = ["smtp", "mailgun"] }
+# passgate = { version = "0.1", features = ["smtp", "mailgun"] }
 
 # Core-only without Axum or SQLite:
-# passgate = { git = "https://github.com/jgermade/passgate", default-features = false }
-```
-
-### Email providers (`MailerConfig`)
-
-Pick any provider in code or deserialize `MailerConfig` from YAML/TOML/JSON (using `#[serde(tag = "type")]`):
-
-```rust
-use std::sync::Arc;
-use passgate::{EmailTemplate, MailerConfig};
-
-let template = EmailTemplate::new("My App", Some("https://app.example.com".into()));
-
-// Local Postfix via /usr/sbin/sendmail (no open SMTP port or password needed):
-let sendmail_cfg: MailerConfig = serde_json::from_str(r#"{
-    "type": "sendmail",
-    "from": "My App <no-reply@example.com>"
-}"#)?;
-
-// SMTP relay (Postfix localhost:25 with tls="none", or STARTTLS :587 / TLS :465) — requires feature "smtp":
-// { "type": "smtp", "host": "smtp.example.com", "tls": "start_tls", "username": "...", "password": "...", "from": "My App <no-reply@example.com>" }
-
-// Mailgun HTTP API (region: "us" or "eu") — requires feature "mailgun":
-// { "type": "mailgun", "domain": "mg.example.com", "api_key": "key-...", "region": "eu", "from": "My App <no-reply@mg.example.com>" }
-
-let mailer = Arc::new(sendmail_cfg.build(template)?);
+# passgate = { version = "0.1", default-features = false }
 ```
 
 ### Quickstart with Axum + SQLite
@@ -73,27 +60,30 @@ let mailer = Arc::new(sendmail_cfg.build(template)?);
 ```rust
 use std::sync::Arc;
 use axum::{Extension, Json, Router, middleware, routing::post};
-use passgate::{AuthConfig, PassGate, EmailCode, Mailer, Result, SqliteStore};
+use passgate::{AuthConfig, EmailTemplate, Factor, MailerConfig, PassGate, SqliteStore};
 use passgate::axum::{Authenticated, require_step_up, require_user};
-
-struct MyMailer;
-
-#[async_trait::async_trait]
-impl Mailer for MyMailer {
-    async fn send_code(&self, msg: EmailCode) -> Result<()> {
-        println!("OTP for {}: {}", msg.to, msg.code);
-        Ok(())
-    }
-}
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let secret = vec![0x42u8; 32]; // Load a stable 32+ byte secret from env/disk in production
-    let cfg = AuthConfig::new("https://app.example.com", "My App", secret)?;
-    let store = Arc::new(SqliteStore::open("auth.db")?);
-    let auth = Arc::new(PassGate::new(cfg, store, Arc::new(MyMailer))?);
+    let mut cfg = AuthConfig::new("https://app.example.com", "My App", secret)?;
 
-    // Protect your own sensitive routes with require_user + require_step_up:
+    // Example: email/username + password with TOTP or optional passkey 2FA:
+    cfg.primary_factors = vec![Factor::Password, Factor::Passkey];
+    cfg.second_factors = vec![Factor::Totp, Factor::Passkey];
+    cfg.step_up_factors = vec![Factor::Passkey, Factor::Totp];
+    cfg.allow_username_identifier = true;
+    cfg.allow_password_signup = true;
+    cfg.require_email_verification = true;
+
+    let store = Arc::new(SqliteStore::open("auth.db")?);
+    let mailer_cfg: MailerConfig = serde_json::from_str(r#"{
+        "type": "sendmail",
+        "from": "My App <no-reply@example.com>"
+    }"#)?;
+    let mailer = Arc::new(mailer_cfg.build(EmailTemplate::new("My App", None))?);
+    let auth = Arc::new(PassGate::new(cfg, store, mailer)?);
+
     let sensitive_app_routes = Router::new()
         .route("/api/ssh-keys", post(add_ssh_key))
         .layer(middleware::from_fn_with_state(auth.clone(), require_step_up))
@@ -109,7 +99,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn add_ssh_key(Extension(authed): Extension<Authenticated>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "user": authed.user.email }))
+    Json(serde_json::json!({ "ok": true, "user": authed.user.account_label() }))
 }
 ```
 
@@ -117,13 +107,13 @@ async fn add_ssh_key(Extension(authed): Extension<Authenticated>) -> Json<serde_
 
 ## Go Module
 
-The Go implementation mirrors the Rust crate's security model, endpoints, and SQLite schema using pure Go (zero CGO required).
+The Go implementation mirrors the Rust crate's security model, composable factors, endpoints, and SQLite schema (including cross-compatible Argon2id PHC hashes and AES-256-GCM TOTP encryption) using pure Go (zero CGO required).
 
 ### Packages
 
-- `github.com/jgermade/passgate/go` (`package passgate`) — core `Service`, `Config`, `Store` interface + `MemoryStore`, `Mailer` interface + `LogMailer`/`MemoryMailer`, DBSC, WebAuthn passkeys, step-up, and `net/http` handlers & middleware (`Handler`, `RequireUser`, `RequireStepUp`, `RequireSameOrigin`, `CurrentAuth`).
+- `github.com/jgermade/passgate/go` (`package passgate`) — core `Service`, `Config`, `Factor`, `Store` interface + `MemoryStore`, `Mailer` interface + `LogMailer`/`MemoryMailer`, password hashing, TOTP, DBSC, WebAuthn passkeys, step-up, and `net/http` handlers & middleware.
 - `github.com/jgermade/passgate/go/sqlite` (`package sqlite`) — pure-Go SQLite `Store` backed by `modernc.org/sqlite` with automatic migrations and WAL mode.
-- `github.com/jgermade/passgate/go/mailer` (`package mailer`) — built-in `Sendmail` (Postfix), `SMTP` (`starttls`/`tls`/`none`), and `Mailgun` (US/EU) mailers plus config-driven `mailer.Config.Build()`.
+- `github.com/jgermade/passgate/go/mailer` (`package mailer`) — built-in `Sendmail` (Postfix), `SMTP` (`starttls`/`tls`/`none`), and `Mailgun` (US/EU) mailers plus `mailer.Config.Build()`.
 
 ### Installation
 
@@ -152,6 +142,12 @@ import (
 func main() {
 	secret := bytes.Repeat([]byte{0x42}, 32) // Load a stable 32+ byte secret from env/disk in production
 	cfg := passgate.DefaultConfig("https://app.example.com", "My App", secret)
+	cfg.PrimaryFactors = []passgate.Factor{passgate.FactorPassword, passgate.FactorPasskey}
+	cfg.SecondFactors = []passgate.Factor{passgate.FactorTOTP, passgate.FactorPasskey}
+	cfg.StepUpFactors = []passgate.Factor{passgate.FactorPasskey, passgate.FactorTOTP}
+	cfg.AllowUsernameIdentifier = true
+	cfg.AllowPasswordSignup = true
+	cfg.RequireEmailVerification = true
 
 	store, err := sqlite.Open("auth.db")
 	if err != nil {
@@ -159,7 +155,6 @@ func main() {
 	}
 	defer store.Close()
 
-	// Pick ProviderSendmail, ProviderSMTP, ProviderMailgun, or ProviderLog:
 	m, err := (mailer.Config{
 		Provider: mailer.ProviderSendmail,
 		AppName:  "My App",
@@ -177,13 +172,12 @@ func main() {
 	mux := http.NewServeMux()
 	mux.Handle("/", svc.Handler())
 
-	// Protect sensitive application endpoints with RequireUser + RequireStepUp:
 	addSSHKey := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authed := passgate.CurrentAuth(r)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":   true,
-			"user": authed.User.Email,
+			"user": authed.User.AccountLabel(),
 		})
 	})
 	mux.Handle("POST /api/ssh-keys", svc.RequireUser(svc.RequireStepUp(addSSHKey)))
@@ -200,18 +194,32 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` (Go) ex
 
 | Method & Path | Auth | Purpose |
 | --- | --- | --- |
-| `POST /api/login/email` | Same-origin | Request 6-digit OTP email and set signed flow cookie |
+| `POST /api/register/password` | Same-origin | Optional password sign-up (`email` and/or `username` + `password`); sends ownership OTP when email verification is enabled |
+| `POST /api/verify-email` | Same-origin | Verify email ownership OTP and complete sign-in |
+| `POST /api/login/email` | Same-origin | Request 6-digit OTP email (accepts `email`, `username`, or `identifier`) and set signed flow cookie |
 | `DELETE /api/login/email` | Same-origin | Cancel pending email OTP flow |
-| `POST /api/login/code` | Same-origin | Verify OTP, start short-lived session, emit `Secure-Session-Registration` |
+| `POST /api/login/code` | Same-origin | Verify email OTP; starts session or returns `{"mfa_required": true, "methods": [...]}` |
+| `POST /api/login/password` | Same-origin | Verify email/username + Argon2id password; starts session or prompts for 2FA |
+| `POST /api/login/totp` | Same-origin | Standalone 6-digit TOTP login (no email/username); starts session or prompts for 2FA |
 | `POST /api/login/passkey/options` | Same-origin | Start discoverable passkey login (`UV=required`) |
-| `POST /api/login/passkey` | Same-origin | Verify passkey login, start session, emit `Secure-Session-Registration` |
+| `POST /api/login/passkey` | Same-origin | Verify passkey login; starts session or prompts for 2FA |
+| `POST /api/login/2fa/totp` | Same-origin + 2FA cookie | Complete 2FA with 6-digit TOTP or single-use recovery code |
+| `POST /api/login/2fa/email` | Same-origin + 2FA cookie | Send 6-digit OTP to pending user's email for 2FA |
+| `POST /api/login/2fa/email/verify` | Same-origin + 2FA cookie | Complete email-OTP 2FA |
+| `POST /api/login/2fa/passkey/options` | Same-origin + 2FA cookie | Start passkey 2FA ceremony |
+| `POST /api/login/2fa/passkey` | Same-origin + 2FA cookie | Complete passkey 2FA |
 | `POST /api/logout` | User + CSRF | Revoke session and delete stored DBSC public key |
-| `GET /api/account` | User | Return signed-in user, `csrf`, `device_bound`, and passkeys |
+| `GET /api/account` | User | Return signed-in user, `csrf`, `device_bound`, `passkeys`, and `step_up_methods` |
+| `POST /api/account/password` | User + CSRF + Step-Up | Set or change password and rotate session |
+| `POST /api/account/totp/setup` | User + CSRF | Generate new encrypted TOTP secret and `otpauth://` URI |
+| `POST /api/account/totp/confirm` | User + CSRF | Verify first TOTP code, activate TOTP, rotate session, return 8 recovery codes |
+| `DELETE /api/account/totp` | User + CSRF + Step-Up | Disable TOTP and remove recovery codes |
 | `POST /api/account/passkeys/options` | User + CSRF | Start resident passkey registration |
-| `POST /api/account/passkeys` | User + CSRF + Step-Up* | Save passkey and rotate session ID/cookie/CSRF (*exempt for first passkey) |
+| `POST /api/account/passkeys` | User + CSRF + Step-Up* | Save passkey and rotate session ID/cookie/CSRF (*exempt when no step-up factor enrolled) |
 | `DELETE /api/account/passkeys/{id}` | User + CSRF + Step-Up | Delete passkey |
 | `POST /api/auth/step-up/options` | User + CSRF | Start user-verified passkey step-up ceremony |
 | `POST /api/auth/step-up` | User + CSRF | Verify passkey, rotate session, return single-use `step_up_token` + new `csrf` |
+| `POST /api/auth/step-up/totp` | User + CSRF | Verify TOTP code for step-up, rotate session, return single-use `step_up_token` + new `csrf` |
 | `POST /auth/dbsc/register` | Session cookie | Bind ES256/RS256 public JWK to session, return DBSC instructions |
 | `POST /auth/dbsc/refresh` | `Sec-Secure-Session-Id` | Issue challenge (`403`), retry stale cached challenge (`403`), rotate short cookie (`200`), or terminate (`401`) |
 
@@ -219,21 +227,20 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` (Go) ex
 
 **What `passgate` protects against:**
 - **Stolen cookies replayed from another device:** with DBSC, a copied session cookie stops working after `session_cookie_ttl` (5–10 min) and cannot be refreshed without the non-exportable device private key; any forged proof immediately revokes the session (`401`) and deletes its public key.
-- **Persistence during the short cookie window:** sensitive endpoints protected with `require_step_up` / `RequireStepUp` demand a recent (`2m`), single-use, user-verified passkey assertion even if the short cookie is valid.
-- **Session fixation & CSRF:** only SHA-256 hashes of tokens are stored; cookies use `__Host-`, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, and `Max-Age`; state changes check both `Origin` and constant-time `X-CSRF-Token`; session IDs rotate on re-login, passkey enrollment, and step-up.
+- **Persistence during the short cookie window:** sensitive endpoints protected with `require_step_up` / `RequireStepUp` demand a recent (`2m`), single-use passkey or TOTP confirmation even if the short cookie is valid.
+- **Session fixation & CSRF:** only SHA-256 hashes of tokens are stored; cookies use `__Host-`, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, and `Max-Age`; state changes check both `Origin` and constant-time `X-CSRF-Token`; session IDs rotate on re-login, passkey/TOTP enrollment, password change, and step-up.
 
 **What `passgate` does not protect against:**
 - **Browser support for DBSC:** currently implemented in Chromium-based browsers (Chrome/Edge with TPM or Secure Enclave). Firefox and Safari fall back to short cookies that slide during active use within the idle (`1h`) and absolute (`12h`) ceilings, without hardware key binding.
-- **Residual short-cookie window:** read-only endpoints that do not require step-up remain accessible with a stolen cookie until the 5–10 min cookie expires or the session is revoked.
-- **Active malware on the same device/browser:** DBSC stops cookie export to another machine, not malware running live inside the user's browser that asks the local TPM to sign challenges.
-- **Accounts without passkeys:** `require_step_up` / `RequireStepUp` only enforces passkey confirmation once the user has registered at least one passkey (so email-only onboarding continues to work).
+- **Standalone TOTP-only login scale:** TOTP without email/username is designed for single-user or small-team apps; as user count grows, occasional 6-digit collisions within the same 30 s window are rejected safely (requiring the user to wait for the next 30 s code).
+- **Active malware on the same device/browser:** DBSC stops cookie export to another machine, not malware running live inside the user's browser.
 
 ## CI & Releases
 
 Two GitHub Actions workflows live in `.github/workflows/`:
 
 - **[`build.yml`](.github/workflows/build.yml):** runs automatically on every push and PR to `main` (and is called by `release.yml`). Runs Rust `fmt`, `clippy`, feature-matrix tests, `cargo build --release`, and `cargo package`, plus Go `mod verify`, `gofmt`, `go vet`, `go test -race ./...`, 6-platform cross-compilation, and Go release archives.
-- **[`release.yml`](.github/workflows/release.yml):** triggered manually via **Actions → Release → Run workflow**, asking for the version bump (`patch`, `minor`, or `major`) and an optional `dry-run` toggle. Bumps `VERSION` and `Cargo.toml`, commits and tags `vX.Y.Z`, calls `build.yml`, attaches all build artifacts + `SHA256SUMS` + build provenance attestations to the GitHub Release, publishes the Rust crate to [crates.io](https://crates.io) (when the `CARGO_REGISTRY_TOKEN` repository secret is configured), and warms [proxy.golang.org](https://proxy.golang.org) for the Go module tag.
+- **[`release.yml`](.github/workflows/release.yml):** triggered manually via **Actions → Release → Run workflow**, asking for the version bump (`patch`, `minor`, or `major`) and an optional `dry-run` toggle. Bumps `VERSION` and `Cargo.toml`, commits and tags `vX.Y.Z`, calls `build.yml`, attaches all build artifacts + `SHA256SUMS` + build provenance attestations to the GitHub Release, publishes the Rust crate to [crates.io](https://crates.io) (when `CARGO_REGISTRY_TOKEN` is configured), and warms [proxy.golang.org](https://proxy.golang.org) for the Go module tag.
 
 ## Development
 

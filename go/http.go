@@ -208,8 +208,8 @@ func (s *Service) RequireStepUp(next http.Handler) http.Handler {
 	})
 }
 
-// Handler returns a ready-to-mount net/http handler exposing all Email+OTP,
-// WebAuthn passkey, step-up, and DBSC endpoints.
+// Handler returns a ready-to-mount net/http handler exposing all composable auth
+// endpoints (Email+OTP, Password, TOTP, WebAuthn passkeys, 2FA, step-up, and DBSC).
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	sameOrigin := func(fn http.HandlerFunc) http.Handler { return s.RequireSameOrigin(fn) }
@@ -219,31 +219,81 @@ func (s *Service) Handler() http.Handler {
 	mux.Handle("POST /api/login/email", sameOrigin(s.handleEmailLogin))
 	mux.Handle("DELETE /api/login/email", sameOrigin(s.handleEmailCancel))
 	mux.Handle("POST /api/login/code", sameOrigin(s.handleCodeLogin))
+	mux.Handle("POST /api/login/password", sameOrigin(s.handlePasswordLogin))
+	mux.Handle("POST /api/login/totp", sameOrigin(s.handleTOTPLogin))
 	mux.Handle("POST /api/login/passkey/options", sameOrigin(s.handlePasskeyLoginOptions))
 	mux.Handle("POST /api/login/passkey", sameOrigin(s.handlePasskeyLogin))
+
+	mux.Handle("POST /api/login/2fa/totp", sameOrigin(s.handleMFATOTP))
+	mux.Handle("POST /api/login/2fa/email", sameOrigin(s.handleMFAEmailStart))
+	mux.Handle("POST /api/login/2fa/email/verify", sameOrigin(s.handleMFAEmailFinish))
+	mux.Handle("POST /api/login/2fa/passkey/options", sameOrigin(s.handleMFAPasskeyOptions))
+	mux.Handle("POST /api/login/2fa/passkey", sameOrigin(s.handleMFAPasskeyFinish))
+
+	mux.Handle("POST /api/register/password", sameOrigin(s.handlePasswordRegister))
+	mux.Handle("POST /api/verify-email", sameOrigin(s.handleVerifyEmail))
 
 	mux.Handle("POST /api/logout", user(s.handleLogout))
 	mux.Handle("GET /api/account", user(s.handleAccount))
 	mux.Handle("POST /api/account/passkeys/options", user(s.handlePasskeyRegisterOptions))
 	mux.Handle("POST /api/account/passkeys", sensitive(s.handlePasskeyRegister))
 	mux.Handle("DELETE /api/account/passkeys/{id}", sensitive(s.handleDeletePasskey))
+	mux.Handle("POST /api/account/password", sensitive(s.handleSetPassword))
+	mux.Handle("POST /api/account/totp/setup", user(s.handleTOTPSetup))
+	mux.Handle("POST /api/account/totp/confirm", user(s.handleTOTPConfirm))
+	mux.Handle("DELETE /api/account/totp", sensitive(s.handleDeleteTOTP))
+
 	mux.Handle("POST /api/auth/step-up/options", user(s.handleStepUpOptions))
 	mux.Handle("POST /api/auth/step-up", user(s.handleStepUp))
+	mux.Handle("POST /api/auth/step-up/totp", user(s.handleStepUpTOTP))
 
 	mux.HandleFunc("POST "+s.cfg.DBSCRegisterPath, s.handleDBSCRegister)
 	mux.HandleFunc("POST "+s.cfg.DBSCRefreshPath, s.handleDBSCRefresh)
 	return mux
 }
 
+func (s *Service) writeStartedSession(w http.ResponseWriter, started *StartedSession) {
+	names := s.cfg.CookieNames()
+	if started.DBSCRegistrationHeader != "" {
+		w.Header().Set("Secure-Session-Registration", started.DBSCRegistrationHeader)
+	}
+	s.setCookie(w, names.Session, started.CookieToken, started.Session.ExpiresAt)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user": started.User,
+		"csrf": started.Session.CSRFToken,
+	})
+}
+
+func (s *Service) writeLoginOutcome(w http.ResponseWriter, outcome *LoginOutcome) {
+	if outcome.MFARequired {
+		s.setCookie(w, s.cfg.CookieNames().MFA, outcome.MFACookie, s.now().Add(s.cfg.MFAFlowTTL))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mfa_required": true,
+			"methods":      outcome.Methods,
+		})
+		return
+	}
+	s.writeStartedSession(w, outcome.Session)
+}
+
 func (s *Service) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Email string `json:"email"`
+		Email      string `json:"email"`
+		Identifier string `json:"identifier"`
+		Username   string `json:"username"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
 		return
 	}
-	email, flowCookie, err := s.StartEmailLogin(r.Context(), req.Email, clientIP(r))
+	ident := strings.TrimSpace(req.Identifier)
+	if ident == "" {
+		ident = strings.TrimSpace(req.Email)
+	}
+	if ident == "" {
+		ident = strings.TrimSpace(req.Username)
+	}
+	email, flowCookie, err := s.StartEmailLogin(r.Context(), ident, clientIP(r))
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -275,7 +325,7 @@ func (s *Service) handleCodeLogin(w http.ResponseWriter, r *http.Request) {
 	if sc, err := r.Cookie(names.Session); err == nil {
 		prevTok = sc.Value
 	}
-	started, err := s.FinishEmailLogin(r.Context(), fc.Value, req.Code, prevTok)
+	outcome, err := s.FinishEmailLoginOutcome(r.Context(), fc.Value, req.Code, prevTok)
 	if err != nil {
 		if errors.Is(err, ErrCodeExpired) {
 			s.clearCookie(w, names.EmailLogin)
@@ -284,14 +334,238 @@ func (s *Service) handleCodeLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.clearCookie(w, names.EmailLogin)
-	if started.DBSCRegistrationHeader != "" {
-		w.Header().Set("Secure-Session-Registration", started.DBSCRegistrationHeader)
+	s.writeLoginOutcome(w, outcome)
+}
+
+func (s *Service) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Identifier string `json:"identifier"`
+		Email      string `json:"email"`
+		Username   string `json:"username"`
+		Password   string `json:"password"`
 	}
-	s.setCookie(w, names.Session, started.CookieToken, started.Session.ExpiresAt)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"user": started.User,
-		"csrf": started.Session.CSRFToken,
-	})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	ident := strings.TrimSpace(req.Identifier)
+	if ident == "" {
+		ident = strings.TrimSpace(req.Email)
+	}
+	if ident == "" {
+		ident = strings.TrimSpace(req.Username)
+	}
+	prevTok := ""
+	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
+		prevTok = sc.Value
+	}
+	outcome, err := s.LoginPassword(r.Context(), ident, req.Password, clientIP(r), prevTok)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.writeLoginOutcome(w, outcome)
+}
+
+func (s *Service) handleTOTPLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	prevTok := ""
+	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
+		prevTok = sc.Value
+	}
+	outcome, err := s.LoginTOTP(r.Context(), req.Code, clientIP(r), prevTok)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.writeLoginOutcome(w, outcome)
+}
+
+func (s *Service) handlePasswordRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	prevTok := ""
+	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
+		prevTok = sc.Value
+	}
+	out, err := s.RegisterPassword(r.Context(), req.Email, req.Username, req.Password, clientIP(r), prevTok)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	if out.VerificationRequired {
+		s.setCookie(w, s.cfg.CookieNames().EmailVerify, out.VerifyCookie, s.now().Add(s.cfg.EmailCodeTTL))
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"verification_required": true,
+			"email":                 out.Email,
+		})
+		return
+	}
+	s.writeLoginOutcome(w, out.Login)
+}
+
+func (s *Service) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
+	names := s.cfg.CookieNames()
+	vc, err := r.Cookie(names.EmailVerify)
+	if err != nil || vc.Value == "" {
+		s.writeAuthError(w, ErrCodeExpired)
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	prevTok := ""
+	if sc, err := r.Cookie(names.Session); err == nil {
+		prevTok = sc.Value
+	}
+	outcome, err := s.VerifyEmailOwnership(r.Context(), vc.Value, req.Code, prevTok)
+	if err != nil {
+		if errors.Is(err, ErrCodeExpired) {
+			s.clearCookie(w, names.EmailVerify)
+		}
+		s.writeAuthError(w, err)
+		return
+	}
+	s.clearCookie(w, names.EmailVerify)
+	s.writeLoginOutcome(w, outcome)
+}
+
+func (s *Service) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
+	names := s.cfg.CookieNames()
+	mc, err := r.Cookie(names.MFA)
+	if err != nil || mc.Value == "" {
+		s.writeAuthError(w, ErrUnauthenticated)
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	prevTok := ""
+	if sc, err := r.Cookie(names.Session); err == nil {
+		prevTok = sc.Value
+	}
+	started, err := s.FinishMFATOTP(r.Context(), mc.Value, req.Code, clientIP(r), prevTok)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.clearCookie(w, names.MFA)
+	s.writeStartedSession(w, started)
+}
+
+func (s *Service) handleMFAEmailStart(w http.ResponseWriter, r *http.Request) {
+	names := s.cfg.CookieNames()
+	mc, err := r.Cookie(names.MFA)
+	if err != nil || mc.Value == "" {
+		s.writeAuthError(w, ErrUnauthenticated)
+		return
+	}
+	email, flowCookie, err := s.StartMFAEmail(r.Context(), mc.Value, clientIP(r))
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, names.EmailLogin, flowCookie, s.now().Add(s.cfg.EmailCodeTTL))
+	writeJSON(w, http.StatusOK, map[string]string{"email": email})
+}
+
+func (s *Service) handleMFAEmailFinish(w http.ResponseWriter, r *http.Request) {
+	names := s.cfg.CookieNames()
+	mc, err := r.Cookie(names.MFA)
+	if err != nil || mc.Value == "" {
+		s.writeAuthError(w, ErrUnauthenticated)
+		return
+	}
+	ec, err := r.Cookie(names.EmailLogin)
+	if err != nil || ec.Value == "" {
+		s.writeAuthError(w, ErrCodeExpired)
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	prevTok := ""
+	if sc, err := r.Cookie(names.Session); err == nil {
+		prevTok = sc.Value
+	}
+	started, err := s.FinishMFAEmail(r.Context(), mc.Value, ec.Value, req.Code, prevTok)
+	if err != nil {
+		if errors.Is(err, ErrCodeExpired) {
+			s.clearCookie(w, names.EmailLogin)
+		}
+		s.writeAuthError(w, err)
+		return
+	}
+	s.clearCookie(w, names.EmailLogin)
+	s.clearCookie(w, names.MFA)
+	s.writeStartedSession(w, started)
+}
+
+func (s *Service) handleMFAPasskeyOptions(w http.ResponseWriter, r *http.Request) {
+	names := s.cfg.CookieNames()
+	mc, err := r.Cookie(names.MFA)
+	if err != nil || mc.Value == "" {
+		s.writeAuthError(w, ErrUnauthenticated)
+		return
+	}
+	opts, cookie, err := s.BeginMFAPasskey(r.Context(), mc.Value)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, names.Passkey, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	writeJSON(w, http.StatusOK, opts)
+}
+
+func (s *Service) handleMFAPasskeyFinish(w http.ResponseWriter, r *http.Request) {
+	names := s.cfg.CookieNames()
+	mc, err := r.Cookie(names.MFA)
+	if err != nil || mc.Value == "" {
+		s.writeAuthError(w, ErrUnauthenticated)
+		return
+	}
+	pc, err := r.Cookie(names.Passkey)
+	s.clearCookie(w, names.Passkey)
+	if err != nil || pc.Value == "" {
+		writeError(w, http.StatusBadRequest, "2FA attempt expired.")
+		return
+	}
+	prevTok := ""
+	if sc, err := r.Cookie(names.Session); err == nil {
+		prevTok = sc.Value
+	}
+	started, err := s.FinishMFAPasskey(r.Context(), mc.Value, pc.Value, r, prevTok)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.clearCookie(w, names.MFA)
+	s.writeStartedSession(w, started)
 }
 
 func (s *Service) handlePasskeyLoginOptions(w http.ResponseWriter, _ *http.Request) {
@@ -321,19 +595,12 @@ func (s *Service) handlePasskeyLogin(w http.ResponseWriter, r *http.Request) {
 	if sc, err := r.Cookie(names.Session); err == nil {
 		prevTok = sc.Value
 	}
-	started, err := s.FinishPasskeyLogin(r.Context(), pc.Value, body, prevTok)
+	outcome, err := s.FinishPasskeyLoginOutcome(r.Context(), pc.Value, body, prevTok)
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
 	}
-	if started.DBSCRegistrationHeader != "" {
-		w.Header().Set("Secure-Session-Registration", started.DBSCRegistrationHeader)
-	}
-	s.setCookie(w, names.Session, started.CookieToken, started.Session.ExpiresAt)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"user": started.User,
-		"csrf": started.Session.CSRFToken,
-	})
+	s.writeLoginOutcome(w, outcome)
 }
 
 func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -353,11 +620,104 @@ func (s *Service) handleAccount(w http.ResponseWriter, r *http.Request) {
 	if passkeys == nil {
 		passkeys = []*PasskeyRecord{}
 	}
+	stepUpMethods, err := s.AvailableStepUpFactors(r.Context(), a.User)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	if stepUpMethods == nil {
+		stepUpMethods = []Factor{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":         a.User,
-		"csrf":         a.Session.CSRFToken,
-		"device_bound": a.Session.DeviceBound(),
-		"passkeys":     passkeys,
+		"user":            a.User,
+		"csrf":            a.Session.CSRFToken,
+		"device_bound":    a.Session.DeviceBound(),
+		"passkeys":        passkeys,
+		"step_up_methods": stepUpMethods,
+	})
+}
+
+func (s *Service) handleSetPassword(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	newTok, rotated, err := s.SetPassword(r.Context(), a.Session, a.User, req.CurrentPassword, req.NewPassword)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.cfg.CookieNames().Session, newTok, rotated.ExpiresAt)
+	w.Header().Set(csrfHeader, rotated.CSRFToken)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf": rotated.CSRFToken})
+}
+
+func (s *Service) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	setup, err := s.BeginTOTPSetup(r.Context(), a.User)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, setup)
+}
+
+func (s *Service) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	res, err := s.ConfirmTOTPSetup(r.Context(), a.Session, a.User, req.Code)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.cfg.CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
+	w.Header().Set(csrfHeader, res.Session.CSRFToken)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"totp_enabled":   true,
+		"recovery_codes": res.RecoveryCodes,
+		"csrf":           res.Session.CSRFToken,
+	})
+}
+
+func (s *Service) handleDeleteTOTP(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	if err := s.DisableTOTP(r.Context(), a.User); err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handleStepUpTOTP(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	res, err := s.StepUpTOTP(r.Context(), a.Session, a.User, req.Code)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.cfg.CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
+	w.Header().Set(csrfHeader, res.Session.CSRFToken)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"step_up_token": res.StepUpToken,
+		"csrf":          res.Session.CSRFToken,
 	})
 }
 

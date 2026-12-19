@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{
     CreationChallengeResponse, Passkey, PublicKeyCredential, RegisterPublicKeyCredential,
     RequestChallengeResponse,
 };
 
 use crate::clock::{Clock, SystemClock};
-use crate::config::AuthConfig;
-use crate::crypto::{Signer, random_token, six_digits};
+use crate::config::{AuthConfig, Factor};
+use crate::crypto::{NonceSet, Signer, random_token, six_digits};
 use crate::dbsc::{
     DBSC_MAX_CHALLENGE_RETRIES, DbscInstructions, DbscStore, RefreshProofError,
     format_challenge_header, format_registration_header, unquote_sf_string, verify_refresh_proof,
@@ -16,8 +17,13 @@ use crate::dbsc::{
 use crate::email::{CodeCheck, CodeStore, EmailCode, EmailFlow, Mailer, validate_email};
 use crate::error::{AuthError, Result};
 use crate::passkeys::{CeremonyCookie, PasskeyEngine};
+use crate::password::{hash_password, validate_password, verify_dummy_password, verify_password};
 use crate::stepup::StepUpStore;
-use crate::store::{AuthStore, PasskeyRecord, Session, User};
+use crate::store::{AuthStore, PasskeyRecord, Session, User, validate_username};
+use crate::totp::{
+    AttemptLimiter, TOTP_RECOVERY_CODE_COUNT, base32_encode, decrypt_secret, encrypt_secret,
+    generate_recovery_codes, generate_secret, hash_recovery_code, otpauth_uri, verify_totp_code,
+};
 
 /// Optional access policy hook deciding whether an email address is allowed to sign in.
 pub type EmailPolicy = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -33,6 +39,51 @@ pub struct StartedSession {
     pub user: User,
     /// `Secure-Session-Registration` header value to advertise DBSC on initial login.
     pub dbsc_registration_header: Option<String>,
+}
+
+/// Outcome of completing a primary authentication factor.
+#[derive(Debug, Clone)]
+pub enum LoginOutcome {
+    /// Login finished immediately (no second factor required).
+    Authenticated(Box<StartedSession>),
+    /// Primary factor succeeded; the client must complete one of `methods`
+    /// presenting `mfa_cookie` in the pending-2FA cookie.
+    MfaRequired {
+        mfa_cookie: String,
+        methods: Vec<Factor>,
+    },
+}
+
+/// Outcome of `POST /api/register/password`.
+#[derive(Debug, Clone)]
+pub enum PasswordSignupOutcome {
+    /// Email ownership must be confirmed with the sent OTP before signing in.
+    VerificationRequired {
+        email: String,
+        verify_cookie: String,
+    },
+    /// Account created and immediately logged in (or prompted for 2FA).
+    Login(LoginOutcome),
+}
+
+/// Provisioning payload returned by [`PassGate::begin_totp_setup`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpSetup {
+    /// Base32-encoded TOTP secret for manual entry.
+    pub secret: String,
+    /// `otpauth://totp/...` URI for QR code generation.
+    pub otpauth_url: String,
+}
+
+/// Result of confirming TOTP enrollment via [`PassGate::confirm_totp_setup`].
+#[derive(Debug, Clone)]
+pub struct TotpConfirmResult {
+    /// Single-use recovery codes shown once to the user.
+    pub recovery_codes: Vec<String>,
+    /// Rotated short-lived session cookie token.
+    pub cookie_token: String,
+    /// Rotated session metadata (new `id` and `csrf_token`).
+    pub session: Session,
 }
 
 /// Outcome of `POST /auth/dbsc/refresh`.
@@ -51,7 +102,7 @@ pub enum DbscRefreshOutcome {
     Terminated { instructions: DbscInstructions },
 }
 
-/// Outcome of completing a passkey step-up ceremony.
+/// Outcome of completing a passkey or TOTP step-up verification.
 #[derive(Debug, Clone)]
 pub struct StepUpResult {
     /// Single-use, short-lived `X-Step-Up-Token` bound to the rotated session.
@@ -62,8 +113,32 @@ pub struct StepUpResult {
     pub session: Session,
 }
 
-/// Core framework-agnostic authentication service coordinating Email+OTP,
-/// WebAuthn passkeys, DBSC device-bound sessions, session rotation, and step-up.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MfaFlow {
+    nonce: String,
+    user_id: i64,
+    primary: Factor,
+    methods: Vec<Factor>,
+    exp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MfaEmailFlow {
+    flow_id: String,
+    user_id: i64,
+    mfa_nonce: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EmailVerifyFlow {
+    flow_id: String,
+    user_id: i64,
+    email: String,
+}
+
+/// Core framework-agnostic authentication service coordinating composable
+/// primary and second factors (Email+OTP, Password, TOTP, WebAuthn Passkeys),
+/// DBSC device-bound sessions, session rotation, and step-up.
 pub struct PassGate<S: AuthStore, M: Mailer> {
     cfg: AuthConfig,
     store: Arc<S>,
@@ -75,6 +150,9 @@ pub struct PassGate<S: AuthStore, M: Mailer> {
     step_up: StepUpStore,
     passkeys: Option<PasskeyEngine>,
     allow_email: EmailPolicy,
+    mfa_nonces: NonceSet,
+    password_limiter: AttemptLimiter,
+    totp_limiter: AttemptLimiter,
 }
 
 impl<S: AuthStore, M: Mailer> PassGate<S, M> {
@@ -100,6 +178,11 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             step_up,
             passkeys,
             allow_email: Arc::new(|_| true),
+            mfa_nonces: NonceSet::default(),
+            // 10 failed password attempts per 15 min per identifier/IP.
+            password_limiter: AttemptLimiter::new(10, 15 * 60),
+            // 5 failed TOTP attempts per 15 min per IP/user (strict for 6-digit codes).
+            totp_limiter: AttemptLimiter::new(5, 15 * 60),
         })
     }
 
@@ -134,37 +217,172 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         self.passkeys.is_some()
     }
 
-    /// Start an Email+OTP login flow. Returns `(normalized_email, signed_flow_cookie_value)`.
+    fn email_policy_allows(&self, user: &User) -> bool {
+        user.email.is_empty() || (self.allow_email)(&user.email)
+    }
+
+    // --- Composable Primary -> 2FA transition ---
+
+    async fn eligible_second_factors(&self, user: &User, primary: Factor) -> Result<Vec<Factor>> {
+        let mut out = Vec::new();
+        for &f in &self.cfg.second_factors {
+            if f == primary || out.contains(&f) {
+                continue;
+            }
+            if !self.cfg.allows_second(f) {
+                continue;
+            }
+            let available = match f {
+                Factor::Totp => user.totp_enabled,
+                Factor::Passkey => {
+                    self.passkeys_enabled()
+                        && !self.store.passkeys_by_user(user.id).await?.is_empty()
+                }
+                Factor::EmailOtp => !user.email.is_empty(),
+                Factor::Password => user.has_password,
+            };
+            if available {
+                out.push(f);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn complete_primary_factor(
+        &self,
+        user: &User,
+        primary: Factor,
+        previous_session_token: Option<&str>,
+    ) -> Result<LoginOutcome> {
+        if user.disabled {
+            return Err(AuthError::Forbidden("account is disabled".into()));
+        }
+        if !self.email_policy_allows(user) {
+            return Err(AuthError::Forbidden("account is not allowed".into()));
+        }
+        if self.cfg.second_factors.is_empty() {
+            let started = self.start_session(user, previous_session_token).await?;
+            return Ok(LoginOutcome::Authenticated(Box::new(started)));
+        }
+        let methods = self.eligible_second_factors(user, primary).await?;
+        if methods.is_empty() {
+            if self.cfg.require_second_factor {
+                return Err(AuthError::Forbidden(
+                    "second factor required; enroll a second factor to sign in".into(),
+                ));
+            }
+            let started = self.start_session(user, previous_session_token).await?;
+            return Ok(LoginOutcome::Authenticated(Box::new(started)));
+        }
+        let now = self.now_unix();
+        let exp = now + self.cfg.mfa_flow_ttl.as_secs() as i64;
+        let flow = MfaFlow {
+            nonce: random_token(16),
+            user_id: user.id,
+            primary,
+            methods: methods.clone(),
+            exp,
+        };
+        let mfa_cookie = self.signer.sign_until("mfa-flow", &flow, exp);
+        Ok(LoginOutcome::MfaRequired {
+            mfa_cookie,
+            methods,
+        })
+    }
+
+    fn verify_mfa_flow(&self, mfa_cookie: &str, expected_method: Factor) -> Result<MfaFlow> {
+        let now = self.now_unix();
+        let flow: MfaFlow = self
+            .signer
+            .verify("mfa-flow", mfa_cookie, now)
+            .map_err(|_| AuthError::Unauthenticated)?;
+        if !flow.methods.contains(&expected_method) || flow.primary == expected_method {
+            return Err(AuthError::Forbidden(
+                "that second factor is not permitted for this sign-in".into(),
+            ));
+        }
+        Ok(flow)
+    }
+
+    fn consume_mfa_nonce(&self, flow: &MfaFlow) -> Result<()> {
+        let now = self.now_unix();
+        if !self.mfa_nonces.use_once(&flow.nonce, now, flow.exp) {
+            return Err(AuthError::Unauthenticated);
+        }
+        Ok(())
+    }
+
+    // --- Email / Username + OTP Primary Login ---
+
+    /// Start an Email+OTP login flow. Accepts an email address (or a username when
+    /// `allow_username_identifier` is enabled, resolving its email).
     /// Disallowed or disabled accounts receive no email, but the response is identical
     /// to prevent account enumeration.
     pub async fn start_email_login(
         &self,
-        raw_email: &str,
+        raw_identifier: &str,
         client_ip: &str,
     ) -> Result<(String, String)> {
-        let email = validate_email(raw_email)
-            .ok_or_else(|| AuthError::InvalidInput("enter a valid email address".into()))?;
+        if !self.cfg.allows_primary(Factor::EmailOtp) {
+            return Err(AuthError::NotFound);
+        }
         let now = self.now_unix();
-        if !self.codes.allow_request(&email, client_ip, now) {
+        let (target_email, existing_user) = if let Some(email) = validate_email(raw_identifier) {
+            if !self.cfg.allow_email_identifier {
+                return Err(AuthError::InvalidInput("enter a valid username".into()));
+            }
+            let u = match self.store.user_by_email(&email).await {
+                Ok(u) => Some(u),
+                Err(AuthError::NotFound) => None,
+                Err(err) => return Err(err),
+            };
+            (email, u)
+        } else if self.cfg.allow_username_identifier
+            && let Some(uname) = validate_username(raw_identifier)
+        {
+            match self.store.user_by_username(&uname).await {
+                Ok(u) if !u.email.is_empty() => (u.email.clone(), Some(u)),
+                Ok(_) | Err(AuthError::NotFound) => {
+                    // Anti-enumeration: rate-limit by username and return a dummy flow cookie.
+                    if !self.codes.allow_request(&uname, client_ip, now) {
+                        return Err(AuthError::RateLimited);
+                    }
+                    let flow = EmailFlow {
+                        id: random_token(16),
+                        email: String::new(),
+                    };
+                    let signed =
+                        self.signer
+                            .sign("email-login", &flow, now, self.cfg.email_code_ttl);
+                    return Ok((uname, signed));
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            let msg = if self.cfg.allow_username_identifier {
+                "enter a valid email address or username"
+            } else {
+                "enter a valid email address"
+            };
+            return Err(AuthError::InvalidInput(msg.into()));
+        };
+
+        if !self.codes.allow_request(&target_email, client_ip, now) {
             return Err(AuthError::RateLimited);
         }
         let flow = EmailFlow {
             id: random_token(16),
-            email: email.clone(),
+            email: target_email.clone(),
         };
-        let may_sign_in = (self.allow_email)(&email)
-            && match self.store.user_by_email(&email).await {
-                Ok(u) => !u.disabled,
-                Err(AuthError::NotFound) => true,
-                Err(err) => return Err(err),
-            };
+        let may_sign_in =
+            (self.allow_email)(&target_email) && existing_user.as_ref().is_none_or(|u| !u.disabled);
         if may_sign_in {
             let code = six_digits();
             self.codes
                 .add(&flow.id, &code, now, self.cfg.email_code_ttl);
             self.mailer
                 .send_code(EmailCode {
-                    to: email.clone(),
+                    to: target_email.clone(),
                     code,
                     ttl: self.cfg.email_code_ttl,
                 })
@@ -173,17 +391,20 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let signed = self
             .signer
             .sign("email-login", &flow, now, self.cfg.email_code_ttl);
-        Ok((email, signed))
+        Ok((target_email, signed))
     }
 
-    /// Complete an Email+OTP login flow and establish a fresh short-lived session.
-    /// If `previous_session_token` is supplied, any prior session is revoked.
-    pub async fn finish_email_login(
+    /// Complete an Email+OTP login flow, returning either a started session or
+    /// a pending-2FA challenge when `second_factors` apply.
+    pub async fn finish_email_login_outcome(
         &self,
         flow_cookie: &str,
         raw_code: &str,
         previous_session_token: Option<&str>,
-    ) -> Result<StartedSession> {
+    ) -> Result<LoginOutcome> {
+        if !self.cfg.allows_primary(Factor::EmailOtp) {
+            return Err(AuthError::NotFound);
+        }
         let now = self.now_unix();
         let flow: EmailFlow = self
             .signer
@@ -195,12 +416,530 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             CodeCheck::Expired => return Err(AuthError::CodeExpired),
             CodeCheck::Ok => {}
         }
-        if !(self.allow_email)(&flow.email) {
+        if flow.email.is_empty() || !(self.allow_email)(&flow.email) {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
         let user = self.store.ensure_user(&flow.email, now).await?;
+        self.complete_primary_factor(&user, Factor::EmailOtp, previous_session_token)
+            .await
+    }
+
+    /// Complete an Email+OTP login flow and establish a fresh short-lived session.
+    /// Returns `Err(AuthError::Forbidden)` if 2FA is required; use
+    /// [`Self::finish_email_login_outcome`] for 2FA-enabled flows.
+    pub async fn finish_email_login(
+        &self,
+        flow_cookie: &str,
+        raw_code: &str,
+        previous_session_token: Option<&str>,
+    ) -> Result<StartedSession> {
+        match self
+            .finish_email_login_outcome(flow_cookie, raw_code, previous_session_token)
+            .await?
+        {
+            LoginOutcome::Authenticated(s) => Ok(*s),
+            LoginOutcome::MfaRequired { .. } => {
+                Err(AuthError::Forbidden("second factor required".into()))
+            }
+        }
+    }
+
+    // --- Password Signup, Email Verification, & Password Login ---
+
+    /// Register a new user with email and/or username + password.
+    ///
+    /// When `email` is provided and `cfg.require_email_verification` is `true`,
+    /// an OTP is emailed to verify ownership and `PasswordSignupOutcome::VerificationRequired`
+    /// is returned.
+    pub async fn register_password(
+        &self,
+        raw_email: Option<&str>,
+        raw_username: Option<&str>,
+        password: &str,
+        client_ip: &str,
+        previous_session_token: Option<&str>,
+    ) -> Result<PasswordSignupOutcome> {
+        if !self.cfg.allow_password_signup {
+            return Err(AuthError::NotFound);
+        }
+        validate_password(password, self.cfg.min_password_len)?;
+
+        let email = match raw_email.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(e) => {
+                if !self.cfg.allow_email_identifier {
+                    return Err(AuthError::InvalidInput(
+                        "email sign-up is not enabled".into(),
+                    ));
+                }
+                let norm = validate_email(e)
+                    .ok_or_else(|| AuthError::InvalidInput("enter a valid email address".into()))?;
+                if !(self.allow_email)(&norm) {
+                    return Err(AuthError::Forbidden("account is not allowed".into()));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+        let username = match raw_username.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => {
+                if !self.cfg.allow_username_identifier {
+                    return Err(AuthError::InvalidInput(
+                        "username sign-up is not enabled".into(),
+                    ));
+                }
+                let norm = validate_username(u).ok_or_else(|| {
+                    AuthError::InvalidInput(
+                        "username must be 3-32 characters (a-z, 0-9, ., _, -)".into(),
+                    )
+                })?;
+                Some(norm)
+            }
+            None => None,
+        };
+        if email.is_none() && username.is_none() {
+            return Err(AuthError::InvalidInput(
+                "email or username is required".into(),
+            ));
+        }
+
+        let now = self.now_unix();
+        let needs_email_verify = email.is_some() && self.cfg.require_email_verification;
+        if let Some(ref e) = email
+            && needs_email_verify
+            && !self.codes.allow_request(e, client_ip, now)
+        {
+            return Err(AuthError::RateLimited);
+        }
+
+        let pw_hash = hash_password(password)?;
+        let verified_at = if email.is_some() && !needs_email_verify {
+            now
+        } else {
+            0
+        };
+        let user = self
+            .store
+            .create_user(
+                email.as_deref(),
+                username.as_deref(),
+                Some(&pw_hash),
+                verified_at,
+                now,
+            )
+            .await?;
+
+        if needs_email_verify {
+            let target = email.expect("checked is_some");
+            let flow = EmailVerifyFlow {
+                flow_id: random_token(16),
+                user_id: user.id,
+                email: target.clone(),
+            };
+            let code = six_digits();
+            self.codes
+                .add(&flow.flow_id, &code, now, self.cfg.email_code_ttl);
+            self.mailer
+                .send_code(EmailCode {
+                    to: target.clone(),
+                    code,
+                    ttl: self.cfg.email_code_ttl,
+                })
+                .await?;
+            let verify_cookie =
+                self.signer
+                    .sign("email-verify", &flow, now, self.cfg.email_code_ttl);
+            return Ok(PasswordSignupOutcome::VerificationRequired {
+                email: target,
+                verify_cookie,
+            });
+        }
+
+        let outcome = self
+            .complete_primary_factor(&user, Factor::Password, previous_session_token)
+            .await?;
+        Ok(PasswordSignupOutcome::Login(outcome))
+    }
+
+    /// Complete email ownership verification after password sign-up and sign the user in.
+    pub async fn verify_email_ownership(
+        &self,
+        verify_cookie: &str,
+        raw_code: &str,
+        previous_session_token: Option<&str>,
+    ) -> Result<LoginOutcome> {
+        let now = self.now_unix();
+        let flow: EmailVerifyFlow = self
+            .signer
+            .verify("email-verify", verify_cookie, now)
+            .map_err(|_| AuthError::CodeExpired)?;
+        let code: String = raw_code.split_whitespace().collect();
+        match self.codes.check(&flow.flow_id, &code, now) {
+            CodeCheck::Wrong => return Err(AuthError::InvalidCode),
+            CodeCheck::Expired => return Err(AuthError::CodeExpired),
+            CodeCheck::Ok => {}
+        }
+        let user = self.store.mark_email_verified(flow.user_id, now).await?;
+        self.complete_primary_factor(&user, Factor::Password, previous_session_token)
+            .await
+    }
+
+    /// Authenticate with email or username + Argon2id password.
+    pub async fn login_password(
+        &self,
+        raw_identifier: &str,
+        password: &str,
+        client_ip: &str,
+        previous_session_token: Option<&str>,
+    ) -> Result<LoginOutcome> {
+        if !self.cfg.allows_primary(Factor::Password) {
+            return Err(AuthError::NotFound);
+        }
+        let ident = raw_identifier.trim();
+        if ident.is_empty() || password.is_empty() {
+            return Err(AuthError::InvalidInput(
+                "identifier and password are required".into(),
+            ));
+        }
+        let now = self.now_unix();
+        let ip_key = format!("ip:{client_ip}");
+        let id_key = format!("id:{}", ident.to_lowercase());
+        if !self.password_limiter.is_allowed(&ip_key, now)
+            || !self.password_limiter.is_allowed(&id_key, now)
+        {
+            return Err(AuthError::RateLimited);
+        }
+
+        let user_opt = if ident.contains('@') {
+            if self.cfg.allow_email_identifier {
+                self.store.user_by_email(ident).await.ok()
+            } else {
+                None
+            }
+        } else if self.cfg.allow_username_identifier {
+            self.store.user_by_username(ident).await.ok()
+        } else {
+            None
+        };
+
+        let Some(user) = user_opt else {
+            verify_dummy_password(password);
+            self.password_limiter.record_failure(&ip_key, now);
+            self.password_limiter.record_failure(&id_key, now);
+            return Err(AuthError::Unauthenticated);
+        };
+
+        let hash_opt = self.store.user_password_hash(user.id).await?;
+        let valid = match hash_opt {
+            Some(ref h) => verify_password(password, h),
+            None => {
+                verify_dummy_password(password);
+                false
+            }
+        };
+        if !valid {
+            self.password_limiter.record_failure(&ip_key, now);
+            self.password_limiter.record_failure(&id_key, now);
+            return Err(AuthError::Unauthenticated);
+        }
+        if user.disabled || !self.email_policy_allows(&user) {
+            return Err(AuthError::Forbidden("account is not allowed".into()));
+        }
+        if !user.email.is_empty() && self.cfg.require_email_verification && !user.email_verified() {
+            return Err(AuthError::Forbidden(
+                "email address must be verified before signing in".into(),
+            ));
+        }
+        self.password_limiter.reset(&id_key);
+        self.complete_primary_factor(&user, Factor::Password, previous_session_token)
+            .await
+    }
+
+    // --- TOTP-only Primary Login (without email or username) ---
+
+    /// Authenticate with a standalone 6-digit TOTP code (no email or username).
+    ///
+    /// Scans all confirmed, non-disabled TOTP enrollments without early exit so
+    /// timing stays uniform and collisions (> 1 matching user in the same 30 s step)
+    /// are safely rejected. Enforces a strict per-IP rate limit (5 / 15 min) and
+    /// anti-replay per 30 s step.
+    pub async fn login_totp(
+        &self,
+        raw_code: &str,
+        client_ip: &str,
+        previous_session_token: Option<&str>,
+    ) -> Result<LoginOutcome> {
+        if !self.cfg.allows_primary(Factor::Totp) {
+            return Err(AuthError::NotFound);
+        }
+        let now = self.now_unix();
+        let ip_key = format!("totp-ip:{client_ip}");
+        if !self.totp_limiter.is_allowed(&ip_key, now) {
+            return Err(AuthError::RateLimited);
+        }
+
+        let entries = self.store.list_confirmed_totps().await?;
+        let mut matched: Option<(User, i64)> = None;
+        let mut match_count: usize = 0;
+
+        for (user, rec) in entries {
+            let Ok(secret) = decrypt_secret(&self.cfg.secret, &rec.secret_enc) else {
+                continue;
+            };
+            if let Some(step) = verify_totp_code(&secret, raw_code, now, rec.last_step) {
+                match_count += 1;
+                if match_count == 1 {
+                    matched = Some((user, step));
+                }
+            }
+        }
+
+        if match_count != 1 {
+            self.totp_limiter.record_failure(&ip_key, now);
+            return Err(AuthError::InvalidCode);
+        }
+        let (user, step) = matched.expect("match_count == 1");
+        self.store.update_totp_step(user.id, step).await?;
+        self.totp_limiter.reset(&ip_key);
+        self.complete_primary_factor(&user, Factor::Totp, previous_session_token)
+            .await
+    }
+
+    // --- Unified Second Factor (2FA) Completion ---
+
+    /// Complete 2FA using a 6-digit TOTP code or a single-use recovery code.
+    pub async fn finish_mfa_totp(
+        &self,
+        mfa_cookie: &str,
+        raw_code: &str,
+        client_ip: &str,
+        previous_session_token: Option<&str>,
+    ) -> Result<StartedSession> {
+        let flow = self.verify_mfa_flow(mfa_cookie, Factor::Totp)?;
+        let now = self.now_unix();
+        let key = format!("totp-mfa:{}:{}", flow.user_id, client_ip);
+        if !self.totp_limiter.is_allowed(&key, now) {
+            return Err(AuthError::RateLimited);
+        }
+
+        let Some(rec) = self.store.totp_by_user(flow.user_id).await? else {
+            return Err(AuthError::Unauthenticated);
+        };
+        if rec.confirmed_at <= 0 {
+            return Err(AuthError::Unauthenticated);
+        }
+        let secret = decrypt_secret(&self.cfg.secret, &rec.secret_enc)?;
+
+        if let Some(step) = verify_totp_code(&secret, raw_code, now, rec.last_step) {
+            self.consume_mfa_nonce(&flow)?;
+            self.store.update_totp_step(flow.user_id, step).await?;
+            self.totp_limiter.reset(&key);
+            let user = self.store.user_by_id(flow.user_id).await?;
+            return self.start_session(&user, previous_session_token).await;
+        }
+
+        // Fall back to single-use recovery code.
+        let rec_hash = hash_recovery_code(raw_code);
+        if self
+            .store
+            .consume_totp_recovery(flow.user_id, &rec_hash)
+            .await?
+        {
+            self.consume_mfa_nonce(&flow)?;
+            self.totp_limiter.reset(&key);
+            let user = self.store.user_by_id(flow.user_id).await?;
+            return self.start_session(&user, previous_session_token).await;
+        }
+
+        self.totp_limiter.record_failure(&key, now);
+        Err(AuthError::InvalidCode)
+    }
+
+    /// Start Email-OTP 2FA for a pending 2FA sign-in. Returns `(email, signed_mfa_email_cookie)`.
+    pub async fn start_mfa_email(
+        &self,
+        mfa_cookie: &str,
+        client_ip: &str,
+    ) -> Result<(String, String)> {
+        let flow = self.verify_mfa_flow(mfa_cookie, Factor::EmailOtp)?;
+        let user = self.store.user_by_id(flow.user_id).await?;
+        if user.email.is_empty() {
+            return Err(AuthError::Forbidden("no email address on account".into()));
+        }
+        let now = self.now_unix();
+        if !self.codes.allow_request(&user.email, client_ip, now) {
+            return Err(AuthError::RateLimited);
+        }
+        let ef = MfaEmailFlow {
+            flow_id: random_token(16),
+            user_id: user.id,
+            mfa_nonce: flow.nonce,
+        };
+        let code = six_digits();
+        self.codes
+            .add(&ef.flow_id, &code, now, self.cfg.email_code_ttl);
+        self.mailer
+            .send_code(EmailCode {
+                to: user.email.clone(),
+                code,
+                ttl: self.cfg.email_code_ttl,
+            })
+            .await?;
+        let signed = self
+            .signer
+            .sign("mfa-email", &ef, now, self.cfg.email_code_ttl);
+        Ok((user.email, signed))
+    }
+
+    /// Finish Email-OTP 2FA and establish the full session.
+    pub async fn finish_mfa_email(
+        &self,
+        mfa_cookie: &str,
+        mfa_email_cookie: &str,
+        raw_code: &str,
+        previous_session_token: Option<&str>,
+    ) -> Result<StartedSession> {
+        let flow = self.verify_mfa_flow(mfa_cookie, Factor::EmailOtp)?;
+        let now = self.now_unix();
+        let ef: MfaEmailFlow = self
+            .signer
+            .verify("mfa-email", mfa_email_cookie, now)
+            .map_err(|_| AuthError::CodeExpired)?;
+        if ef.user_id != flow.user_id || ef.mfa_nonce != flow.nonce {
+            return Err(AuthError::Unauthenticated);
+        }
+        let code: String = raw_code.split_whitespace().collect();
+        match self.codes.check(&ef.flow_id, &code, now) {
+            CodeCheck::Wrong => return Err(AuthError::InvalidCode),
+            CodeCheck::Expired => return Err(AuthError::CodeExpired),
+            CodeCheck::Ok => {}
+        }
+        self.consume_mfa_nonce(&flow)?;
+        let user = self.store.mark_email_verified(flow.user_id, now).await?;
         self.start_session(&user, previous_session_token).await
     }
+
+    /// Begin Passkey 2FA ceremony for the user identified by `mfa_cookie`.
+    pub async fn begin_mfa_passkey(
+        &self,
+        mfa_cookie: &str,
+    ) -> Result<(RequestChallengeResponse, String)> {
+        let flow = self.verify_mfa_flow(mfa_cookie, Factor::Passkey)?;
+        let engine = self.passkey_engine()?;
+        let now = self.now_unix();
+        let passkeys = self.load_user_passkeys(flow.user_id).await?;
+        let (rcr, cookie) = engine.begin_step_up(flow.user_id, &passkeys, now)?;
+        let signed = self
+            .signer
+            .sign("mfa-passkey", &cookie, now, self.cfg.passkey_ceremony_ttl);
+        Ok((rcr, signed))
+    }
+
+    /// Finish Passkey 2FA ceremony and establish the full session.
+    pub async fn finish_mfa_passkey(
+        &self,
+        mfa_cookie: &str,
+        ceremony_cookie: &str,
+        credential: &PublicKeyCredential,
+        previous_session_token: Option<&str>,
+    ) -> Result<StartedSession> {
+        let flow = self.verify_mfa_flow(mfa_cookie, Factor::Passkey)?;
+        let engine = self.passkey_engine()?;
+        let now = self.now_unix();
+        let cookie: CeremonyCookie = self
+            .signer
+            .verify("mfa-passkey", ceremony_cookie, now)
+            .map_err(|_| AuthError::WebAuthn("passkey 2FA ceremony expired".into()))?;
+        let mut passkeys = self.load_user_passkeys(flow.user_id).await?;
+        let (cred_id, updated_json) =
+            engine.finish_step_up(&cookie, flow.user_id, credential, &mut passkeys, now)?;
+        self.consume_mfa_nonce(&flow)?;
+        self.store
+            .update_passkey(&cred_id, &updated_json, now)
+            .await?;
+        let user = self.store.user_by_id(flow.user_id).await?;
+        self.start_session(&user, previous_session_token).await
+    }
+
+    // --- Account Password & TOTP Management ---
+
+    /// Set or change the signed-in user's password and rotate the session.
+    /// When `user.has_password` is true, `current_password` must match.
+    pub async fn set_password(
+        &self,
+        sess: &Session,
+        user: &User,
+        current_password: Option<&str>,
+        new_password: &str,
+    ) -> Result<(String, Session)> {
+        if !self.cfg.password_enabled() {
+            return Err(AuthError::NotFound);
+        }
+        validate_password(new_password, self.cfg.min_password_len)?;
+        if let Some(existing_hash) = self.store.user_password_hash(user.id).await? {
+            let supplied = current_password.unwrap_or_default();
+            if !verify_password(supplied, &existing_hash) {
+                return Err(AuthError::Forbidden("current password is incorrect".into()));
+            }
+        }
+        let hash = hash_password(new_password)?;
+        self.store.set_user_password(user.id, &hash).await?;
+        let now = self.now_unix();
+        self.rotate_session_inner(sess, now).await
+    }
+
+    /// Generate a fresh TOTP secret for `user`, persist it encrypted as pending,
+    /// and return `{ secret, otpauth_url }`.
+    pub async fn begin_totp_setup(&self, user: &User) -> Result<TotpSetup> {
+        if !self.cfg.totp_enabled() {
+            return Err(AuthError::NotFound);
+        }
+        let secret = generate_secret();
+        let enc = encrypt_secret(&self.cfg.secret, &secret)?;
+        self.store.set_totp_pending(user.id, &enc).await?;
+        Ok(TotpSetup {
+            secret: base32_encode(&secret),
+            otpauth_url: otpauth_uri(self.cfg.totp_issuer(), user.account_label(), &secret),
+        })
+    }
+
+    /// Confirm a pending TOTP enrollment by verifying the first 6-digit code,
+    /// generating single-use recovery codes, and rotating the session.
+    pub async fn confirm_totp_setup(
+        &self,
+        sess: &Session,
+        user: &User,
+        raw_code: &str,
+    ) -> Result<TotpConfirmResult> {
+        if !self.cfg.totp_enabled() {
+            return Err(AuthError::NotFound);
+        }
+        let Some(rec) = self.store.totp_by_user(user.id).await? else {
+            return Err(AuthError::InvalidInput("no pending TOTP setup".into()));
+        };
+        if rec.confirmed_at > 0 {
+            return Err(AuthError::Conflict);
+        }
+        let secret = decrypt_secret(&self.cfg.secret, &rec.secret_enc)?;
+        let now = self.now_unix();
+        let Some(step) = verify_totp_code(&secret, raw_code, now, 0) else {
+            return Err(AuthError::InvalidCode);
+        };
+        let (recovery_codes, hashes) = generate_recovery_codes(TOTP_RECOVERY_CODE_COUNT);
+        self.store.confirm_totp(user.id, now, step, &hashes).await?;
+        let (cookie_token, session) = self.rotate_session_inner(sess, now).await?;
+        Ok(TotpConfirmResult {
+            recovery_codes,
+            cookie_token,
+            session,
+        })
+    }
+
+    /// Disable and delete `user`'s TOTP enrollment and recovery codes.
+    pub async fn disable_totp(&self, user: &User) -> Result<()> {
+        self.store.delete_totp(user.id).await
+    }
+
+    // --- Sessions & DBSC ---
 
     /// Establish a fresh short-lived session for `user`, revoking any prior session
     /// and emitting a `Secure-Session-Registration` header value.
@@ -212,7 +951,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if user.disabled {
             return Err(AuthError::Forbidden("account is disabled".into()));
         }
-        if !(self.allow_email)(&user.email) {
+        if !self.email_policy_allows(user) {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
         let now = self.now_unix();
@@ -258,7 +997,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                     AuthError::NotFound => AuthError::Unauthenticated,
                     other => other,
                 })?;
-        if user.disabled || !(self.allow_email)(&user.email) {
+        if user.disabled || !self.email_policy_allows(&user) {
             return Err(AuthError::Unauthenticated);
         }
         let idle_secs = self.cfg.session_idle_ttl.as_secs() as i64;
@@ -343,11 +1082,6 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     }
 
     /// Handle `POST /auth/dbsc/refresh`.
-    /// - Missing `Secure-Session-Response` -> issues single-use challenge (`403` + `Secure-Session-Challenge`).
-    /// - Valid signature with stale/expired cached challenge -> rejects without issuing a cookie
-    ///   and issues a fresh `403` + `Secure-Session-Challenge` (revoking if repeated > 3 times).
-    /// - Valid `Secure-Session-Response` -> rotates short-lived cookie and returns `200 OK` + instructions.
-    /// - Invalid cryptographic proof -> immediately revokes session and deletes its public key (`401`).
     pub async fn dbsc_refresh(
         &self,
         raw_dbsc_id: &str,
@@ -369,7 +1103,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 });
             }
         };
-        if user.disabled || !(self.allow_email)(&user.email) {
+        if user.disabled || !self.email_policy_allows(&user) {
             let _ = self.revoke_session(&sess).await;
             return Ok(DbscRefreshOutcome::Terminated {
                 instructions: DbscInstructions::terminate(),
@@ -454,6 +1188,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     /// Begin a discoverable passkey login ceremony. Returns `(options, signed_ceremony_cookie)`.
     pub fn begin_passkey_login(&self) -> Result<(RequestChallengeResponse, String)> {
+        if !self.cfg.allows_primary(Factor::Passkey) {
+            return Err(AuthError::NotFound);
+        }
         let engine = self.passkey_engine()?;
         let now = self.now_unix();
         let (rcr, cookie) = engine.begin_login(now)?;
@@ -463,13 +1200,17 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         Ok((rcr, signed))
     }
 
-    /// Finish discoverable passkey login, verifying UV and signature counter, and start a session.
-    pub async fn finish_passkey_login(
+    /// Finish discoverable passkey login, returning either a started session or
+    /// a pending-2FA challenge when `second_factors` apply.
+    pub async fn finish_passkey_login_outcome(
         &self,
         ceremony_cookie: &str,
         credential: &PublicKeyCredential,
         previous_session_token: Option<&str>,
-    ) -> Result<StartedSession> {
+    ) -> Result<LoginOutcome> {
+        if !self.cfg.allows_primary(Factor::Passkey) {
+            return Err(AuthError::NotFound);
+        }
         let engine = self.passkey_engine()?;
         let now = self.now_unix();
         let cookie: CeremonyCookie = self
@@ -488,7 +1229,28 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         self.store
             .update_passkey(&cred_id, &updated_json, now)
             .await?;
-        self.start_session(&user, previous_session_token).await
+        self.complete_primary_factor(&user, Factor::Passkey, previous_session_token)
+            .await
+    }
+
+    /// Finish discoverable passkey login, verifying UV and signature counter, and start a session.
+    /// Returns `Err(AuthError::Forbidden)` if 2FA is required; use
+    /// [`Self::finish_passkey_login_outcome`] for 2FA-enabled flows.
+    pub async fn finish_passkey_login(
+        &self,
+        ceremony_cookie: &str,
+        credential: &PublicKeyCredential,
+        previous_session_token: Option<&str>,
+    ) -> Result<StartedSession> {
+        match self
+            .finish_passkey_login_outcome(ceremony_cookie, credential, previous_session_token)
+            .await?
+        {
+            LoginOutcome::Authenticated(s) => Ok(*s),
+            LoginOutcome::MfaRequired { .. } => {
+                Err(AuthError::Forbidden("second factor required".into()))
+            }
+        }
     }
 
     /// Begin passkey registration for the signed-in user.
@@ -499,8 +1261,13 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let engine = self.passkey_engine()?;
         let now = self.now_unix();
         let existing = self.load_user_passkeys(user.id).await?;
-        let (ccr, cookie) =
-            engine.begin_register(user.id, user.webauthn_id, &user.email, &existing, now)?;
+        let (ccr, cookie) = engine.begin_register(
+            user.id,
+            user.webauthn_id,
+            user.account_label(),
+            &existing,
+            now,
+        )?;
         let signed = self.signer.sign(
             "passkey-register",
             &cookie,
@@ -540,6 +1307,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     /// Begin a user-verified passkey step-up ceremony for the signed-in user.
     pub async fn begin_step_up(&self, user: &User) -> Result<(RequestChallengeResponse, String)> {
+        if !self.cfg.allows_step_up(Factor::Passkey) {
+            return Err(AuthError::NotFound);
+        }
         let engine = self.passkey_engine()?;
         let now = self.now_unix();
         let passkeys = self.load_user_passkeys(user.id).await?;
@@ -562,6 +1332,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         ceremony_cookie: &str,
         credential: &PublicKeyCredential,
     ) -> Result<StepUpResult> {
+        if !self.cfg.allows_step_up(Factor::Passkey) {
+            return Err(AuthError::NotFound);
+        }
         let engine = self.passkey_engine()?;
         let now = self.now_unix();
         let cookie: CeremonyCookie = self
@@ -583,19 +1356,73 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         })
     }
 
-    /// Verify and consume a single-use passkey step-up token when passkeys are enabled
-    /// and the user has at least one passkey registered.
+    /// Complete step-up verification using a 6-digit TOTP code (when `Factor::Totp`
+    /// is enabled in `cfg.step_up_factors`), rotating the session and issuing a
+    /// single-use `X-Step-Up-Token`.
+    pub async fn step_up_totp(
+        &self,
+        sess: &Session,
+        user: &User,
+        raw_code: &str,
+    ) -> Result<StepUpResult> {
+        if !self.cfg.allows_step_up(Factor::Totp) {
+            return Err(AuthError::NotFound);
+        }
+        let now = self.now_unix();
+        let key = format!("totp-stepup:{}", user.id);
+        if !self.totp_limiter.is_allowed(&key, now) {
+            return Err(AuthError::RateLimited);
+        }
+        let Some(rec) = self.store.totp_by_user(user.id).await? else {
+            return Err(AuthError::Forbidden(
+                "TOTP is not enabled on this account".into(),
+            ));
+        };
+        if rec.confirmed_at <= 0 {
+            return Err(AuthError::Forbidden(
+                "TOTP is not enabled on this account".into(),
+            ));
+        }
+        let secret = decrypt_secret(&self.cfg.secret, &rec.secret_enc)?;
+        let Some(step) = verify_totp_code(&secret, raw_code, now, rec.last_step) else {
+            self.totp_limiter.record_failure(&key, now);
+            return Err(AuthError::InvalidCode);
+        };
+        self.store.update_totp_step(user.id, step).await?;
+        self.totp_limiter.reset(&key);
+        let (cookie_token, rotated) = self.rotate_session_inner(sess, now).await?;
+        let step_up_token = self.step_up.issue(&rotated.id, user.id, now);
+        Ok(StepUpResult {
+            step_up_token,
+            cookie_token,
+            session: rotated,
+        })
+    }
+
+    /// Return the step-up factors currently enrolled for `user` and permitted by config.
+    pub async fn available_step_up_factors(&self, user: &User) -> Result<Vec<Factor>> {
+        let mut out = Vec::new();
+        if self.cfg.allows_step_up(Factor::Passkey)
+            && !self.store.passkeys_by_user(user.id).await?.is_empty()
+        {
+            out.push(Factor::Passkey);
+        }
+        if self.cfg.allows_step_up(Factor::Totp) && user.totp_enabled {
+            out.push(Factor::Totp);
+        }
+        Ok(out)
+    }
+
+    /// Verify and consume a single-use step-up token when the user has at least one
+    /// enrolled factor permitted by `cfg.step_up_factors`.
     pub async fn verify_step_up(
         &self,
         sess: &Session,
         user: &User,
         token: Option<&str>,
     ) -> Result<()> {
-        if self.passkeys.is_none() {
-            return Ok(());
-        }
-        let keys = self.store.passkeys_by_user(user.id).await?;
-        if keys.is_empty() {
+        let methods = self.available_step_up_factors(user).await?;
+        if methods.is_empty() {
             return Ok(());
         }
         let now = self.now_unix();

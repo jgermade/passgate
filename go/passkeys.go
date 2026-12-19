@@ -20,8 +20,8 @@ type passkeyUser struct {
 }
 
 func (p *passkeyUser) WebAuthnID() []byte                         { return p.user.WebAuthnID }
-func (p *passkeyUser) WebAuthnName() string                       { return p.user.Email }
-func (p *passkeyUser) WebAuthnDisplayName() string                { return p.user.Email }
+func (p *passkeyUser) WebAuthnName() string                       { return p.user.AccountLabel() }
+func (p *passkeyUser) WebAuthnDisplayName() string                { return p.user.AccountLabel() }
 func (p *passkeyUser) WebAuthnCredentials() []webauthn.Credential { return p.creds }
 
 type passkeyCeremony struct {

@@ -1,12 +1,46 @@
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{AuthError, Result};
+use crate::password::MAX_PASSWORD_LEN;
 
 /// Minimum allowed short-lived session cookie lifetime (5 minutes).
 pub const MIN_SESSION_COOKIE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Maximum allowed short-lived session cookie lifetime (10 minutes).
 pub const MAX_SESSION_COOKIE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Minimum configurable password length floor.
+pub const MIN_ALLOWED_PASSWORD_LEN: usize = 8;
+
+/// Authentication factor that an integration may enable as primary login,
+/// second factor (2FA), or step-up verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Factor {
+    /// 6-digit OTP sent to the user's email address.
+    EmailOtp,
+    /// Email and/or username + Argon2id password.
+    Password,
+    /// RFC 6238 6-digit Time-based OTP (authenticator app).
+    /// May be used standalone without email/username as a primary factor,
+    /// as a second factor (2FA), or for step-up.
+    Totp,
+    /// WebAuthn resident passkey (`UserVerificationPolicy::Required`).
+    Passkey,
+}
+
+impl Factor {
+    /// Canonical wire name used in JSON responses and HTTP payloads.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Factor::EmailOtp => "email_otp",
+            Factor::Password => "password",
+            Factor::Totp => "totp",
+            Factor::Passkey => "passkey",
+        }
+    }
+}
 
 /// Configuration for [`crate::PassGate`].
 #[derive(Debug, Clone)]
@@ -17,7 +51,8 @@ pub struct AuthConfig {
     pub rp_name: String,
     /// Optional explicit WebAuthn RP ID; defaults to `public_url.host_str()`.
     pub rp_id: Option<String>,
-    /// Secret key (at least 32 bytes) used to sign short-lived flow cookies (HMAC-SHA256).
+    /// Secret key (at least 32 bytes) used to sign short-lived flow cookies (HMAC-SHA256)
+    /// and derive the AES-256-GCM key for encrypting TOTP secrets at rest.
     pub secret: Vec<u8>,
     /// Base cookie name (default `"passgate"`). Over HTTPS, `__Host-` is prepended automatically.
     pub cookie_base_name: String,
@@ -31,12 +66,41 @@ pub struct AuthConfig {
     pub email_code_ttl: Duration,
     /// Single-use DBSC challenge TTL (default `2m`).
     pub dbsc_challenge_ttl: Duration,
-    /// Single-use passkey step-up token TTL (default `2m`).
+    /// Single-use step-up token TTL (default `2m`).
     pub step_up_ttl: Duration,
     /// WebAuthn ceremony TTL (default `5m`).
     pub passkey_ceremony_ttl: Duration,
-    /// Enable WebAuthn passkeys (default `true`).
+    /// Pending 2FA flow cookie TTL (default `5m`).
+    pub mfa_flow_ttl: Duration,
+    /// Enable WebAuthn passkeys engine (default `true`). Setting this to `false`
+    /// disables [`Factor::Passkey`] everywhere even if listed in factor lists.
     pub passkeys_enabled: bool,
+    /// Allowed primary login factors (default `[Factor::EmailOtp, Factor::Passkey]`).
+    pub primary_factors: Vec<Factor>,
+    /// Allowed second factors (2FA) after a primary factor succeeds (default `[]`).
+    /// The factor already used in step 1 is automatically excluded.
+    pub second_factors: Vec<Factor>,
+    /// When `true` and `second_factors` is non-empty, 2FA is mandatory: a user with
+    /// no eligible second factor enrolled cannot complete login.
+    /// When `false` (default), 2FA is prompted whenever the user has at least one
+    /// eligible second factor enrolled (e.g. optional `passkey?` / `TOTP?`).
+    pub require_second_factor: bool,
+    /// Factors accepted for sensitive-action step-up verification (default `[Factor::Passkey]`).
+    /// Supported values: [`Factor::Passkey`] and [`Factor::Totp`].
+    pub step_up_factors: Vec<Factor>,
+    /// Allow identifying users by email address (default `true`).
+    pub allow_email_identifier: bool,
+    /// Allow identifying users by unique username (default `false`).
+    pub allow_username_identifier: bool,
+    /// Allow public self-registration via `POST /api/register/password` (default `false`).
+    pub allow_password_signup: bool,
+    /// Require verifying email ownership via sent OTP when signing up with an email + password
+    /// (default `true`).
+    pub require_email_verification: bool,
+    /// Minimum password length in Unicode characters (`8..=128`; default `12`).
+    pub min_password_len: usize,
+    /// Optional issuer label embedded in `otpauth://` TOTP URIs (defaults to `rp_name`).
+    pub totp_issuer: Option<String>,
     /// Whether DBSC scope sets `include_site: true` (default `false` — host-only origin scope).
     pub dbsc_include_site: bool,
     /// Optional host patterns allowed to initiate cross-origin DBSC refreshes
@@ -55,6 +119,8 @@ pub struct CookieNames {
     pub email_login: String,
     pub passkey: String,
     pub step_up: String,
+    pub mfa: String,
+    pub email_verify: String,
 }
 
 impl AuthConfig {
@@ -75,7 +141,18 @@ impl AuthConfig {
             dbsc_challenge_ttl: Duration::from_secs(2 * 60),
             step_up_ttl: Duration::from_secs(2 * 60),
             passkey_ceremony_ttl: Duration::from_secs(5 * 60),
+            mfa_flow_ttl: Duration::from_secs(5 * 60),
             passkeys_enabled: true,
+            primary_factors: vec![Factor::EmailOtp, Factor::Passkey],
+            second_factors: Vec::new(),
+            require_second_factor: false,
+            step_up_factors: vec![Factor::Passkey],
+            allow_email_identifier: true,
+            allow_username_identifier: false,
+            allow_password_signup: false,
+            require_email_verification: true,
+            min_password_len: 12,
+            totp_issuer: None,
             dbsc_include_site: false,
             dbsc_allowed_refresh_initiators: Vec::new(),
             dbsc_register_path: "/auth/dbsc/register".to_string(),
@@ -136,12 +213,87 @@ impl AuthConfig {
                 "email_code_ttl must be between 1m and 1h".into(),
             ));
         }
-        if self.dbsc_challenge_ttl.is_zero() || self.step_up_ttl.is_zero() {
+        if self.dbsc_challenge_ttl.is_zero()
+            || self.step_up_ttl.is_zero()
+            || self.mfa_flow_ttl.is_zero()
+        {
             return Err(AuthError::InvalidConfig(
-                "dbsc_challenge_ttl and step_up_ttl must be positive".into(),
+                "dbsc_challenge_ttl, step_up_ttl, and mfa_flow_ttl must be positive".into(),
             ));
         }
+        if self.primary_factors.is_empty() {
+            return Err(AuthError::InvalidConfig(
+                "primary_factors must contain at least one factor".into(),
+            ));
+        }
+        if !self.allow_email_identifier && !self.allow_username_identifier {
+            return Err(AuthError::InvalidConfig(
+                "at least one of allow_email_identifier or allow_username_identifier must be true"
+                    .into(),
+            ));
+        }
+        if self.min_password_len < MIN_ALLOWED_PASSWORD_LEN
+            || self.min_password_len > MAX_PASSWORD_LEN
+        {
+            return Err(AuthError::InvalidConfig(format!(
+                "min_password_len must be between {MIN_ALLOWED_PASSWORD_LEN} and {MAX_PASSWORD_LEN}"
+            )));
+        }
+        for f in &self.step_up_factors {
+            if !matches!(f, Factor::Passkey | Factor::Totp) {
+                return Err(AuthError::InvalidConfig(format!(
+                    "unsupported step_up factor: {}",
+                    f.as_str()
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// True when `factor` is enabled as a primary login method.
+    pub fn allows_primary(&self, factor: Factor) -> bool {
+        if factor == Factor::Passkey && !self.passkeys_enabled {
+            return false;
+        }
+        self.primary_factors.contains(&factor)
+    }
+
+    /// True when `factor` is enabled as a second factor (2FA).
+    pub fn allows_second(&self, factor: Factor) -> bool {
+        if factor == Factor::Passkey && !self.passkeys_enabled {
+            return false;
+        }
+        self.second_factors.contains(&factor)
+    }
+
+    /// True when `factor` is enabled for sensitive-action step-up.
+    pub fn allows_step_up(&self, factor: Factor) -> bool {
+        if factor == Factor::Passkey && !self.passkeys_enabled {
+            return false;
+        }
+        self.step_up_factors.contains(&factor)
+    }
+
+    /// True when `Factor::Totp` is enabled in any role (primary, 2FA, or step-up).
+    pub fn totp_enabled(&self) -> bool {
+        self.primary_factors.contains(&Factor::Totp)
+            || self.second_factors.contains(&Factor::Totp)
+            || self.step_up_factors.contains(&Factor::Totp)
+    }
+
+    /// True when `Factor::Password` is enabled in any role.
+    pub fn password_enabled(&self) -> bool {
+        self.primary_factors.contains(&Factor::Password)
+            || self.second_factors.contains(&Factor::Password)
+            || self.allow_password_signup
+    }
+
+    /// Effective TOTP issuer label (`totp_issuer` or `rp_name`).
+    pub fn totp_issuer(&self) -> &str {
+        self.totp_issuer
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.rp_name)
     }
 
     /// True when `public_url` uses `https://` (enables `Secure` and `__Host-` cookie prefix).
@@ -182,6 +334,8 @@ impl AuthConfig {
             email_login: format!("{prefix}{base}-email"),
             passkey: format!("{prefix}{base}-passkey"),
             step_up: format!("{prefix}{base}-stepup"),
+            mfa: format!("{prefix}{base}-2fa"),
+            email_verify: format!("{prefix}{base}-verify"),
         }
     }
 }

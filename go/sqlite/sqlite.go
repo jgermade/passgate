@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -61,6 +62,32 @@ var migrations = []string{
 	`ALTER TABLE sessions ADD COLUMN prev_token_hash BLOB;
 	ALTER TABLE sessions ADD COLUMN prev_token_expires_at INTEGER NOT NULL DEFAULT 0;
 	CREATE INDEX sessions_prev_token ON sessions(prev_token_hash) WHERE prev_token_hash IS NOT NULL;`,
+	`CREATE TABLE users_v3 (
+		id                INTEGER PRIMARY KEY,
+		email             TEXT NOT NULL DEFAULT '',
+		username          TEXT NOT NULL DEFAULT '',
+		webauthn_id       BLOB NOT NULL UNIQUE,
+		disabled          INTEGER NOT NULL DEFAULT 0,
+		created_at        INTEGER NOT NULL,
+		last_login_at     INTEGER NOT NULL DEFAULT 0,
+		email_verified_at INTEGER NOT NULL DEFAULT 0,
+		password_hash     TEXT NOT NULL DEFAULT ''
+	);
+	INSERT INTO users_v3 (id, email, username, webauthn_id, disabled, created_at, last_login_at, email_verified_at, password_hash)
+		SELECT id, email, '', webauthn_id, disabled, created_at, last_login_at,
+		       CASE WHEN email != '' THEN created_at ELSE 0 END, ''
+		FROM users;
+	DROP TABLE users;
+	ALTER TABLE users_v3 RENAME TO users;
+	CREATE UNIQUE INDEX users_email ON users(email) WHERE email != '';
+	CREATE UNIQUE INDEX users_username ON users(username) WHERE username != '';
+	CREATE TABLE user_totp (
+		user_id         INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+		secret_enc      BLOB NOT NULL,
+		confirmed_at    INTEGER NOT NULL DEFAULT 0,
+		last_step       INTEGER NOT NULL DEFAULT 0,
+		recovery_hashes TEXT NOT NULL DEFAULT '[]'
+	);`,
 }
 
 // Open opens (creating if needed) a SQLite database at path and runs migrations.
@@ -103,12 +130,25 @@ func openDSN(dsn string) (*Store, error) {
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) migrate(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
 	var version int
-	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return fmt.Errorf("read schema version: %w", err)
 	}
+	if version >= len(migrations) {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return err
+	}
+	defer func() { _, _ = conn.ExecContext(ctx, `PRAGMA foreign_keys = ON`) }()
 	for i := version; i < len(migrations); i++ {
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -163,21 +203,45 @@ func newWebAuthnID() []byte {
 
 type scanner interface{ Scan(dest ...any) error }
 
+const userSelectCols = `
+	u.id, u.email, u.username, u.webauthn_id, u.disabled, u.created_at, u.last_login_at,
+	u.email_verified_at, (u.password_hash != ''), COALESCE(t.confirmed_at > 0, 0) `
+
+const userFrom = `
+	FROM users u
+	LEFT JOIN user_totp t ON t.user_id = u.id `
+
 func scanUser(row scanner) (*passgate.User, error) {
 	var u passgate.User
 	var created, lastLogin int64
-	if err := row.Scan(&u.ID, &u.Email, &u.WebAuthnID, &u.Disabled, &created, &lastLogin); err != nil {
+	if err := row.Scan(
+		&u.ID, &u.Email, &u.Username, &u.WebAuthnID, &u.Disabled,
+		&created, &lastLogin, &u.EmailVerifiedAt, &u.HasPassword, &u.TOTPEnabled,
+	); err != nil {
 		return nil, mapNotFound(err)
 	}
 	u.CreatedAt, u.LastLoginAt = fromUnix(created), fromUnix(lastLogin)
 	return &u, nil
 }
 
+func scanTOTP(row scanner) (*passgate.TOTPRecord, error) {
+	var rec passgate.TOTPRecord
+	var recJSON string
+	if err := row.Scan(&rec.UserID, &rec.SecretEnc, &rec.ConfirmedAt, &rec.LastStep, &recJSON); err != nil {
+		return nil, mapNotFound(err)
+	}
+	_ = json.Unmarshal([]byte(recJSON), &rec.RecoveryHashes)
+	return &rec, nil
+}
+
 const sessionUserSelect = `
 	SELECT s.id, s.user_id, s.csrf_token, s.created_at, s.expires_at,
 	       s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg,
-	       u.id, u.email, u.webauthn_id, u.disabled, u.created_at, u.last_login_at
-	FROM sessions s JOIN users u ON u.id = s.user_id `
+	       u.id, u.email, u.username, u.webauthn_id, u.disabled, u.created_at, u.last_login_at,
+	       u.email_verified_at, (u.password_hash != ''), COALESCE(t.confirmed_at > 0, 0)
+	FROM sessions s
+	JOIN users u ON u.id = s.user_id
+	LEFT JOIN user_totp t ON t.user_id = u.id `
 
 func scanSessionUser(row scanner) (*passgate.Session, *passgate.User, error) {
 	var sess passgate.Session
@@ -187,7 +251,8 @@ func scanSessionUser(row scanner) (*passgate.Session, *passgate.User, error) {
 	if err := row.Scan(
 		&sess.ID, &sess.UserID, &sess.CSRFToken, &sCreated, &sExp,
 		&sIdle, &sAbs, &dbscID, &sess.DBSCPublicKey, &sess.DBSCAlg,
-		&u.ID, &u.Email, &u.WebAuthnID, &u.Disabled, &uCreated, &uLogin,
+		&u.ID, &u.Email, &u.Username, &u.WebAuthnID, &u.Disabled,
+		&uCreated, &uLogin, &u.EmailVerifiedAt, &u.HasPassword, &u.TOTPEnabled,
 	); err != nil {
 		return nil, nil, mapNotFound(err)
 	}
@@ -205,34 +270,113 @@ func scanSessionUser(row scanner) (*passgate.Session, *passgate.User, error) {
 func (s *Store) EnsureUser(ctx context.Context, rawEmail string, now time.Time) (*passgate.User, error) {
 	email := passgate.NormalizeEmail(rawEmail)
 	if u, err := s.UserByEmail(ctx, email); err == nil {
+		if u.EmailVerifiedAt == 0 {
+			return s.MarkEmailVerified(ctx, u.ID, now)
+		}
 		return u, nil
 	} else if !errors.Is(err, passgate.ErrNotFound) {
 		return nil, err
 	}
-	u, err := scanUser(s.db.QueryRowContext(ctx, `
-		INSERT INTO users (email, webauthn_id, created_at) VALUES (?, ?, ?)
-		RETURNING id, email, webauthn_id, disabled, created_at, last_login_at`,
-		email, newWebAuthnID(), now.Truncate(time.Second).Unix()))
+	ts := now.Truncate(time.Second).Unix()
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO users (email, webauthn_id, created_at, email_verified_at)
+		VALUES (?, ?, ?, ?)`,
+		email, newWebAuthnID(), ts, ts)
 	if isUniqueViolation(err) {
 		return s.UserByEmail(ctx, email)
 	}
-	return u, err
+	if err != nil {
+		return nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return s.UserByID(ctx, id)
+}
+
+func (s *Store) CreateUser(ctx context.Context, rawEmail, rawUsername, passwordHash string, emailVerifiedAt int64, now time.Time) (*passgate.User, error) {
+	email := passgate.NormalizeEmail(rawEmail)
+	username := passgate.NormalizeUsername(rawUsername)
+	if email == "" && username == "" {
+		return nil, passgate.ErrInvalidInput
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO users (email, username, webauthn_id, created_at, email_verified_at, password_hash)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		email, username, newWebAuthnID(), now.Truncate(time.Second).Unix(), emailVerifiedAt, passwordHash)
+	if isUniqueViolation(err) {
+		return nil, passgate.ErrConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return s.UserByID(ctx, id)
 }
 
 func (s *Store) UserByID(ctx context.Context, id int64) (*passgate.User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
-		`SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE id = ?`, id))
+		`SELECT `+userSelectCols+userFrom+` WHERE u.id = ?`, id))
 }
 
 func (s *Store) UserByEmail(ctx context.Context, rawEmail string) (*passgate.User, error) {
+	email := passgate.NormalizeEmail(rawEmail)
+	if email == "" {
+		return nil, passgate.ErrNotFound
+	}
 	return scanUser(s.db.QueryRowContext(ctx,
-		`SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE email = ?`,
-		passgate.NormalizeEmail(rawEmail)))
+		`SELECT `+userSelectCols+userFrom+` WHERE u.email = ?`, email))
+}
+
+func (s *Store) UserByUsername(ctx context.Context, rawUsername string) (*passgate.User, error) {
+	username := passgate.NormalizeUsername(rawUsername)
+	if username == "" {
+		return nil, passgate.ErrNotFound
+	}
+	return scanUser(s.db.QueryRowContext(ctx,
+		`SELECT `+userSelectCols+userFrom+` WHERE u.username = ?`, username))
 }
 
 func (s *Store) UserByWebAuthnID(ctx context.Context, webAuthnID []byte) (*passgate.User, error) {
 	return scanUser(s.db.QueryRowContext(ctx,
-		`SELECT id, email, webauthn_id, disabled, created_at, last_login_at FROM users WHERE webauthn_id = ?`, webAuthnID))
+		`SELECT `+userSelectCols+userFrom+` WHERE u.webauthn_id = ?`, webAuthnID))
+}
+
+func (s *Store) UserPasswordHash(ctx context.Context, userID int64) (string, error) {
+	var hash string
+	err := s.db.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&hash)
+	if err != nil {
+		return "", mapNotFound(err)
+	}
+	return hash, nil
+}
+
+func (s *Store) SetUserPassword(ctx context.Context, userID int64, passwordHash string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return passgate.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) MarkEmailVerified(ctx context.Context, userID int64, now time.Time) (*passgate.User, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET email_verified_at = CASE WHEN email_verified_at = 0 THEN ? ELSE email_verified_at END WHERE id = ?`,
+		now.Unix(), userID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, passgate.ErrNotFound
+	}
+	return s.UserByID(ctx, userID)
 }
 
 func (s *Store) SetUserDisabled(ctx context.Context, userID int64, disabled bool) error {
@@ -265,6 +409,148 @@ func (s *Store) DeleteUser(ctx context.Context, userID int64) error {
 		return passgate.ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) SetTOTPPending(ctx context.Context, userID int64, secretEnc []byte) error {
+	var id int64
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ?`, userID).Scan(&id); err != nil {
+		return mapNotFound(err)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO user_totp (user_id, secret_enc, confirmed_at, last_step, recovery_hashes)
+		VALUES (?, ?, 0, 0, '[]')
+		ON CONFLICT(user_id) DO UPDATE SET
+			secret_enc = excluded.secret_enc,
+			confirmed_at = 0,
+			last_step = 0,
+			recovery_hashes = '[]'`,
+		userID, secretEnc)
+	return err
+}
+
+func (s *Store) ConfirmTOTP(ctx context.Context, userID int64, confirmedAt, lastStep int64, recoveryHashes []string) error {
+	if recoveryHashes == nil {
+		recoveryHashes = []string{}
+	}
+	recJSON, err := json.Marshal(recoveryHashes)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE user_totp SET confirmed_at = ?, last_step = ?, recovery_hashes = ? WHERE user_id = ?`,
+		confirmedAt, lastStep, string(recJSON), userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return passgate.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) TOTPByUser(ctx context.Context, userID int64) (*passgate.TOTPRecord, error) {
+	var id int64
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ?`, userID).Scan(&id); err != nil {
+		return nil, mapNotFound(err)
+	}
+	rec, err := scanTOTP(s.db.QueryRowContext(ctx,
+		`SELECT user_id, secret_enc, confirmed_at, last_step, recovery_hashes FROM user_totp WHERE user_id = ?`, userID))
+	if errors.Is(err, passgate.ErrNotFound) {
+		return nil, nil
+	}
+	return rec, err
+}
+
+func (s *Store) ListConfirmedTOTPs(ctx context.Context) ([]passgate.ConfirmedTOTP, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+userSelectCols+`, t.user_id, t.secret_enc, t.confirmed_at, t.last_step, t.recovery_hashes
+		FROM user_totp t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.confirmed_at > 0 AND u.disabled = 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []passgate.ConfirmedTOTP
+	for rows.Next() {
+		var u passgate.User
+		var rec passgate.TOTPRecord
+		var created, lastLogin int64
+		var recJSON string
+		if err := rows.Scan(
+			&u.ID, &u.Email, &u.Username, &u.WebAuthnID, &u.Disabled,
+			&created, &lastLogin, &u.EmailVerifiedAt, &u.HasPassword, &u.TOTPEnabled,
+			&rec.UserID, &rec.SecretEnc, &rec.ConfirmedAt, &rec.LastStep, &recJSON,
+		); err != nil {
+			return nil, err
+		}
+		u.CreatedAt, u.LastLoginAt = fromUnix(created), fromUnix(lastLogin)
+		_ = json.Unmarshal([]byte(recJSON), &rec.RecoveryHashes)
+		out = append(out, passgate.ConfirmedTOTP{User: &u, Record: &rec})
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateTOTPStep(ctx context.Context, userID int64, lastStep int64) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE user_totp SET last_step = MAX(last_step, ?) WHERE user_id = ?`,
+		lastStep, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return passgate.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ConsumeTOTPRecovery(ctx context.Context, userID int64, codeHash string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var confirmedAt int64
+	var recJSON string
+	err = tx.QueryRowContext(ctx,
+		`SELECT confirmed_at, recovery_hashes FROM user_totp WHERE user_id = ?`, userID).
+		Scan(&confirmedAt, &recJSON)
+	if errors.Is(err, sql.ErrNoRows) || confirmedAt <= 0 {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var hashes []string
+	_ = json.Unmarshal([]byte(recJSON), &hashes)
+	kept := hashes[:0]
+	found := false
+	for _, h := range hashes {
+		if h == codeHash && !found {
+			found = true
+			continue
+		}
+		kept = append(kept, h)
+	}
+	if !found {
+		return false, nil
+	}
+	updated, err := json.Marshal(kept)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE user_totp SET recovery_hashes = ? WHERE user_id = ?`, string(updated), userID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Store) DeleteTOTP(ctx context.Context, userID int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM user_totp WHERE user_id = ?`, userID)
+	return err
 }
 
 func (s *Store) AddPasskey(ctx context.Context, userID int64, name string, credentialID, credentialJSON []byte, now time.Time) (*passgate.PasskeyRecord, error) {

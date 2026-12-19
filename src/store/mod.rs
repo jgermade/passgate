@@ -17,15 +17,84 @@ pub fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
-/// An authenticated user account identified by a verified email address.
+/// Normalize a username for lookup and storage.
+pub fn normalize_username(username: &str) -> String {
+    username.trim().to_lowercase()
+}
+
+/// Validate and normalize a username (`3..=32` chars, `[a-z0-9._-]`, no `@`,
+/// cannot start or end with `.`).
+pub fn validate_username(raw: &str) -> Option<String> {
+    let s = normalize_username(raw);
+    if s.len() < 3 || s.len() > 32 {
+        return None;
+    }
+    if s.starts_with('.') || s.ends_with('.') || s.contains("..") {
+        return None;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(s)
+}
+
+/// An authenticated user account identified by email and/or username.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct User {
     pub id: i64,
+    /// Normalized email address (may be empty for username-only accounts).
     pub email: String,
+    /// Optional unique normalized username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
     pub webauthn_id: Uuid,
     pub disabled: bool,
     pub created_at: i64,
     pub last_login_at: i64,
+    /// Unix timestamp when email ownership was verified (`0` if unverified).
+    #[serde(default)]
+    pub email_verified_at: i64,
+    /// True when the user has a password configured (hash is never serialized).
+    #[serde(default)]
+    pub has_password: bool,
+    /// True when the user has confirmed TOTP enrollment (secret is never serialized).
+    #[serde(default)]
+    pub totp_enabled: bool,
+}
+
+impl User {
+    /// Human-readable account label for WebAuthn and `otpauth://` URIs.
+    pub fn account_label(&self) -> &str {
+        if !self.email.is_empty() {
+            &self.email
+        } else if let Some(ref u) = self.username {
+            u
+        } else {
+            "user"
+        }
+    }
+
+    /// True when `email` is non-empty and its ownership has been verified.
+    pub fn email_verified(&self) -> bool {
+        !self.email.is_empty() && self.email_verified_at > 0
+    }
+}
+
+/// Persisted TOTP enrollment for a [`User`] (encrypted secret + anti-replay step + recovery hashes).
+#[derive(Debug, Clone)]
+pub struct TotpRecord {
+    pub user_id: i64,
+    /// AES-256-GCM encrypted raw TOTP secret bytes.
+    pub secret_enc: Vec<u8>,
+    /// Unix timestamp when enrollment was confirmed (`0` while pending setup).
+    pub confirmed_at: i64,
+    /// Last accepted 30-second TOTP step (`unix / 30`) to prevent replay.
+    pub last_step: i64,
+    /// SHA-256 hex digests of remaining single-use recovery codes.
+    pub recovery_hashes: Vec<String>,
 }
 
 /// A persisted WebAuthn passkey record belonging to a [`User`].
@@ -82,15 +151,27 @@ impl Session {
     }
 }
 
-/// Persistence interface for users, passkeys, and sessions.
+/// Persistence interface for users, passkeys, TOTP enrollments, and sessions.
 ///
 /// Implement this trait to plug `passgate` into PostgreSQL, MySQL, DynamoDB,
 /// or any existing application database. Built-in [`MemoryStore`] and
 /// (with feature `sqlite`) [`sqlite::SqliteStore`] are provided out of the box.
 #[async_trait]
 pub trait AuthStore: Send + Sync {
-    /// Return the account for `email`, creating it if it does not exist.
+    /// Return the account for `email`, creating it with verified email if it does not exist.
     async fn ensure_user(&self, email: &str, now_unix: i64) -> Result<User>;
+
+    /// Create a new user with optional email, optional username, optional Argon2id password hash,
+    /// and `email_verified_at` (`0` if email ownership is not yet verified).
+    /// Returns `Err(AuthError::Conflict)` if email or username is already taken.
+    async fn create_user(
+        &self,
+        email: Option<&str>,
+        username: Option<&str>,
+        password_hash: Option<&str>,
+        email_verified_at: i64,
+        now_unix: i64,
+    ) -> Result<User>;
 
     /// Look up a user by ID.
     async fn user_by_id(&self, id: i64) -> Result<User>;
@@ -98,14 +179,53 @@ pub trait AuthStore: Send + Sync {
     /// Look up a user by email address.
     async fn user_by_email(&self, email: &str) -> Result<User>;
 
+    /// Look up a user by normalized username.
+    async fn user_by_username(&self, username: &str) -> Result<User>;
+
     /// Look up a user by their WebAuthn user handle.
     async fn user_by_webauthn_id(&self, webauthn_id: Uuid) -> Result<User>;
+
+    /// Return the stored Argon2id password hash for `user_id`, if any.
+    async fn user_password_hash(&self, user_id: i64) -> Result<Option<String>>;
+
+    /// Set or replace the Argon2id password hash for `user_id`.
+    async fn set_user_password(&self, user_id: i64, password_hash: &str) -> Result<()>;
+
+    /// Mark `user_id`'s email as verified at `now_unix`.
+    async fn mark_email_verified(&self, user_id: i64, now_unix: i64) -> Result<User>;
 
     /// Disable or re-enable a user. Disabling MUST revoke all of the user's sessions and DBSC keys.
     async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()>;
 
-    /// Delete a user and cascade-delete their passkeys and sessions/DBSC keys.
+    /// Delete a user and cascade-delete their passkeys, TOTP, and sessions/DBSC keys.
     async fn delete_user(&self, user_id: i64) -> Result<()>;
+
+    /// Store or overwrite a pending (unconfirmed) encrypted TOTP secret for `user_id`.
+    async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()>;
+
+    /// Mark `user_id`'s pending TOTP enrollment as confirmed and store recovery code hashes.
+    async fn confirm_totp(
+        &self,
+        user_id: i64,
+        confirmed_at: i64,
+        last_step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<()>;
+
+    /// Fetch the TOTP record (pending or confirmed) for `user_id`.
+    async fn totp_by_user(&self, user_id: i64) -> Result<Option<TotpRecord>>;
+
+    /// List all non-disabled users with confirmed TOTP enrollments (used for TOTP-only login).
+    async fn list_confirmed_totps(&self) -> Result<Vec<(User, TotpRecord)>>;
+
+    /// Record the latest accepted 30-second TOTP step for anti-replay.
+    async fn update_totp_step(&self, user_id: i64, last_step: i64) -> Result<()>;
+
+    /// Consume a single-use recovery code hash if present; returns `true` on match.
+    async fn consume_totp_recovery(&self, user_id: i64, code_hash: &str) -> Result<bool>;
+
+    /// Remove `user_id`'s TOTP enrollment and recovery codes.
+    async fn delete_totp(&self, user_id: i64) -> Result<()>;
 
     /// Store a newly registered passkey credential.
     async fn add_passkey(
@@ -233,6 +353,8 @@ struct MemState {
     next_user_id: i64,
     next_passkey_id: i64,
     users: HashMap<i64, User>,
+    password_hashes: HashMap<i64, String>,
+    totps: HashMap<i64, TotpRecord>,
     passkeys: HashMap<i64, PasskeyRecord>,
     sessions: HashMap<String, MemSessionEntry>,
 }
@@ -248,19 +370,81 @@ impl AuthStore for MemoryStore {
     async fn ensure_user(&self, email: &str, now_unix: i64) -> Result<User> {
         let email = normalize_email(email);
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        if let Some(u) = st.users.values().find(|u| u.email == email) {
+        if let Some(u) = st
+            .users
+            .values_mut()
+            .find(|u| !u.email.is_empty() && u.email == email)
+        {
+            if u.email_verified_at == 0 {
+                u.email_verified_at = now_unix;
+            }
             return Ok(u.clone());
         }
         st.next_user_id += 1;
         let u = User {
             id: st.next_user_id,
             email,
+            username: None,
             webauthn_id: Uuid::new_v4(),
             disabled: false,
             created_at: now_unix,
             last_login_at: 0,
+            email_verified_at: now_unix,
+            has_password: false,
+            totp_enabled: false,
         };
         st.users.insert(u.id, u.clone());
+        Ok(u)
+    }
+
+    async fn create_user(
+        &self,
+        email: Option<&str>,
+        username: Option<&str>,
+        password_hash: Option<&str>,
+        email_verified_at: i64,
+        now_unix: i64,
+    ) -> Result<User> {
+        let email_norm = email.map(normalize_email).unwrap_or_default();
+        let username_norm = username.map(normalize_username).filter(|s| !s.is_empty());
+        if email_norm.is_empty() && username_norm.is_none() {
+            return Err(AuthError::InvalidInput(
+                "email or username is required".into(),
+            ));
+        }
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if !email_norm.is_empty() && st.users.values().any(|u| u.email == email_norm) {
+            return Err(AuthError::Conflict);
+        }
+        if let Some(ref uname) = username_norm
+            && st
+                .users
+                .values()
+                .any(|u| u.username.as_deref() == Some(uname.as_str()))
+        {
+            return Err(AuthError::Conflict);
+        }
+        st.next_user_id += 1;
+        let id = st.next_user_id;
+        let has_pw = password_hash.is_some_and(|h| !h.is_empty());
+        let u = User {
+            id,
+            email: email_norm,
+            username: username_norm,
+            webauthn_id: Uuid::new_v4(),
+            disabled: false,
+            created_at: now_unix,
+            last_login_at: 0,
+            email_verified_at,
+            has_password: has_pw,
+            totp_enabled: false,
+        };
+        if let Some(h) = password_hash
+            && !h.is_empty()
+        {
+            st.password_hashes.insert(id, h.to_string());
+        }
+        st.users.insert(id, u.clone());
         Ok(u)
     }
 
@@ -271,10 +455,26 @@ impl AuthStore for MemoryStore {
 
     async fn user_by_email(&self, email: &str) -> Result<User> {
         let email = normalize_email(email);
+        if email.is_empty() {
+            return Err(AuthError::NotFound);
+        }
         let st = self.inner.lock().expect("memory store lock poisoned");
         st.users
             .values()
             .find(|u| u.email == email)
+            .cloned()
+            .ok_or(AuthError::NotFound)
+    }
+
+    async fn user_by_username(&self, username: &str) -> Result<User> {
+        let username = normalize_username(username);
+        if username.is_empty() {
+            return Err(AuthError::NotFound);
+        }
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        st.users
+            .values()
+            .find(|u| u.username.as_deref() == Some(username.as_str()))
             .cloned()
             .ok_or(AuthError::NotFound)
     }
@@ -286,6 +486,36 @@ impl AuthStore for MemoryStore {
             .find(|u| u.webauthn_id == webauthn_id)
             .cloned()
             .ok_or(AuthError::NotFound)
+    }
+
+    async fn user_password_hash(&self, user_id: i64) -> Result<Option<String>> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        if !st.users.contains_key(&user_id) {
+            return Err(AuthError::NotFound);
+        }
+        Ok(st.password_hashes.get(&user_id).cloned())
+    }
+
+    async fn set_user_password(&self, user_id: i64, password_hash: &str) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
+        u.has_password = !password_hash.is_empty();
+        if password_hash.is_empty() {
+            st.password_hashes.remove(&user_id);
+        } else {
+            st.password_hashes
+                .insert(user_id, password_hash.to_string());
+        }
+        Ok(())
+    }
+
+    async fn mark_email_verified(&self, user_id: i64, now_unix: i64) -> Result<User> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
+        if u.email_verified_at == 0 {
+            u.email_verified_at = now_unix;
+        }
+        Ok(u.clone())
     }
 
     async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
@@ -303,8 +533,101 @@ impl AuthStore for MemoryStore {
         if st.users.remove(&user_id).is_none() {
             return Err(AuthError::NotFound);
         }
+        st.password_hashes.remove(&user_id);
+        st.totps.remove(&user_id);
         st.passkeys.retain(|_, p| p.user_id != user_id);
         st.sessions.retain(|_, e| e.session.user_id != user_id);
+        Ok(())
+    }
+
+    async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
+        u.totp_enabled = false;
+        st.totps.insert(
+            user_id,
+            TotpRecord {
+                user_id,
+                secret_enc: secret_enc.to_vec(),
+                confirmed_at: 0,
+                last_step: 0,
+                recovery_hashes: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn confirm_totp(
+        &self,
+        user_id: i64,
+        confirmed_at: i64,
+        last_step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if !st.users.contains_key(&user_id) {
+            return Err(AuthError::NotFound);
+        }
+        let rec = st.totps.get_mut(&user_id).ok_or(AuthError::NotFound)?;
+        rec.confirmed_at = confirmed_at;
+        rec.last_step = last_step;
+        rec.recovery_hashes = recovery_hashes.to_vec();
+        if let Some(u) = st.users.get_mut(&user_id) {
+            u.totp_enabled = true;
+        }
+        Ok(())
+    }
+
+    async fn totp_by_user(&self, user_id: i64) -> Result<Option<TotpRecord>> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        if !st.users.contains_key(&user_id) {
+            return Err(AuthError::NotFound);
+        }
+        Ok(st.totps.get(&user_id).cloned())
+    }
+
+    async fn list_confirmed_totps(&self) -> Result<Vec<(User, TotpRecord)>> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        let mut out = Vec::new();
+        for (uid, rec) in &st.totps {
+            if rec.confirmed_at > 0
+                && let Some(u) = st.users.get(uid)
+                && !u.disabled
+            {
+                out.push((u.clone(), rec.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn update_totp_step(&self, user_id: i64, last_step: i64) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        let rec = st.totps.get_mut(&user_id).ok_or(AuthError::NotFound)?;
+        if last_step > rec.last_step {
+            rec.last_step = last_step;
+        }
+        Ok(())
+    }
+
+    async fn consume_totp_recovery(&self, user_id: i64, code_hash: &str) -> Result<bool> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        let Some(rec) = st.totps.get_mut(&user_id) else {
+            return Ok(false);
+        };
+        if rec.confirmed_at <= 0 {
+            return Ok(false);
+        }
+        let before = rec.recovery_hashes.len();
+        rec.recovery_hashes.retain(|h| h != code_hash);
+        Ok(rec.recovery_hashes.len() < before)
+    }
+
+    async fn delete_totp(&self, user_id: i64) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if let Some(u) = st.users.get_mut(&user_id) {
+            u.totp_enabled = false;
+        }
+        st.totps.remove(&user_id);
         Ok(())
     }
 
