@@ -2,12 +2,14 @@ package sqlite_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
 
 	passgate "github.com/jgermade/passgate/go"
 	"github.com/jgermade/passgate/go/sqlite"
+	_ "modernc.org/sqlite"
 )
 
 func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
@@ -25,7 +27,7 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 	}
 
 	// Unbound session extends on activity and expires on inactivity.
-	tok, sess, err := st.CreateSession(ctx, u.ID, now, 10*time.Minute, time.Hour, 12*time.Hour)
+	tok, sess, err := st.CreateSession(ctx, u.ID, now, 10*time.Minute, time.Hour, 12*time.Hour, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,12 +37,12 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 		t.Fatalf("ExtendUnboundSession = %v, %v, %v", newExp, updated, err)
 	}
 	now = now.Add(11 * time.Minute)
-	if _, _, err := st.SessionByToken(ctx, tok, now); !errors.Is(err, passgate.ErrNotFound) {
+	if _, err := st.SessionByToken(ctx, tok, now); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("idle unbound session survived: %v", err)
 	}
 
 	// DBSC bind + 30s grace window + proactive refresh + privilege rotation + disable cascade.
-	tok2, sess2, err := st.CreateSession(ctx, u.ID, now, 10*time.Minute, time.Hour, 12*time.Hour)
+	tok2, sess2, err := st.CreateSession(ctx, u.ID, now, 10*time.Minute, time.Hour, 12*time.Hour, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,11 +51,11 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 	if err != nil || !bound.DeviceBound() {
 		t.Fatalf("BindSessionDBSC = %+v, %v", bound, err)
 	}
-	if prev, _, err := st.SessionByToken(ctx, tok2, now); err != nil || !prev.PrevTokenUsed {
+	if prev, err := st.SessionByToken(ctx, tok2, now); err != nil || !prev.PrevTokenUsed {
 		t.Fatalf("pre-bind grace failed: %+v, %v", prev, err)
 	}
 	now = now.Add(31 * time.Second)
-	if _, _, err := st.SessionByToken(ctx, tok2, now); !errors.Is(err, passgate.ErrNotFound) {
+	if _, err := st.SessionByToken(ctx, tok2, now); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("pre-bind token survived grace window: %v", err)
 	}
 	if _, updated, err := st.ExtendUnboundSession(ctx, bound.ID, now, 10*time.Minute, time.Hour); err != nil || updated {
@@ -64,7 +66,7 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 	if err != nil || rotated.ID == bound.ID || rotated.DBSCID != bound.DBSCID {
 		t.Fatalf("RotateSession = %+v, %v", rotated, err)
 	}
-	if _, _, err := st.SessionByToken(ctx, boundTok, now); !errors.Is(err, passgate.ErrNotFound) {
+	if _, err := st.SessionByToken(ctx, boundTok, now); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("pre-rotation token survived privilege elevation: %v", err)
 	}
 
@@ -73,18 +75,106 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prev, _, err := st.SessionByToken(ctx, rotTok, now); err != nil || !prev.PrevTokenUsed {
+	if prev, err := st.SessionByToken(ctx, rotTok, now); err != nil || !prev.PrevTokenUsed {
 		t.Fatalf("proactive refresh grace failed: %+v, %v", prev, err)
 	}
-	if _, _, err := st.SessionByToken(ctx, refTok, now); err != nil {
+	if _, err := st.SessionByToken(ctx, refTok, now); err != nil {
 		t.Fatalf("refreshed token invalid: %v", err)
 	}
 
-	// Disabling user immediately deletes sessions & DBSC keys.
-	if err := st.SetUserDisabled(ctx, u.ID, true); err != nil {
+	// Revoking a user's sessions (Service.SetUserDisabled does) deletes DBSC keys too.
+	if n, err := st.DeleteUserSessions(ctx, u.ID); err != nil || n == 0 {
+		t.Fatalf("delete user sessions: %d, %v", n, err)
+	}
+	if _, err := st.SessionByDBSCID(ctx, bound.DBSCID, now); !errors.Is(err, passgate.ErrNotFound) {
+		t.Fatalf("DBSC session survived revocation: %v", err)
+	}
+}
+
+func TestSQLiteInTheApplicationsDatabase(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", "file::memory:")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.SessionByDBSCID(ctx, bound.DBSCID, now); !errors.Is(err, passgate.ErrNotFound) {
-		t.Fatalf("DBSC session survived user disable: %v", err)
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlite.New(ctx, db, "auth-"); err == nil {
+		t.Fatal("a prefix with a dash was taken")
+	}
+	st, err := sqlite.New(ctx, db, "auth_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	u, err := st.EnsureUser(ctx, "host@example.com", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := st.CreateSession(ctx, u.ID, now, 10*time.Minute, time.Hour, 12*time.Hour, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess, err := st.SessionByToken(ctx, tok, now); err != nil || !sess.Bearer {
+		t.Fatalf("session = %+v, %v", sess, err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the application's users table was touched: %d, %v", n, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_migrations`).Scan(&n); err != nil || n != 5 {
+		t.Fatalf("migrations recorded = %d, %v", n, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Ping(); err != nil {
+		t.Fatalf("Close closed the application's database: %v", err)
+	}
+	// Opened again, nothing is migrated twice.
+	if _, err := sqlite.New(ctx, db, "auth_"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSQLiteLegacyDatabaseTakenUp(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", "file::memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	// A database from before the migrations table, its schema counted by PRAGMA user_version.
+	st, err := sqlite.New(ctx, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	u, err := st.EnsureUser(ctx, "old@example.com", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`DROP TABLE migrations`,
+		`PRAGMA user_version = 5`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err = sqlite.New(ctx, db, "")
+	if err != nil {
+		t.Fatalf("legacy take-up: %v", err)
+	}
+	if got, err := st.UserByID(ctx, u.ID); err != nil || got.Email != "old@example.com" {
+		t.Fatalf("user after take-up = %+v, %v", got, err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM migrations`).Scan(&n); err != nil || n != 5 {
+		t.Fatalf("migrations recorded = %d, %v", n, err)
 	}
 }

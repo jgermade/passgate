@@ -48,6 +48,8 @@ func WithLogger(log *slog.Logger) Option {
 
 // StartedSession is returned when a new browser session is created.
 type StartedSession struct {
+	// CookieToken is the secret session token: the session cookie's value, or a bearer
+	// session's token (Session.Bearer).
 	CookieToken            string
 	Session                *Session
 	User                   *User
@@ -252,12 +254,56 @@ func (s *Service) FinishEmailLogin(ctx context.Context, flowCookie, rawCode, pre
 // StartSession creates a short-lived session for user, revoking any previous
 // session identified by prevSessionToken, and prepares a DBSC registration header.
 func (s *Service) StartSession(ctx context.Context, user *User, prevSessionToken string) (*StartedSession, error) {
+	return s.openSession(ctx, user, prevSessionToken, false)
+}
+
+// StartBearerSession creates a bearer session for user (a native client's: Authorization:
+// Bearer), revoking any previous session identified by prevSessionToken. Its token lives as
+// long as the idle window, sliding with use up to the absolute ceiling; no cookie, CSRF or DBSC.
+func (s *Service) StartBearerSession(ctx context.Context, user *User, prevSessionToken string) (*StartedSession, error) {
+	return s.openSession(ctx, user, prevSessionToken, true)
+}
+
+// ExchangeForBearer trades the session of token for a bearer session of the same user (the
+// HTTP layer's, once a login answered a native client): a cookie session is revoked and a
+// bearer one started; a bearer session is returned as it is.
+func (s *Service) ExchangeForBearer(ctx context.Context, token string) (*StartedSession, error) {
+	now := s.now()
+	sess, err := s.store.SessionByToken(ctx, token, now)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrUnauthenticated
+		}
+		return nil, err
+	}
+	user, err := s.sessionUser(ctx, sess)
+	if err != nil {
+		return nil, err
+	}
+	if sess.Bearer {
+		return &StartedSession{CookieToken: token, Session: sess, User: user}, nil
+	}
+	if err := s.RevokeSession(ctx, sess); err != nil {
+		return nil, err
+	}
+	return s.openSession(ctx, user, "", true)
+}
+
+// tokenTTL is how long a session's token lives: a cookie's short TTL, or a bearer token's idle window.
+func (s *Service) tokenTTL(bearer bool) time.Duration {
+	if bearer {
+		return s.cfg.SessionIdleTTL
+	}
+	return s.cfg.SessionCookieTTL
+}
+
+func (s *Service) openSession(ctx context.Context, user *User, prevSessionToken string, bearer bool) (*StartedSession, error) {
 	if user.Disabled || !s.emailPolicyAllows(user) {
 		return nil, ErrForbidden
 	}
 	now := s.now()
 	if prevSessionToken != "" {
-		if prevSess, _, err := s.store.SessionByToken(ctx, prevSessionToken, now); err == nil {
+		if prevSess, err := s.store.SessionByToken(ctx, prevSessionToken, now); err == nil {
 			_ = s.RevokeSession(ctx, prevSess)
 		}
 	}
@@ -265,20 +311,23 @@ func (s *Service) StartSession(ctx context.Context, user *User, prevSessionToken
 		ctx,
 		user.ID,
 		now,
-		s.cfg.SessionCookieTTL,
+		s.tokenTTL(bearer),
 		s.cfg.SessionIdleTTL,
 		s.cfg.SessionMaxTTL,
+		bearer,
 	)
 	if err != nil {
 		return nil, err
 	}
-	ch := s.dbsc.issue("reg", sess.ID, now)
-	return &StartedSession{
-		CookieToken:            token,
-		Session:                sess,
-		User:                   user,
-		DBSCRegistrationHeader: FormatDBSCRegistrationHeader(s.cfg.DBSCRegisterPath, ch),
-	}, nil
+	if err := s.store.RecordLogin(ctx, user.ID, now); err != nil {
+		return nil, err
+	}
+	started := &StartedSession{CookieToken: token, Session: sess, User: user}
+	if !bearer {
+		ch := s.dbsc.issue("reg", sess.ID, now)
+		started.DBSCRegistrationHeader = FormatDBSCRegistrationHeader(s.cfg.DBSCRegisterPath, ch)
+	}
+	return started, nil
 }
 
 // AuthenticateCookie validates a session cookie token.
@@ -288,17 +337,23 @@ func (s *Service) StartSession(ctx context.Context, user *User, prevSessionToken
 //     sess.CookieExtended = true so the HTTP layer re-emits Set-Cookie.
 //   - For DBSC-bound sessions, only slides IdleExpiresAt; the short cookie
 //     never extends without cryptographic proof at /auth/dbsc/refresh.
+//
+// A bearer session's token is refused here (see AuthenticateBearer).
 func (s *Service) AuthenticateCookie(ctx context.Context, token string) (*Session, *User, error) {
 	now := s.now()
-	sess, user, err := s.store.SessionByToken(ctx, token, now)
+	sess, err := s.store.SessionByToken(ctx, token, now)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, nil, ErrUnauthenticated
 		}
 		return nil, nil, err
 	}
-	if user.Disabled || !s.emailPolicyAllows(user) {
+	if sess.Bearer {
 		return nil, nil, ErrUnauthenticated
+	}
+	user, err := s.sessionUser(ctx, sess)
+	if err != nil {
+		return nil, nil, err
 	}
 	if !sess.DeviceBound() && !sess.PrevTokenUsed && sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < s.cfg.SessionCookieTTL/2 {
 		if newExp, updated, err := s.store.ExtendUnboundSession(ctx, sess.ID, now, s.cfg.SessionCookieTTL, s.cfg.SessionIdleTTL); err != nil {
@@ -313,6 +368,90 @@ func (s *Service) AuthenticateCookie(ctx context.Context, token string) (*Sessio
 		}
 	}
 	return sess, user, nil
+}
+
+// AuthenticateBearer validates a bearer session's token (Authorization: Bearer). The token
+// slides with use: with less than half the idle window left, its expiry moves a whole window on
+// (never past AbsoluteExpiresAt). A cookie session's token is refused.
+func (s *Service) AuthenticateBearer(ctx context.Context, token string) (*Session, *User, error) {
+	now := s.now()
+	sess, err := s.store.SessionByToken(ctx, token, now)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, nil, ErrUnauthenticated
+		}
+		return nil, nil, err
+	}
+	if !sess.Bearer {
+		return nil, nil, ErrUnauthenticated
+	}
+	user, err := s.sessionUser(ctx, sess)
+	if err != nil {
+		return nil, nil, err
+	}
+	if sess.ExpiresAt.Before(sess.AbsoluteExpiresAt) && sess.ExpiresAt.Sub(now) < s.cfg.SessionIdleTTL/2 {
+		if newExp, updated, err := s.store.ExtendUnboundSession(ctx, sess.ID, now, s.cfg.SessionIdleTTL, s.cfg.SessionIdleTTL); err != nil {
+			s.log.Warn("passgate: extend bearer session", "err", err)
+		} else if updated {
+			sess.ExpiresAt = newExp
+			sess.IdleExpiresAt = newExp
+		}
+	}
+	return sess, user, nil
+}
+
+// sessionUser is the signed-in user of a live session: found, enabled and allowed, with
+// TOTPEnabled read from the credentials store.
+func (s *Service) sessionUser(ctx context.Context, sess *Session) (*User, error) {
+	user, err := s.store.UserByID(ctx, sess.UserID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrUnauthenticated
+		}
+		return nil, err
+	}
+	if user.Disabled || !s.emailPolicyAllows(user) {
+		return nil, ErrUnauthenticated
+	}
+	enabled, err := s.hasConfirmedTOTP(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	user.TOTPEnabled = enabled
+	return user, nil
+}
+
+// hasConfirmedTOTP reports whether userID has a confirmed TOTP enrollment.
+func (s *Service) hasConfirmedTOTP(ctx context.Context, userID int64) (bool, error) {
+	rec, err := s.store.TOTPByUser(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	return rec != nil && rec.ConfirmedAt > 0, nil
+}
+
+// SetUserDisabled disables or re-enables a user; disabling revokes all of their sessions.
+func (s *Service) SetUserDisabled(ctx context.Context, userID int64, disabled bool) error {
+	if err := s.store.SetUserDisabled(ctx, userID, disabled); err != nil {
+		return err
+	}
+	if disabled {
+		if _, err := s.store.DeleteUserSessions(ctx, userID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteUser removes a user with their sessions and credentials.
+func (s *Service) DeleteUser(ctx context.Context, userID int64) error {
+	if _, err := s.store.DeleteUserSessions(ctx, userID); err != nil {
+		return err
+	}
+	if err := s.store.DeleteUserCredentials(ctx, userID); err != nil {
+		return err
+	}
+	return s.store.DeleteUser(ctx, userID)
 }
 
 // RevokeSession deletes the session row (including any bound DBSC public key)
@@ -365,8 +504,11 @@ func (s *Service) DBSCRefresh(ctx context.Context, rawDBSCID, proofHeader string
 		return DBSCRefreshOutcome{Kind: DBSCRefreshTerminated, Instructions: TerminateDBSCInstructions()}
 	}
 	now := s.now()
-	sess, user, err := s.store.SessionByDBSCID(ctx, dbscID, now)
-	if err != nil || user.Disabled || !s.emailPolicyAllows(user) {
+	sess, err := s.store.SessionByDBSCID(ctx, dbscID, now)
+	if err == nil {
+		_, err = s.sessionUser(ctx, sess)
+	}
+	if err != nil {
 		if sess != nil {
 			_ = s.RevokeSession(ctx, sess)
 		} else {
@@ -638,7 +780,7 @@ func (s *Service) DeletePasskey(ctx context.Context, user *User, passkeyID int64
 }
 
 func (s *Service) rotateSession(ctx context.Context, sess *Session, now time.Time) (string, *Session, error) {
-	newToken, rotated, err := s.store.RotateSession(ctx, sess.ID, now, s.cfg.SessionCookieTTL, s.cfg.SessionIdleTTL)
+	newToken, rotated, err := s.store.RotateSession(ctx, sess.ID, now, s.tokenTTL(sess.Bearer), s.cfg.SessionIdleTTL)
 	if err != nil {
 		return "", nil, err
 	}

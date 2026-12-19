@@ -79,12 +79,6 @@ type TOTPRecord struct {
 	RecoveryHashes []string
 }
 
-// ConfirmedTOTP pairs a non-disabled User with their confirmed TOTPRecord.
-type ConfirmedTOTP struct {
-	User   *User
-	Record *TOTPRecord
-}
-
 // PasskeyRecord is a persisted WebAuthn credential belonging to a User.
 type PasskeyRecord struct {
 	ID             int64     `json:"id"`
@@ -112,6 +106,9 @@ type Session struct {
 	// PrevTokenUsed is true when SessionByToken matched the brief DBSC
 	// rotation grace window rather than the current token.
 	PrevTokenUsed bool `json:"-"`
+	// Bearer marks a bearer session (Authorization: Bearer, for native clients): no cookie,
+	// no CSRF, no DBSC; its token lives as long as the idle window, sliding with use.
+	Bearer bool `json:"bearer,omitempty"`
 	// CookieExtended is true when AuthenticateCookie slid an active unbound
 	// session's expiry and the HTTP layer should re-emit Set-Cookie.
 	CookieExtended bool `json:"-"`
@@ -122,9 +119,9 @@ func (s *Session) DeviceBound() bool {
 	return s.DBSCID != "" && len(s.DBSCPublicKey) > 0
 }
 
-// Store persists users, passkeys, TOTP enrollments, and sessions. Built-in MemoryStore and
-// github.com/jgermade/passgate/go/sqlite.Store implement this interface.
-type Store interface {
+// UserStore persists accounts. An application with its own users implements this alone and
+// joins it to passgate's credentials and sessions with Stores.
+type UserStore interface {
 	EnsureUser(ctx context.Context, email string, now time.Time) (*User, error)
 	CreateUser(ctx context.Context, email, username, passwordHash string, emailVerifiedAt int64, now time.Time) (*User, error)
 	UserByID(ctx context.Context, id int64) (*User, error)
@@ -134,15 +131,22 @@ type Store interface {
 	UserPasswordHash(ctx context.Context, userID int64) (string, error)
 	SetUserPassword(ctx context.Context, userID int64, passwordHash string) error
 	MarkEmailVerified(ctx context.Context, userID int64, now time.Time) (*User, error)
-	// SetUserDisabled enables or disables a user. Disabling MUST revoke all of the user's sessions and DBSC keys.
+	// SetUserDisabled enables or disables a user (Service.SetUserDisabled also revokes their sessions).
 	SetUserDisabled(ctx context.Context, userID int64, disabled bool) error
-	// DeleteUser deletes a user and cascade-deletes their passkeys, TOTP, sessions, and DBSC keys.
+	// DeleteUser deletes a user (Service.DeleteUser first removes their sessions and credentials).
 	DeleteUser(ctx context.Context, userID int64) error
+	// RecordLogin notes a sign-in (last_login_at); a store that keeps none may do nothing.
+	RecordLogin(ctx context.Context, userID int64, now time.Time) error
+}
 
+// CredentialStore persists TOTP enrollments and passkeys. It never looks users up: it can hold
+// credentials for users kept elsewhere.
+type CredentialStore interface {
 	SetTOTPPending(ctx context.Context, userID int64, secretEnc []byte) error
 	ConfirmTOTP(ctx context.Context, userID int64, confirmedAt, lastStep int64, recoveryHashes []string) error
 	TOTPByUser(ctx context.Context, userID int64) (*TOTPRecord, error)
-	ListConfirmedTOTPs(ctx context.Context) ([]ConfirmedTOTP, error)
+	// ListConfirmedTOTPs lists every confirmed enrollment (the Service skips disabled users).
+	ListConfirmedTOTPs(ctx context.Context) ([]*TOTPRecord, error)
 	UpdateTOTPStep(ctx context.Context, userID int64, lastStep int64) error
 	ConsumeTOTPRecovery(ctx context.Context, userID int64, codeHash string) (bool, error)
 	DeleteTOTP(ctx context.Context, userID int64) error
@@ -151,24 +155,31 @@ type Store interface {
 	PasskeysByUser(ctx context.Context, userID int64) ([]*PasskeyRecord, error)
 	UpdatePasskey(ctx context.Context, credentialID, credentialJSON []byte, now time.Time) error
 	DeletePasskey(ctx context.Context, userID, passkeyID int64) error
+	// DeleteUserCredentials removes a user's TOTP enrollment and passkeys.
+	DeleteUserCredentials(ctx context.Context, userID int64) error
+}
 
-	// CreateSession starts a session and returns (secretCookieToken, session).
+// SessionStore persists sessions: short-lived tokens, idle and absolute ceilings, rotation and
+// DBSC binding. It never looks users up: the Service checks the session's user itself.
+type SessionStore interface {
+	// CreateSession starts a session and returns (secretToken, session); bearer marks a bearer
+	// session (Session.Bearer), kept across rotations.
 	// Implementations MUST store only a SHA-256 hash of the token.
-	CreateSession(ctx context.Context, userID int64, now time.Time, cookieTTL, idleTTL, maxTTL time.Duration) (string, *Session, error)
-	// SessionByToken looks up a live session by its short-lived cookie token
+	CreateSession(ctx context.Context, userID int64, now time.Time, cookieTTL, idleTTL, maxTTL time.Duration, bearer bool) (string, *Session, error)
+	// SessionByToken looks up a live session by its token
 	// (also accepting the previous token within DBSCRotationGrace).
-	SessionByToken(ctx context.Context, token string, now time.Time) (*Session, *User, error)
-	SessionByID(ctx context.Context, id string, now time.Time) (*Session, *User, error)
+	SessionByToken(ctx context.Context, token string, now time.Time) (*Session, error)
+	SessionByID(ctx context.Context, id string, now time.Time) (*Session, error)
 	// SessionByDBSCID looks up a DBSC-bound session by dbsc_id even after its
 	// short cookie expired, while within idle and absolute limits.
-	SessionByDBSCID(ctx context.Context, dbscID string, now time.Time) (*Session, *User, error)
+	SessionByDBSCID(ctx context.Context, dbscID string, now time.Time) (*Session, error)
 	// BindSessionDBSC binds a public key to an unbound live session and rotates
 	// its cookie token while keeping the prior token valid for DBSCRotationGrace.
 	BindSessionDBSC(ctx context.Context, sessionID, alg string, pubKeyJWK []byte, now time.Time, cookieTTL, idleTTL time.Duration) (string, *Session, error)
 	// RefreshSessionDBSC rotates the short-lived cookie token of a DBSC-bound
 	// session. When refreshing proactively, keeps the previous token valid for DBSCRotationGrace.
 	RefreshSessionDBSC(ctx context.Context, sessionID string, now time.Time, cookieTTL, idleTTL time.Duration) (string, *Session, error)
-	// RotateSession replaces session ID, cookie token, and CSRF token on
+	// RotateSession replaces session ID, token, and CSRF token on
 	// privilege elevation, immediately clearing any prior token overlap.
 	RotateSession(ctx context.Context, oldSessionID string, now time.Time, cookieTTL, idleTTL time.Duration) (string, *Session, error)
 	// ExtendUnboundSession slides expires_at and idle_expires_at of an active
@@ -180,6 +191,25 @@ type Store interface {
 	DeleteSession(ctx context.Context, sessionID string) error
 	// DeleteExpiredSessions purges sessions past absolute/idle expiry and expired unbound sessions.
 	DeleteExpiredSessions(ctx context.Context, now time.Time) (int, error)
+	// DeleteUserSessions revokes every session of a user; returns how many there were.
+	DeleteUserSessions(ctx context.Context, userID int64) (int, error)
+}
+
+// Store is everything passgate keeps: a UserStore, a CredentialStore and a SessionStore. The
+// built-in MemoryStore and github.com/jgermade/passgate/go/sqlite.Store implement all three;
+// Stores joins three different ones.
+type Store interface {
+	UserStore
+	CredentialStore
+	SessionStore
+}
+
+// Stores joins a UserStore, a CredentialStore and a SessionStore into a Store: for example an
+// application's own users beside passgate's credentials and sessions in SQLite.
+type Stores struct {
+	UserStore
+	CredentialStore
+	SessionStore
 }
 
 func clampTime(t, limit time.Time) time.Time {
@@ -408,13 +438,6 @@ func (m *MemoryStore) SetUserDisabled(_ context.Context, userID int64, disabled 
 		return ErrNotFound
 	}
 	u.Disabled = disabled
-	if disabled {
-		for id, e := range m.sessions {
-			if e.session.UserID == userID {
-				delete(m.sessions, id)
-			}
-		}
-	}
 	return nil
 }
 
@@ -426,16 +449,14 @@ func (m *MemoryStore) DeleteUser(_ context.Context, userID int64) error {
 	}
 	delete(m.users, userID)
 	delete(m.passwordHashes, userID)
-	delete(m.totps, userID)
-	for id, p := range m.passkeys {
-		if p.UserID == userID {
-			delete(m.passkeys, id)
-		}
-	}
-	for id, e := range m.sessions {
-		if e.session.UserID == userID {
-			delete(m.sessions, id)
-		}
+	return nil
+}
+
+func (m *MemoryStore) RecordLogin(_ context.Context, userID int64, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if u, ok := m.users[userID]; ok {
+		u.LastLoginAt = now.Truncate(time.Second)
 	}
 	return nil
 }
@@ -443,11 +464,9 @@ func (m *MemoryStore) DeleteUser(_ context.Context, userID int64) error {
 func (m *MemoryStore) SetTOTPPending(_ context.Context, userID int64, secretEnc []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	u, ok := m.users[userID]
-	if !ok {
-		return ErrNotFound
+	if u, ok := m.users[userID]; ok {
+		u.TOTPEnabled = false
 	}
-	u.TOTPEnabled = false
 	m.totps[userID] = &TOTPRecord{
 		UserID:    userID,
 		SecretEnc: append([]byte(nil), secretEnc...),
@@ -458,10 +477,6 @@ func (m *MemoryStore) SetTOTPPending(_ context.Context, userID int64, secretEnc 
 func (m *MemoryStore) ConfirmTOTP(_ context.Context, userID int64, confirmedAt, lastStep int64, recoveryHashes []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	u, ok := m.users[userID]
-	if !ok {
-		return ErrNotFound
-	}
 	rec, ok := m.totps[userID]
 	if !ok {
 		return ErrNotFound
@@ -469,16 +484,15 @@ func (m *MemoryStore) ConfirmTOTP(_ context.Context, userID int64, confirmedAt, 
 	rec.ConfirmedAt = confirmedAt
 	rec.LastStep = lastStep
 	rec.RecoveryHashes = append([]string(nil), recoveryHashes...)
-	u.TOTPEnabled = true
+	if u, ok := m.users[userID]; ok {
+		u.TOTPEnabled = true
+	}
 	return nil
 }
 
 func (m *MemoryStore) TOTPByUser(_ context.Context, userID int64) (*TOTPRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.users[userID]; !ok {
-		return nil, ErrNotFound
-	}
 	rec, ok := m.totps[userID]
 	if !ok {
 		return nil, nil
@@ -486,19 +500,14 @@ func (m *MemoryStore) TOTPByUser(_ context.Context, userID int64) (*TOTPRecord, 
 	return cloneTOTP(rec), nil
 }
 
-func (m *MemoryStore) ListConfirmedTOTPs(_ context.Context) ([]ConfirmedTOTP, error) {
+func (m *MemoryStore) ListConfirmedTOTPs(_ context.Context) ([]*TOTPRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []ConfirmedTOTP
-	for uid, rec := range m.totps {
-		if rec.ConfirmedAt <= 0 {
-			continue
+	var out []*TOTPRecord
+	for _, rec := range m.totps {
+		if rec.ConfirmedAt > 0 {
+			out = append(out, cloneTOTP(rec))
 		}
-		u, ok := m.users[uid]
-		if !ok || u.Disabled {
-			continue
-		}
-		out = append(out, ConfirmedTOTP{User: cloneUser(u), Record: cloneTOTP(rec)})
 	}
 	return out, nil
 }
@@ -549,9 +558,6 @@ func (m *MemoryStore) DeleteTOTP(_ context.Context, userID int64) error {
 func (m *MemoryStore) AddPasskey(_ context.Context, userID int64, name string, credentialID, credentialJSON []byte, now time.Time) (*PasskeyRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.users[userID]; !ok {
-		return nil, ErrNotFound
-	}
 	for _, p := range m.passkeys {
 		if bytes.Equal(p.CredentialID, credentialID) {
 			return nil, ErrConflict
@@ -612,15 +618,10 @@ func (m *MemoryStore) DeletePasskey(_ context.Context, userID, passkeyID int64) 
 	return nil
 }
 
-func (m *MemoryStore) CreateSession(_ context.Context, userID int64, now time.Time, cookieTTL, idleTTL, maxTTL time.Duration) (string, *Session, error) {
+func (m *MemoryStore) CreateSession(_ context.Context, userID int64, now time.Time, cookieTTL, idleTTL, maxTTL time.Duration, bearer bool) (string, *Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	u, ok := m.users[userID]
-	if !ok {
-		return "", nil, ErrNotFound
-	}
 	now = now.Truncate(time.Second)
-	u.LastLoginAt = now
 
 	absExp := now.Add(maxTTL)
 	idleExp := clampTime(now.Add(idleTTL), absExp)
@@ -635,6 +636,7 @@ func (m *MemoryStore) CreateSession(_ context.Context, userID int64, now time.Ti
 		ExpiresAt:         cookieExp,
 		IdleExpiresAt:     idleExp,
 		AbsoluteExpiresAt: absExp,
+		Bearer:            bearer,
 	}
 	m.sessions[sess.ID] = &memSessionEntry{
 		tokenHash: HashToken(token),
@@ -643,66 +645,62 @@ func (m *MemoryStore) CreateSession(_ context.Context, userID int64, now time.Ti
 	return token, cloneSession(sess), nil
 }
 
-func (m *MemoryStore) SessionByToken(_ context.Context, token string, now time.Time) (*Session, *User, error) {
+func (m *MemoryStore) SessionByToken(_ context.Context, token string, now time.Time) (*Session, error) {
 	target := HashToken(token)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range m.sessions {
 		if e.tokenHash == target {
-			u, ok := m.users[e.session.UserID]
-			if !ok || u.Disabled || !now.Before(e.session.ExpiresAt) || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
-				return nil, nil, ErrNotFound
+			if !now.Before(e.session.ExpiresAt) || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
+				return nil, ErrNotFound
 			}
-			return cloneSession(e.session), cloneUser(u), nil
+			return cloneSession(e.session), nil
 		}
 	}
 	for _, e := range m.sessions {
 		if e.hasPrevToken && e.prevTokenHash == target && now.Before(e.prevExpiresAt) {
-			u, ok := m.users[e.session.UserID]
-			if !ok || u.Disabled || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
-				return nil, nil, ErrNotFound
+			if !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
+				return nil, ErrNotFound
 			}
 			sess := cloneSession(e.session)
 			sess.PrevTokenUsed = true
-			return sess, cloneUser(u), nil
+			return sess, nil
 		}
 	}
-	return nil, nil, ErrNotFound
+	return nil, ErrNotFound
 }
 
-func (m *MemoryStore) SessionByID(_ context.Context, id string, now time.Time) (*Session, *User, error) {
+func (m *MemoryStore) SessionByID(_ context.Context, id string, now time.Time) (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e, ok := m.sessions[id]
 	if !ok {
-		return nil, nil, ErrNotFound
+		return nil, ErrNotFound
 	}
-	u, ok := m.users[e.session.UserID]
-	if !ok || u.Disabled || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
-		return nil, nil, ErrNotFound
+	if !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
+		return nil, ErrNotFound
 	}
 	if !e.session.DeviceBound() && !now.Before(e.session.ExpiresAt) {
-		return nil, nil, ErrNotFound
+		return nil, ErrNotFound
 	}
-	return cloneSession(e.session), cloneUser(u), nil
+	return cloneSession(e.session), nil
 }
 
-func (m *MemoryStore) SessionByDBSCID(_ context.Context, dbscID string, now time.Time) (*Session, *User, error) {
+func (m *MemoryStore) SessionByDBSCID(_ context.Context, dbscID string, now time.Time) (*Session, error) {
 	if dbscID == "" {
-		return nil, nil, ErrNotFound
+		return nil, ErrNotFound
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range m.sessions {
 		if e.session.DBSCID == dbscID {
-			u, ok := m.users[e.session.UserID]
-			if !ok || u.Disabled || !e.session.DeviceBound() || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
-				return nil, nil, ErrNotFound
+			if !e.session.DeviceBound() || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
+				return nil, ErrNotFound
 			}
-			return cloneSession(e.session), cloneUser(u), nil
+			return cloneSession(e.session), nil
 		}
 	}
-	return nil, nil, ErrNotFound
+	return nil, ErrNotFound
 }
 
 func (m *MemoryStore) BindSessionDBSC(_ context.Context, sessionID, alg string, pubKeyJWK []byte, now time.Time, cookieTTL, idleTTL time.Duration) (string, *Session, error) {
@@ -712,9 +710,8 @@ func (m *MemoryStore) BindSessionDBSC(_ context.Context, sessionID, alg string, 
 	if !ok {
 		return "", nil, ErrNotFound
 	}
-	u, ok := m.users[e.session.UserID]
 	now = now.Truncate(time.Second)
-	if !ok || u.Disabled || !now.Before(e.session.ExpiresAt) || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
+	if !now.Before(e.session.ExpiresAt) || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
 		return "", nil, ErrNotFound
 	}
 	if e.session.DeviceBound() {
@@ -744,9 +741,8 @@ func (m *MemoryStore) RefreshSessionDBSC(_ context.Context, sessionID string, no
 	if !ok {
 		return "", nil, ErrNotFound
 	}
-	u, ok := m.users[e.session.UserID]
 	now = now.Truncate(time.Second)
-	if !ok || u.Disabled || !e.session.DeviceBound() || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
+	if !e.session.DeviceBound() || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
 		return "", nil, ErrNotFound
 	}
 	newToken := RandomToken(32)
@@ -775,9 +771,8 @@ func (m *MemoryStore) RotateSession(_ context.Context, oldSessionID string, now 
 	if !ok {
 		return "", nil, ErrNotFound
 	}
-	u, ok := m.users[e.session.UserID]
 	now = now.Truncate(time.Second)
-	if !ok || u.Disabled || !now.Before(e.session.ExpiresAt) || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
+	if !now.Before(e.session.ExpiresAt) || !now.Before(e.session.IdleExpiresAt) || !now.Before(e.session.AbsoluteExpiresAt) {
 		return "", nil, ErrNotFound
 	}
 	delete(m.sessions, oldSessionID)
@@ -848,4 +843,32 @@ func (m *MemoryStore) DeleteExpiredSessions(_ context.Context, now time.Time) (i
 		}
 	}
 	return removed, nil
+}
+
+func (m *MemoryStore) DeleteUserSessions(_ context.Context, userID int64) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	removed := 0
+	for id, e := range m.sessions {
+		if e.session.UserID == userID {
+			delete(m.sessions, id)
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+func (m *MemoryStore) DeleteUserCredentials(_ context.Context, userID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.totps, userID)
+	for id, p := range m.passkeys {
+		if p.UserID == userID {
+			delete(m.passkeys, id)
+		}
+	}
+	if u, ok := m.users[userID]; ok {
+		u.TOTPEnabled = false
+	}
+	return nil
 }

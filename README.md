@@ -209,6 +209,21 @@ func main() {
 }
 ```
 
+### Storage in Go
+
+The same split holds in Go: `UserStore`, `CredentialStore` and `SessionStore` interfaces,
+`Store` embedding all three, and `passgate.Stores{UserStore: ..., CredentialStore: ...,
+SessionStore: ...}` to join different ones. `Service.DeleteUser` and `Service.SetUserDisabled`
+remove or revoke a user's sessions and credentials.
+
+```go
+// passgate's tables in your own *sql.DB, each named with the prefix; Close leaves db open.
+store, err := sqlite.New(ctx, db, "auth_")
+```
+
+Migrations are recorded in `{prefix}migrations`, and a database from before (versioned with
+`PRAGMA user_version`) is taken up where it was.
+
 ---
 
 ## HTTP Endpoints
@@ -263,7 +278,9 @@ With `AuthConfig::bearer_sessions = true` (Rust only for now; off by default), a
 
 A bearer token is refused as a cookie, and a cookie session's token is refused as a bearer
 token. In Rust, `PassGate::start_bearer_session`, `authenticate_bearer` and
-`exchange_for_bearer` expose the same flow outside axum.
+`exchange_for_bearer` expose the same flow outside axum; in Go, `Service.StartBearerSession`,
+`AuthenticateBearer` and `ExchangeForBearer` (the Go HTTP handlers do not speak the bearer
+transport yet).
 
 ## Security model and limitations
 

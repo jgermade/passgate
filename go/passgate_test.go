@@ -436,7 +436,7 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 			if term := svc.DBSCRefresh(ctx, dbscID, replayProof); term.Kind != passgate.DBSCRefreshTerminated {
 				t.Fatalf("excessive stale retries not terminated: %+v", term)
 			}
-			if _, _, err := store.SessionByDBSCID(ctx, dbscID, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
+			if _, err := store.SessionByDBSCID(ctx, dbscID, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
 				t.Fatalf("session survived revocation: %v", err)
 			}
 		})
@@ -494,7 +494,7 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 	if badOut.Kind != passgate.DBSCRefreshTerminated {
 		t.Fatalf("wrong key not terminated: %+v", badOut)
 	}
-	if _, _, err := store.SessionByDBSCID(ctx, inst.SessionIdentifier, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
+	if _, err := store.SessionByDBSCID(ctx, inst.SessionIdentifier, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("DBSC key survived wrong-key attempt: %v", err)
 	}
 }

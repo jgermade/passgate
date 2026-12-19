@@ -356,17 +356,31 @@ func (s *Service) LoginTOTP(ctx context.Context, rawCode, clientIP, prevSessionT
 	var matchedUser *User
 	var matchedStep int64
 	matchCount := 0
-	for _, entry := range entries {
-		secret, err := DecryptTOTPSecret(s.cfg.Secret, entry.Record.SecretEnc)
+	for _, rec := range entries {
+		secret, err := DecryptTOTPSecret(s.cfg.Secret, rec.SecretEnc)
 		if err != nil {
 			continue
 		}
-		if step, ok := VerifyTOTPCode(secret, rawCode, nowUnix, entry.Record.LastStep); ok {
-			matchCount++
-			if matchCount == 1 {
-				matchedUser = entry.User
-				matchedStep = step
+		step, ok := VerifyTOTPCode(secret, rawCode, nowUnix, rec.LastStep)
+		if !ok {
+			continue
+		}
+		// The enrollments are the credentials store's: their users are looked up, a disabled
+		// one (or one gone) skipped.
+		user, err := s.store.UserByID(ctx, rec.UserID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
 			}
+			return nil, err
+		}
+		if user.Disabled {
+			continue
+		}
+		matchCount++
+		if matchCount == 1 {
+			matchedUser = user
+			matchedStep = step
 		}
 	}
 	if matchCount != 1 {
