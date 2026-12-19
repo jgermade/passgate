@@ -3,8 +3,8 @@
 //! [`router`] mounts them all at passgate's default paths (the README's "HTTP Endpoints"), the
 //! shortcut. For paths, prefixes or middleware of the application's own, the handlers
 //! (`handle_*`) and the guards ([`require_same_origin`], [`require_user`], [`require_step_up`],
-//! [`bearer_transport`]) are public: each handler's documentation names the guards it must sit
-//! behind (a handler needing the signed-in user answers 500 without [`require_user`], never
+//! [`bearer_transport`], [`session_client`]) are public: each handler's documentation names
+//! the guards it must sit behind (a handler needing the signed-in user answers 500 without [`require_user`], never
 //! serving anyone). The DBSC handlers must be served at
 //! [`crate::AuthConfig::dbsc_register_path`] and [`crate::AuthConfig::dbsc_refresh_path`]: the
 //! browser is told those paths.
@@ -31,7 +31,9 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN, REFERER, SET_COOKIE};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -291,6 +293,15 @@ where
             "/api/auth/step-up/options",
             post(handle_step_up_options::<S, M>),
         )
+        .route("/api/account/sessions", get(handle_sessions::<S, M>))
+        .route(
+            "/api/account/sessions/{id}",
+            delete(handle_revoke_session::<S, M>),
+        )
+        .route(
+            "/api/account/sessions/revoke-others",
+            post(handle_revoke_other_sessions::<S, M>),
+        )
         .route("/api/auth/step-up", post(handle_step_up::<S, M>))
         .route("/api/auth/step-up/totp", post(handle_step_up_totp::<S, M>))
         .merge(sensitive_user)
@@ -307,6 +318,10 @@ where
         .merge(public_login)
         .merge(protected_user)
         .merge(dbsc_routes)
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            session_client::<S, M>,
+        ))
         .layer(middleware::from_fn_with_state(
             auth.clone(),
             bearer_transport::<S, M>,
@@ -335,6 +350,7 @@ where
     if !wants_bearer(&auth, req.headers()) {
         return next.run(req).await;
     }
+    let (client_ip, user_agent) = client_of(req.headers());
     let names = auth.config().cookie_names();
     let flow_names = [
         &names.email_login,
@@ -400,6 +416,9 @@ where
         Ok(started) => started,
         Err(err) => return map_error(err),
     };
+    let _ = auth
+        .note_session_client(&started.session.id, &client_ip, &user_agent)
+        .await;
     let bytes = axum::body::to_bytes(body, 1 << 20)
         .await
         .unwrap_or_default();
@@ -419,6 +438,51 @@ where
         HeaderValue::from_static("application/json"),
     );
     Response::from_parts(parts, axum::body::Body::from(json.to_string()))
+}
+
+/// The client's IP and `User-Agent`, as a session's list shows them.
+fn client_of(headers: &HeaderMap) -> (String, String) {
+    let user_agent = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    (
+        client_ip_from_headers(headers).to_string(),
+        user_agent.to_string(),
+    )
+}
+
+/// Middleware noting the client's IP and `User-Agent` on each session a response starts or
+/// rotates ([`PassGate::note_session_client`]), for [`handle_sessions`]. Applied by [`router`]
+/// inside [`bearer_transport`]; layer it the same way on routes of your own.
+pub async fn session_client<S, M>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    req: Request,
+    next: Next,
+) -> Response
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    let (client_ip, user_agent) = client_of(req.headers());
+    let resp = next.run(req).await;
+    let name = auth.config().cookie_names().session;
+    let token = resp
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|raw| raw.split(';').next()?.split_once('='))
+        .find(|(n, v)| n.trim() == name && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_string());
+    if let Some(token) = token
+        && let Ok(sess) = auth.store().session_by_token(&token, auth.now_unix()).await
+    {
+        let _ = auth
+            .note_session_client(&sess.id, &client_ip, &user_agent)
+            .await;
+    }
+    resp
 }
 
 /// Middleware enforcing same-origin (`Origin` or `Referer`) on unauthenticated POST/DELETE endpoints.
@@ -1378,6 +1442,59 @@ pub async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
 ) -> Response {
     match auth.delete_passkey(&authed.user, id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_error(err),
+    }
+}
+
+/// The signed-in user's live sessions, newest first, the asking one marked `current`:
+/// `{"sessions": [...]}` ([`crate::SessionInfo`]). Behind [`require_user`].
+pub async fn handle_sessions<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth
+        .list_sessions(&authed.user, Some(&authed.session))
+        .await
+    {
+        Ok(sessions) => json_response(StatusCode::OK, &serde_json::json!({ "sessions": sessions })),
+        Err(err) => map_error(err),
+    }
+}
+
+/// Revoke one of the signed-in user's sessions (its ID the route's one path parameter); the
+/// asking one too, its cookie then cleared. Behind [`require_user`].
+pub async fn handle_revoke_session<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(err) = auth.revoke_user_session(&authed.user, &id).await {
+        return map_error(err);
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if id == authed.session.id && !authed.session.bearer {
+        resp.headers_mut().append(
+            SET_COOKIE,
+            build_clear_cookie(
+                &auth.config().cookie_names().session,
+                auth.config().secure(),
+            ),
+        );
+    }
+    resp
+}
+
+/// Revoke every session of the signed-in user but the asking one: `{"revoked": n}`. Behind
+/// [`require_user`].
+pub async fn handle_revoke_other_sessions<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth
+        .revoke_other_sessions(&authed.user, &authed.session)
+        .await
+    {
+        Ok(n) => json_response(StatusCode::OK, &serde_json::json!({ "revoked": n })),
         Err(err) => map_error(err),
     }
 }

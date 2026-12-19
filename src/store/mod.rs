@@ -139,6 +139,16 @@ pub struct Session {
     /// DBSC; its token lives as long as the idle window, sliding with use.
     #[serde(default)]
     pub bearer: bool,
+    /// When it was last used (Unix seconds): its start, then each time its expiry slides or
+    /// its token rotates (so to within a minute or so).
+    #[serde(default)]
+    pub last_used_at: i64,
+    /// The IP it started from, as the HTTP layer saw it ([`SessionStore::set_session_client`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    /// The `User-Agent` it started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     /// True when `session_by_token` matched the brief DBSC rotation overlap window.
     #[serde(default, skip_serializing)]
     pub prev_token_used: bool,
@@ -361,6 +371,17 @@ pub trait SessionStore: Send + Sync {
 
     /// Revoke every session of `user_id` (and their DBSC keys); returns how many there were.
     async fn delete_user_sessions(&self, user_id: i64) -> Result<usize>;
+
+    /// The live sessions of `user_id` (not past any expiry at `now_unix`), newest first.
+    async fn sessions_by_user(&self, user_id: i64, now_unix: i64) -> Result<Vec<Session>>;
+
+    /// Note where a session started: the client's IP and `User-Agent` (either may be empty).
+    async fn set_session_client(
+        &self,
+        session_id: &str,
+        client_ip: &str,
+        user_agent: &str,
+    ) -> Result<()>;
 }
 
 /// Persistence for everything `passgate` keeps: a [`UserStore`], a [`CredentialStore`] and a
@@ -639,6 +660,21 @@ where
 
     async fn delete_user_sessions(&self, user_id: i64) -> Result<usize> {
         self.sessions.delete_user_sessions(user_id).await
+    }
+
+    async fn sessions_by_user(&self, user_id: i64, now_unix: i64) -> Result<Vec<Session>> {
+        self.sessions.sessions_by_user(user_id, now_unix).await
+    }
+
+    async fn set_session_client(
+        &self,
+        session_id: &str,
+        client_ip: &str,
+        user_agent: &str,
+    ) -> Result<()> {
+        self.sessions
+            .set_session_client(session_id, client_ip, user_agent)
+            .await
     }
 }
 
@@ -1049,6 +1085,9 @@ impl SessionStore for MemoryStore {
             dbsc_public_key: None,
             dbsc_alg: None,
             bearer,
+            last_used_at: now_unix,
+            client_ip: None,
+            user_agent: None,
             prev_token_used: false,
             cookie_extended: false,
         };
@@ -1161,6 +1200,7 @@ impl SessionStore for MemoryStore {
         entry.token_hash = hash_token(&new_token);
         entry.session.expires_at = cookie_exp;
         entry.session.idle_expires_at = idle_exp;
+        entry.session.last_used_at = now_unix;
         entry.session.dbsc_id = Some(random_token(16));
         entry.session.dbsc_public_key = Some(pub_key_jwk.to_vec());
         entry.session.dbsc_alg = Some(alg.to_string());
@@ -1205,6 +1245,7 @@ impl SessionStore for MemoryStore {
         entry.token_hash = hash_token(&new_token);
         entry.session.expires_at = cookie_exp;
         entry.session.idle_expires_at = idle_exp;
+        entry.session.last_used_at = now_unix;
         Ok((new_token, entry.session.clone()))
     }
 
@@ -1240,6 +1281,7 @@ impl SessionStore for MemoryStore {
         sess.csrf_token = random_token(32);
         sess.expires_at = cookie_exp;
         sess.idle_expires_at = idle_exp;
+        sess.last_used_at = now_unix;
         st.sessions.insert(
             sess.id.clone(),
             MemSessionEntry {
@@ -1274,6 +1316,7 @@ impl SessionStore for MemoryStore {
         let new_cookie = (now_unix + cookie_ttl.as_secs() as i64).min(new_idle);
         sess.idle_expires_at = new_idle;
         sess.expires_at = new_cookie;
+        sess.last_used_at = now_unix;
         Ok(Some(new_cookie))
     }
 
@@ -1290,6 +1333,7 @@ impl SessionStore for MemoryStore {
         {
             entry.session.idle_expires_at =
                 (now_unix + idle_ttl.as_secs() as i64).min(entry.session.absolute_expires_at);
+            entry.session.last_used_at = now_unix;
         }
         Ok(())
     }
@@ -1317,5 +1361,37 @@ impl SessionStore for MemoryStore {
         let before = st.sessions.len();
         st.sessions.retain(|_, e| e.session.user_id != user_id);
         Ok(before - st.sessions.len())
+    }
+
+    async fn sessions_by_user(&self, user_id: i64, now_unix: i64) -> Result<Vec<Session>> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        let mut out: Vec<Session> = st
+            .sessions
+            .values()
+            .map(|e| &e.session)
+            .filter(|s| {
+                s.user_id == user_id
+                    && now_unix < s.absolute_expires_at
+                    && now_unix < s.idle_expires_at
+                    && (s.is_device_bound() || now_unix < s.expires_at)
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    async fn set_session_client(
+        &self,
+        session_id: &str,
+        client_ip: &str,
+        user_agent: &str,
+    ) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if let Some(entry) = st.sessions.get_mut(session_id) {
+            entry.session.client_ip = Some(client_ip.to_string()).filter(|v| !v.is_empty());
+            entry.session.user_agent = Some(user_agent.to_string()).filter(|v| !v.is_empty());
+        }
+        Ok(())
     }
 }

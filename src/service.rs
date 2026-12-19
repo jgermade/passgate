@@ -43,6 +43,28 @@ pub struct StartedSession {
     pub dbsc_registration_header: Option<String>,
 }
 
+/// One of a user's sessions, as a list of them shows it ([`PassGate::list_sessions`]): where and
+/// when it started and was last used, never its token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionInfo {
+    /// The session's ID, to revoke it with [`PassGate::revoke_user_session`].
+    pub id: String,
+    pub created_at: i64,
+    pub last_used_at: i64,
+    /// When it ends at the latest (its absolute ceiling, Unix seconds).
+    pub expires_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// Bound to a device key (DBSC).
+    pub device_bound: bool,
+    /// A native client's bearer session.
+    pub bearer: bool,
+    /// The session the list was asked from.
+    pub current: bool,
+}
+
 /// Outcome of completing a primary authentication factor.
 #[derive(Debug, Clone)]
 pub enum LoginOutcome {
@@ -90,6 +112,7 @@ pub struct TotpConfirmResult {
 
 /// Outcome of `POST /auth/dbsc/refresh`.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // returned once per refresh, matched at once
 pub enum DbscRefreshOutcome {
     /// Step 1 (no proof sent yet) or stale cached challenge with valid signature:
     /// return `403 Forbidden` with `Secure-Session-Challenge` (no cookie issued).
@@ -1248,6 +1271,93 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         self.store.delete_user_sessions(user_id).await?;
         self.store.delete_user_credentials(user_id).await?;
         self.store.delete_user(user_id).await
+    }
+
+    // --- A user's sessions ---
+
+    /// The user's live sessions, newest first; `current` (the session asking) is marked.
+    pub async fn list_sessions(
+        &self,
+        user: &User,
+        current: Option<&Session>,
+    ) -> Result<Vec<SessionInfo>> {
+        let sessions = self
+            .store
+            .sessions_by_user(user.id, self.now_unix())
+            .await?;
+        Ok(sessions
+            .into_iter()
+            .map(|s| SessionInfo {
+                current: current.is_some_and(|c| c.id == s.id),
+                device_bound: s.is_device_bound(),
+                id: s.id,
+                created_at: s.created_at,
+                last_used_at: s.last_used_at,
+                expires_at: s.absolute_expires_at,
+                client_ip: s.client_ip,
+                user_agent: s.user_agent,
+                bearer: s.bearer,
+            })
+            .collect())
+    }
+
+    /// Revoke one of the user's sessions by its ID ("sign out that device"); another user's, or
+    /// one already gone, is `Err(AuthError::NotFound)`.
+    pub async fn revoke_user_session(&self, user: &User, session_id: &str) -> Result<()> {
+        let sess = self
+            .store
+            .session_by_id(session_id, self.now_unix())
+            .await?;
+        if sess.user_id != user.id {
+            return Err(AuthError::NotFound);
+        }
+        self.revoke_session(&sess).await
+    }
+
+    /// Revoke every session of the user but `keep` ("sign out everywhere else"); how many.
+    pub async fn revoke_other_sessions(&self, user: &User, keep: &Session) -> Result<usize> {
+        let mut n = 0;
+        for sess in self
+            .store
+            .sessions_by_user(user.id, self.now_unix())
+            .await?
+        {
+            if sess.id != keep.id {
+                self.revoke_session(&sess).await?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Revoke every session of the user, the asking one included ("sign out everywhere").
+    pub async fn revoke_all_sessions(&self, user_id: i64) -> Result<usize> {
+        for sess in self
+            .store
+            .sessions_by_user(user_id, self.now_unix())
+            .await?
+        {
+            self.dbsc.revoke("reg", &sess.id);
+            if let Some(ref dbsc_id) = sess.dbsc_id {
+                self.dbsc.revoke("ref", dbsc_id);
+            }
+            self.step_up.revoke_session(&sess.id);
+        }
+        self.store.delete_user_sessions(user_id).await
+    }
+
+    /// Note where a session started (the HTTP layer's, as it starts one): the client's IP and
+    /// `User-Agent`, kept to 64 and 256 characters, shown by [`Self::list_sessions`].
+    pub async fn note_session_client(
+        &self,
+        session_id: &str,
+        client_ip: &str,
+        user_agent: &str,
+    ) -> Result<()> {
+        let clip = |v: &str, n: usize| v.trim().chars().take(n).collect::<String>();
+        self.store
+            .set_session_client(session_id, &clip(client_ip, 64), &clip(user_agent, 256))
+            .await
     }
 
     /// Revoke a session, deleting its row and any bound DBSC public key as well as

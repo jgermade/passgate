@@ -155,6 +155,12 @@ const MIGRATIONS: &[&str] = &[
     DROP TABLE PFX_user_totp;
     ALTER TABLE PFX_user_totp_v5 RENAME TO PFX_user_totp;
     "#,
+    r#"
+    ALTER TABLE PFX_sessions ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE PFX_sessions ADD COLUMN client_ip TEXT;
+    ALTER TABLE PFX_sessions ADD COLUMN user_agent TEXT;
+    UPDATE PFX_sessions SET last_used_at = created_at;
+    "#,
 ];
 
 fn map_err(err: rusqlite::Error) -> AuthError {
@@ -356,7 +362,7 @@ fn scan_totp(row: &Row<'_>, offset: usize) -> rusqlite::Result<TotpRecord> {
 const SESSION_SELECT: &str = "
     SELECT s.id, s.user_id, s.csrf_token, s.created_at, s.expires_at,
            s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg,
-           s.bearer
+           s.bearer, s.last_used_at, s.client_ip, s.user_agent
     FROM PFX_sessions s ";
 
 fn scan_session(row: &Row<'_>) -> rusqlite::Result<Session> {
@@ -372,6 +378,9 @@ fn scan_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         dbsc_public_key: row.get(8)?,
         dbsc_alg: row.get(9)?,
         bearer: row.get::<_, i64>(10)? != 0,
+        last_used_at: row.get(11)?,
+        client_ip: row.get(12)?,
+        user_agent: row.get(13)?,
         prev_token_used: false,
         cookie_extended: false,
     })
@@ -868,14 +877,17 @@ impl SessionStore for SqliteStore {
             dbsc_public_key: None,
             dbsc_alg: None,
             bearer,
+            last_used_at: now_unix,
+            client_ip: None,
+            user_agent: None,
             prev_token_used: false,
             cookie_extended: false,
         };
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction().map_err(map_err)?;
         tx.execute(
-            &self.q("INSERT INTO PFX_sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at, bearer)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+            &self.q("INSERT INTO PFX_sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at, bearer, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5)"),
             params![
                 sess.id,
                 tok_hash.as_slice(),
@@ -1017,7 +1029,7 @@ impl SessionStore for SqliteStore {
                 &self.q("UPDATE PFX_sessions
                  SET prev_token_hash = token_hash, prev_token_expires_at = ?1,
                      token_hash = ?2, expires_at = ?3, idle_expires_at = ?4,
-                     dbsc_id = ?5, dbsc_public_key = ?6, dbsc_alg = ?7
+                     dbsc_id = ?5, dbsc_public_key = ?6, dbsc_alg = ?7, last_used_at = ?9
                  WHERE id = ?8 AND dbsc_public_key IS NULL"),
                 params![
                     prev_exp,
@@ -1027,7 +1039,8 @@ impl SessionStore for SqliteStore {
                     dbsc_id,
                     pub_key_jwk,
                     alg,
-                    session_id
+                    session_id,
+                    now_unix
                 ],
             )
             .map_err(map_err)?;
@@ -1079,14 +1092,15 @@ impl SessionStore for SqliteStore {
             tx.execute(
                 &self.q("UPDATE PFX_sessions
                  SET prev_token_hash = token_hash, prev_token_expires_at = ?1,
-                     token_hash = ?2, expires_at = ?3, idle_expires_at = ?4
+                     token_hash = ?2, expires_at = ?3, idle_expires_at = ?4, last_used_at = ?6
                  WHERE id = ?5 AND dbsc_public_key IS NOT NULL"),
                 params![
                     prev_exp,
                     tok_hash.as_slice(),
                     cookie_exp,
                     idle_exp,
-                    session_id
+                    session_id,
+                    now_unix
                 ],
             )
             .map_err(map_err)?
@@ -1094,9 +1108,15 @@ impl SessionStore for SqliteStore {
             tx.execute(
                 &self.q("UPDATE PFX_sessions
                  SET prev_token_hash = NULL, prev_token_expires_at = 0,
-                     token_hash = ?1, expires_at = ?2, idle_expires_at = ?3
+                     token_hash = ?1, expires_at = ?2, idle_expires_at = ?3, last_used_at = ?5
                  WHERE id = ?4 AND dbsc_public_key IS NOT NULL"),
-                params![tok_hash.as_slice(), cookie_exp, idle_exp, session_id],
+                params![
+                    tok_hash.as_slice(),
+                    cookie_exp,
+                    idle_exp,
+                    session_id,
+                    now_unix
+                ],
             )
             .map_err(map_err)?
         };
@@ -1144,7 +1164,7 @@ impl SessionStore for SqliteStore {
             .execute(
                 &self.q("UPDATE PFX_sessions
                  SET id = ?1, token_hash = ?2, prev_token_hash = NULL, prev_token_expires_at = 0,
-                     csrf_token = ?3, expires_at = ?4, idle_expires_at = ?5
+                     csrf_token = ?3, expires_at = ?4, idle_expires_at = ?5, last_used_at = ?7
                  WHERE id = ?6"),
                 params![
                     new_id,
@@ -1152,7 +1172,8 @@ impl SessionStore for SqliteStore {
                     new_csrf,
                     cookie_exp,
                     idle_exp,
-                    old_session_id
+                    old_session_id,
+                    now_unix
                 ],
             )
             .map_err(map_err)?;
@@ -1162,6 +1183,7 @@ impl SessionStore for SqliteStore {
         tx.commit().map_err(map_err)?;
         sess.id = new_id;
         sess.csrf_token = new_csrf;
+        sess.last_used_at = now_unix;
         sess.expires_at = cookie_exp;
         sess.idle_expires_at = idle_exp;
         Ok((new_token, sess))
@@ -1184,7 +1206,8 @@ impl SessionStore for SqliteStore {
                      expires_at = CASE
                          WHEN ?2 < (CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END) THEN ?2
                          ELSE (CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END)
-                     END
+                     END,
+                     last_used_at = ?4
                  WHERE id = ?3 AND dbsc_public_key IS NULL
                    AND expires_at > ?4 AND idle_expires_at > ?4 AND absolute_expires_at > ?4
                  RETURNING expires_at"),
@@ -1206,7 +1229,8 @@ impl SessionStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
             &self.q("UPDATE PFX_sessions
-             SET idle_expires_at = CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END
+             SET idle_expires_at = CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END,
+                 last_used_at = ?3
              WHERE id = ?2 AND idle_expires_at > ?3 AND absolute_expires_at > ?3"),
             params![new_idle, session_id, now_unix],
         )
@@ -1245,5 +1269,36 @@ impl SessionStore for SqliteStore {
             params![user_id],
         )
         .map_err(map_err)
+    }
+
+    async fn sessions_by_user(&self, user_id: i64, now_unix: i64) -> Result<Vec<Session>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare(&self.q(&format!(
+                "{SESSION_SELECT} WHERE s.user_id = ?1 AND s.idle_expires_at > ?2
+                   AND s.absolute_expires_at > ?2
+                   AND (s.dbsc_public_key IS NOT NULL OR s.expires_at > ?2)
+                 ORDER BY s.created_at DESC, s.id"
+            )))
+            .map_err(map_err)?;
+        let rows = stmt
+            .query_map(params![user_id, now_unix], scan_session)
+            .map_err(map_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_err)
+    }
+
+    async fn set_session_client(
+        &self,
+        session_id: &str,
+        client_ip: &str,
+        user_agent: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            &self.q("UPDATE PFX_sessions SET client_ip = NULLIF(?1, ''), user_agent = NULLIF(?2, '') WHERE id = ?3"),
+            params![client_ip, user_agent, session_id],
+        )
+        .map_err(map_err)?;
+        Ok(())
     }
 }

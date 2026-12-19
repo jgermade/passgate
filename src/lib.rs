@@ -40,8 +40,8 @@ pub use email::{
 };
 pub use error::{AuthError, Result};
 pub use service::{
-    DbscRefreshOutcome, EmailPolicy, LoginOutcome, PassGate, PasswordSignupOutcome, StartedSession,
-    StepUpResult, TotpConfirmResult, TotpSetup,
+    DbscRefreshOutcome, EmailPolicy, LoginOutcome, PassGate, PasswordSignupOutcome, SessionInfo,
+    StartedSession, StepUpResult, TotpConfirmResult, TotpSetup,
 };
 pub use stepup::STEP_UP_HEADER;
 pub use store::{

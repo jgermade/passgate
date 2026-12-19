@@ -840,3 +840,150 @@ async fn handlers_on_routes_of_your_own() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(read_json(resp).await["user"]["email"], "alice@example.com");
 }
+
+/// A user signed in on two devices lists both (where from, which is this one), signs the other
+/// out, and cannot touch another user's session.
+#[tokio::test]
+async fn sessions_listed_and_revoked() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let mailer = Arc::new(MemoryMailer::new());
+    let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x77; 32]).unwrap();
+    let auth = Arc::new(PassGate::new(cfg, store, mailer.clone()).unwrap());
+    let app = passgate::axum::router(auth.clone());
+
+    let req = |method: &str, uri: &str, jar: &CookieJar, csrf: &str, ua: &str, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(ORIGIN, ORIGIN_URL)
+            .header(COOKIE, jar.header_value())
+            .header("x-csrf-token", csrf)
+            .header("user-agent", ua)
+            .header("x-forwarded-for", "203.0.113.9")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let sign_in = |email: &'static str, ua: &'static str| {
+        let app = app.clone();
+        let mailer = mailer.clone();
+        async move {
+            let mut jar = CookieJar::default();
+            let resp = app
+                .clone()
+                .oneshot(req(
+                    "POST",
+                    "/api/login/email",
+                    &jar,
+                    "",
+                    ua,
+                    format!(r#"{{"email":"{email}"}}"#),
+                ))
+                .await
+                .unwrap();
+            jar.absorb(resp.headers());
+            let code = mailer.last().unwrap().code;
+            let resp = app
+                .oneshot(req(
+                    "POST",
+                    "/api/login/code",
+                    &jar,
+                    "",
+                    ua,
+                    format!(r#"{{"code":"{code}"}}"#),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            jar.absorb(resp.headers());
+            let csrf = read_json(resp).await["csrf"].as_str().unwrap().to_string();
+            (jar, csrf)
+        }
+    };
+
+    let (laptop, laptop_csrf) = sign_in("alice@example.com", "Laptop/1.0").await;
+    let (phone, _) = sign_in("alice@example.com", "Phone/2.0").await;
+    let (mallory, mallory_csrf) = sign_in("mallory@example.com", "Evil/0.1").await;
+
+    let resp = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/api/account/sessions",
+            &laptop,
+            "",
+            "Laptop/1.0",
+            String::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let list = read_json(resp).await["sessions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(list.len(), 2);
+    let mine = list.iter().find(|s| s["current"] == true).unwrap();
+    assert_eq!(mine["user_agent"], "Laptop/1.0");
+    assert_eq!(mine["client_ip"], "203.0.113.9");
+    let other = list.iter().find(|s| s["current"] == false).unwrap();
+    assert_eq!(other["user_agent"], "Phone/2.0");
+    let other_id = other["id"].as_str().unwrap().to_string();
+
+    // Another user cannot revoke it.
+    let resp = app
+        .clone()
+        .oneshot(req(
+            "DELETE",
+            &format!("/api/account/sessions/{other_id}"),
+            &mallory,
+            &mallory_csrf,
+            "Evil/0.1",
+            String::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Signing out everywhere else leaves the laptop alone.
+    let resp = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/api/account/sessions/revoke-others",
+            &laptop,
+            &laptop_csrf,
+            "Laptop/1.0",
+            String::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["revoked"], 1);
+    let resp = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/api/account",
+            &phone,
+            "",
+            "Phone/2.0",
+            String::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/api/account",
+            &laptop,
+            "",
+            "Laptop/1.0",
+            String::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

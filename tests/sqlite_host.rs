@@ -60,7 +60,7 @@ async fn prefixed_tables_beside_the_application_s() {
         let applied: i64 = guard
             .query_row("SELECT COUNT(*) FROM auth_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(applied, 5);
+        assert_eq!(applied, 6);
         guard
             .execute("INSERT INTO songs (title) VALUES ('Fiction')", [])
             .unwrap();
@@ -103,7 +103,7 @@ async fn a_database_versioned_with_user_version_is_taken_up() {
     let applied: i64 = guard
         .query_row("SELECT COUNT(*) FROM migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(applied, 5);
+    assert_eq!(applied, 6);
     drop(guard);
     let _ = std::fs::remove_file(&dir);
 }
