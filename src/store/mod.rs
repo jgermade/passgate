@@ -135,6 +135,10 @@ pub struct Session {
     pub dbsc_public_key: Option<Vec<u8>>,
     /// JWS algorithm (`"ES256"` or `"RS256"`).
     pub dbsc_alg: Option<String>,
+    /// A bearer session (`Authorization: Bearer`, for native clients): no cookie, no CSRF, no
+    /// DBSC; its token lives as long as the idle window, sliding with use.
+    #[serde(default)]
+    pub bearer: bool,
     /// True when `session_by_token` matched the brief DBSC rotation overlap window.
     #[serde(default, skip_serializing)]
     pub prev_token_used: bool,
@@ -270,7 +274,8 @@ pub trait CredentialStore: Send + Sync {
 /// Sessions: short-lived tokens, idle and absolute ceilings, rotation and DBSC binding.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    /// Create a new session and return `(secret_cookie_token, session)`.
+    /// Create a new session and return `(secret_token, session)`; `bearer` marks a bearer
+    /// session ([`Session::bearer`]), kept across rotations.
     /// Implementations MUST store only a cryptographic hash (SHA-256) of the token.
     async fn create_session(
         &self,
@@ -279,6 +284,7 @@ pub trait SessionStore: Send + Sync {
         cookie_ttl: Duration,
         idle_ttl: Duration,
         max_ttl: Duration,
+        bearer: bool,
     ) -> Result<(String, Session)>;
 
     /// Look up a live session by its short-lived token (or previous token during the brief
@@ -543,9 +549,10 @@ where
         cookie_ttl: Duration,
         idle_ttl: Duration,
         max_ttl: Duration,
+        bearer: bool,
     ) -> Result<(String, Session)> {
         self.sessions
-            .create_session(user_id, now_unix, cookie_ttl, idle_ttl, max_ttl)
+            .create_session(user_id, now_unix, cookie_ttl, idle_ttl, max_ttl, bearer)
             .await
     }
 
@@ -1022,6 +1029,7 @@ impl SessionStore for MemoryStore {
         cookie_ttl: Duration,
         idle_ttl: Duration,
         max_ttl: Duration,
+        bearer: bool,
     ) -> Result<(String, Session)> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
         let abs_exp = now_unix + max_ttl.as_secs() as i64;
@@ -1040,6 +1048,7 @@ impl SessionStore for MemoryStore {
             dbsc_id: None,
             dbsc_public_key: None,
             dbsc_alg: None,
+            bearer,
             prev_token_used: false,
             cookie_extended: false,
         };

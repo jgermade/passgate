@@ -90,6 +90,9 @@ const MIGRATIONS: &[&str] = &[
         recovery_hashes TEXT NOT NULL DEFAULT '[]'
     );
     "#,
+    r#"
+    ALTER TABLE sessions ADD COLUMN bearer INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 fn map_err(err: rusqlite::Error) -> AuthError {
@@ -199,7 +202,8 @@ fn scan_totp(row: &Row<'_>, offset: usize) -> rusqlite::Result<TotpRecord> {
 
 const SESSION_SELECT: &str = "
     SELECT s.id, s.user_id, s.csrf_token, s.created_at, s.expires_at,
-           s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg
+           s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg,
+           s.bearer
     FROM sessions s ";
 
 fn scan_session(row: &Row<'_>) -> rusqlite::Result<Session> {
@@ -214,6 +218,7 @@ fn scan_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         dbsc_id: row.get(7)?,
         dbsc_public_key: row.get(8)?,
         dbsc_alg: row.get(9)?,
+        bearer: row.get::<_, i64>(10)? != 0,
         prev_token_used: false,
         cookie_extended: false,
     })
@@ -682,6 +687,7 @@ impl SessionStore for SqliteStore {
         cookie_ttl: Duration,
         idle_ttl: Duration,
         max_ttl: Duration,
+        bearer: bool,
     ) -> Result<(String, Session)> {
         let abs_exp = now_unix + max_ttl.as_secs() as i64;
         let idle_exp = (now_unix + idle_ttl.as_secs() as i64).min(abs_exp);
@@ -700,14 +706,15 @@ impl SessionStore for SqliteStore {
             dbsc_id: None,
             dbsc_public_key: None,
             dbsc_alg: None,
+            bearer,
             prev_token_used: false,
             cookie_extended: false,
         };
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction().map_err(map_err)?;
         tx.execute(
-            "INSERT INTO sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at, bearer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 sess.id,
                 tok_hash.as_slice(),
@@ -716,7 +723,8 @@ impl SessionStore for SqliteStore {
                 sess.created_at,
                 sess.expires_at,
                 sess.idle_expires_at,
-                sess.absolute_expires_at
+                sess.absolute_expires_at,
+                i64::from(sess.bearer)
             ],
         )
         .map_err(map_err)?;

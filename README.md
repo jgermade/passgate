@@ -223,6 +223,25 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` (Go) ex
 | `POST /auth/dbsc/register` | Session cookie | Bind ES256/RS256 public JWK to session, return DBSC instructions |
 | `POST /auth/dbsc/refresh` | `Sec-Secure-Session-Id` | Issue challenge (`403`), retry stale cached challenge (`403`), rotate short cookie (`200`), or terminate (`401`) |
 
+### Bearer sessions (native clients)
+
+With `AuthConfig::bearer_sessions = true` (Rust only for now; off by default), a native client
+(a mobile or desktop app with no browser cookie jar) runs the same endpoints without cookies:
+
+- It sends `X-Session-Transport: bearer` on login requests. No `Origin` is needed, and the
+  request's cookies are ignored.
+- Where a browser would get a flow cookie (email OTP, 2FA, passkey ceremony), it gets an
+  `X-PassGate-Flow: name=value` header and echoes it back on the flow's next request.
+- A login that completes returns `{"user", "token", "expires_at"}` in place of a session
+  cookie and `csrf`. That is a bearer session: it has no DBSC, and its token lasts the idle
+  window (`24h`), sliding with use up to the absolute ceiling (`7d`).
+- On protected routes it sends `Authorization: Bearer <token>`. No CSRF token is needed: nothing
+  is ambient, since browsers never send this header on their own. `POST /api/logout` revokes it.
+
+A bearer token is refused as a cookie, and a cookie session's token is refused as a bearer
+token. In Rust, `PassGate::start_bearer_session`, `authenticate_bearer` and
+`exchange_for_bearer` expose the same flow outside axum.
+
 ## Security model and limitations
 
 **What `passgate` protects against:**

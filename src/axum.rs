@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::header::{CACHE_CONTROL, COOKIE, ORIGIN, REFERER, SET_COOKIE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN, REFERER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -23,6 +23,12 @@ use crate::stepup::STEP_UP_HEADER;
 use crate::store::{AuthStore, PasskeyRecord, Session, User};
 
 const CSRF_HEADER: &str = "X-CSRF-Token";
+/// Request header asking a login for a bearer session (`bearer`) in place of cookies.
+pub const TRANSPORT_HEADER: &str = "X-Session-Transport";
+/// Header carrying a flow's state (`name=value`) for a native client, in place of a cookie:
+/// sent by the server where it would set the cookie (an empty value clears it), echoed by the
+/// client on the flow's next request.
+pub const FLOW_HEADER: &str = "X-PassGate-Flow";
 const CORP_HEADER: &str = "Cross-Origin-Resource-Policy";
 
 /// Authenticated session and user inserted into request extensions by [`require_user`].
@@ -157,6 +163,25 @@ fn check_same_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
     false
 }
 
+/// The token of an `Authorization: Bearer` header.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = raw.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+/// Whether a request is a native client's, answered with bearer tokens and flow headers in
+/// place of cookies: bearer sessions enabled, and a bearer token or `X-Session-Transport: bearer`.
+fn wants_bearer<S: AuthStore, M: Mailer>(auth: &PassGate<S, M>, headers: &HeaderMap) -> bool {
+    auth.config().bearer_sessions
+        && (bearer_token(headers).is_some()
+            || headers
+                .get(TRANSPORT_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("bearer")))
+}
+
 /// Build an Axum [`Router`] exposing all composable auth endpoints (Email+OTP,
 /// Password, TOTP, WebAuthn passkeys, 2FA, step-up, and DBSC).
 pub fn router<S, M>(auth: Arc<PassGate<S, M>>) -> Router
@@ -250,7 +275,118 @@ where
         .merge(public_login)
         .merge(protected_user)
         .merge(dbsc_routes)
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            bearer_transport::<S, M>,
+        ))
         .with_state(auth)
+}
+
+/// Middleware serving native clients with bearer sessions ([`crate::AuthConfig::bearer_sessions`]),
+/// for requests carrying `Authorization: Bearer` or `X-Session-Transport: bearer`; others pass
+/// untouched. Applied by [`router`]; the same flows as a browser's, cookies swapped for headers:
+///
+/// - Coming in, the request's cookies are dropped (nothing ambient: no CSRF to guard against),
+///   and each `X-PassGate-Flow: name=value` header becomes a cookie for the flow's handler.
+/// - Going out, each flow cookie set becomes an `X-PassGate-Flow` header; a session started
+///   becomes a bearer session, its token in the JSON body (`token`, `expires_at`) in place of
+///   `csrf`; DBSC's registration header is dropped.
+pub async fn bearer_transport<S, M>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    mut req: Request,
+    next: Next,
+) -> Response
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    if !wants_bearer(&auth, req.headers()) {
+        return next.run(req).await;
+    }
+    let names = auth.config().cookie_names();
+    let flow_names = [
+        &names.email_login,
+        &names.passkey,
+        &names.step_up,
+        &names.mfa,
+        &names.email_verify,
+    ];
+    let flows: Vec<String> = req
+        .headers()
+        .get_all(FLOW_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            let name = name.trim();
+            (flow_names.iter().any(|n| n.as_str() == name) && !value.trim().is_empty())
+                .then(|| format!("{name}={}", value.trim()))
+        })
+        .collect();
+    req.headers_mut().remove(COOKIE);
+    if !flows.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&flows.join("; "))
+    {
+        req.headers_mut().insert(COOKIE, val);
+    }
+
+    let resp = next.run(req).await;
+    let (mut parts, body) = resp.into_parts();
+    let set: Vec<String> = parts
+        .headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    parts.headers.remove(SET_COOKIE);
+    parts
+        .headers
+        .remove(HeaderName::from_static("secure-session-registration"));
+    let mut session_token = None;
+    for raw in set {
+        let Some((name, value)) = raw.split(';').next().and_then(|p| p.split_once('=')) else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name == names.session {
+            if !value.is_empty() {
+                session_token = Some(value.to_string());
+            }
+        } else if flow_names.iter().any(|n| n.as_str() == name)
+            && let Ok(val) = HeaderValue::from_str(&format!("{name}={value}"))
+        {
+            parts
+                .headers
+                .append(HeaderName::from_static("x-passgate-flow"), val);
+        }
+    }
+    let Some(token) = session_token else {
+        return Response::from_parts(parts, body);
+    };
+    let started = match auth.exchange_for_bearer(&token).await {
+        Ok(started) => started,
+        Err(err) => return map_error(err),
+    };
+    let bytes = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .unwrap_or_default();
+    let mut json = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = json.as_object_mut() {
+        obj.remove("csrf");
+        obj.insert("token".into(), started.cookie_token.into());
+        obj.insert("expires_at".into(), started.session.expires_at.into());
+    }
+    parts.headers.remove(CSRF_HEADER);
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, axum::body::Body::from(json.to_string()))
 }
 
 /// Middleware enforcing same-origin (`Origin` or `Referer`) on unauthenticated POST/DELETE endpoints.
@@ -263,7 +399,9 @@ where
     S: AuthStore + 'static,
     M: Mailer + 'static,
 {
-    if !check_same_origin(req.headers(), &auth.config().origin()) {
+    if !wants_bearer(&auth, req.headers())
+        && !check_same_origin(req.headers(), &auth.config().origin())
+    {
         return json_error(StatusCode::FORBIDDEN, "Cross-origin request blocked.");
     }
     next.run(req).await
@@ -271,6 +409,10 @@ where
 
 /// Middleware authenticating the short-lived session cookie, enforcing `Origin` + `X-CSRF-Token`
 /// on state-changing methods, and inserting [`Authenticated`] into request extensions.
+///
+/// With [`crate::AuthConfig::bearer_sessions`], an `Authorization: Bearer` header is taken
+/// instead: a bearer session's token, no cookie read, no `Origin` or CSRF check (a header the
+/// browser never sends by itself).
 pub async fn require_user<S, M>(
     State(auth): State<Arc<PassGate<S, M>>>,
     mut req: Request,
@@ -280,6 +422,16 @@ where
     S: AuthStore + 'static,
     M: Mailer + 'static,
 {
+    if auth.config().bearer_sessions
+        && let Some(token) = bearer_token(req.headers())
+    {
+        let (session, user) = match auth.authenticate_bearer(token).await {
+            Ok(pair) => pair,
+            Err(err) => return map_error(err),
+        };
+        req.extensions_mut().insert(Authenticated { session, user });
+        return next.run(req).await;
+    }
     let names = auth.config().cookie_names();
     let Some(token) = read_cookie(req.headers(), &names.session) else {
         return map_error(AuthError::Unauthenticated);

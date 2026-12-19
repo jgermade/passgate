@@ -31,13 +31,15 @@ pub type EmailPolicy = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Result of establishing or rotating a browser session.
 #[derive(Debug, Clone)]
 pub struct StartedSession {
-    /// Secret session cookie value (short-lived).
+    /// Secret session token: the session cookie's value (short-lived), or a bearer session's
+    /// token ([`Session::bearer`]).
     pub cookie_token: String,
     /// Persisted session metadata.
     pub session: Session,
     /// Authenticated user.
     pub user: User,
-    /// `Secure-Session-Registration` header value to advertise DBSC on initial login.
+    /// `Secure-Session-Registration` header value to advertise DBSC on initial login (never
+    /// for a bearer session).
     pub dbsc_registration_header: Option<String>,
 }
 
@@ -955,6 +957,52 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         user: &User,
         previous_session_token: Option<&str>,
     ) -> Result<StartedSession> {
+        self.open_session(user, previous_session_token, false).await
+    }
+
+    /// Establish a bearer session for `user` (a native client's: `Authorization: Bearer`),
+    /// revoking the session of `previous_session_token` if given. Its token lives as long as the
+    /// idle window, sliding with use up to the absolute ceiling; no cookie, CSRF token or DBSC.
+    pub async fn start_bearer_session(
+        &self,
+        user: &User,
+        previous_session_token: Option<&str>,
+    ) -> Result<StartedSession> {
+        self.open_session(user, previous_session_token, true).await
+    }
+
+    /// Trade the session of `token` for a bearer session of the same user (the HTTP layer's,
+    /// once a login answered a native client): a cookie session is revoked and a bearer one
+    /// started; a bearer session is returned as it is.
+    pub async fn exchange_for_bearer(&self, token: &str) -> Result<StartedSession> {
+        let now = self.now_unix();
+        let sess = self
+            .store
+            .session_by_token(token, now)
+            .await
+            .map_err(|e| match e {
+                AuthError::NotFound => AuthError::Unauthenticated,
+                other => other,
+            })?;
+        let user = self.session_user(&sess).await?;
+        if sess.bearer {
+            return Ok(StartedSession {
+                cookie_token: token.to_string(),
+                session: sess,
+                user,
+                dbsc_registration_header: None,
+            });
+        }
+        self.revoke_session(&sess).await?;
+        self.open_session(&user, None, true).await
+    }
+
+    async fn open_session(
+        &self,
+        user: &User,
+        previous_session_token: Option<&str>,
+        bearer: bool,
+    ) -> Result<StartedSession> {
         if user.disabled {
             return Err(AuthError::Forbidden("account is disabled".into()));
         }
@@ -972,20 +1020,32 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .create_session(
                 user.id,
                 now,
-                self.cfg.session_cookie_ttl,
+                self.token_ttl(bearer),
                 self.cfg.session_idle_ttl,
                 self.cfg.session_max_ttl,
+                bearer,
             )
             .await?;
         self.store.record_login(user.id, now).await?;
-        let challenge = self.dbsc.issue("reg", &session.id, now);
-        let reg_hdr = format_registration_header(&self.cfg.dbsc_register_path, &challenge);
+        let dbsc_registration_header = (!bearer).then(|| {
+            let challenge = self.dbsc.issue("reg", &session.id, now);
+            format_registration_header(&self.cfg.dbsc_register_path, &challenge)
+        });
         Ok(StartedSession {
             cookie_token,
             session,
             user: user.clone(),
-            dbsc_registration_header: Some(reg_hdr),
+            dbsc_registration_header,
         })
+    }
+
+    /// How long a session's token lives: a cookie's short TTL, or a bearer token's idle window.
+    fn token_ttl(&self, bearer: bool) -> std::time::Duration {
+        if bearer {
+            self.cfg.session_idle_ttl
+        } else {
+            self.cfg.session_cookie_ttl
+        }
     }
 
     /// Authenticate a request by its short-lived session cookie token.
@@ -995,6 +1055,8 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     ///   marks `session.cookie_extended = true` so the HTTP layer re-issues `Set-Cookie`.
     /// - For **DBSC-bound** sessions, only slides `idle_expires_at`; the short
     ///   cookie expiry is never extended without cryptographic proof at `/auth/dbsc/refresh`.
+    ///
+    /// A bearer session's token is refused here ([`Self::authenticate_bearer`]).
     pub async fn authenticate_cookie(&self, token: &str) -> Result<(Session, User)> {
         let now = self.now_unix();
         let mut sess = self
@@ -1005,6 +1067,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 AuthError::NotFound => AuthError::Unauthenticated,
                 other => other,
             })?;
+        if sess.bearer {
+            return Err(AuthError::Unauthenticated);
+        }
         let user = self.session_user(&sess).await?;
         let idle_secs = self.cfg.session_idle_ttl.as_secs() as i64;
         let cookie_secs = self.cfg.session_cookie_ttl.as_secs() as i64;
@@ -1033,6 +1098,42 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 .store
                 .touch_session_idle(&sess.id, now, self.cfg.session_idle_ttl)
                 .await;
+        }
+        Ok((sess, user))
+    }
+
+    /// Authenticate a request by a bearer session's token (`Authorization: Bearer`). The token
+    /// slides with use: with less than half the idle window left, its expiry moves a whole
+    /// window on (never past `absolute_expires_at`). A cookie session's token is refused.
+    pub async fn authenticate_bearer(&self, token: &str) -> Result<(Session, User)> {
+        let now = self.now_unix();
+        let mut sess = self
+            .store
+            .session_by_token(token, now)
+            .await
+            .map_err(|e| match e {
+                AuthError::NotFound => AuthError::Unauthenticated,
+                other => other,
+            })?;
+        if !sess.bearer {
+            return Err(AuthError::Unauthenticated);
+        }
+        let user = self.session_user(&sess).await?;
+        let idle_secs = self.cfg.session_idle_ttl.as_secs() as i64;
+        if sess.expires_at < sess.absolute_expires_at
+            && (sess.expires_at - now) < idle_secs / 2
+            && let Ok(Some(new_exp)) = self
+                .store
+                .extend_unbound_session(
+                    &sess.id,
+                    now,
+                    self.cfg.session_idle_ttl,
+                    self.cfg.session_idle_ttl,
+                )
+                .await
+        {
+            sess.expires_at = new_exp;
+            sess.idle_expires_at = new_exp;
         }
         Ok((sess, user))
     }
@@ -1506,7 +1607,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .rotate_session(
                 &sess.id,
                 now,
-                self.cfg.session_cookie_ttl,
+                self.token_ttl(sess.bearer),
                 self.cfg.session_idle_ttl,
             )
             .await?;

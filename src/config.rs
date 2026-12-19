@@ -110,6 +110,10 @@ pub struct AuthConfig {
     pub dbsc_register_path: String,
     /// Path where DBSC refresh is mounted (default `"/auth/dbsc/refresh"`).
     pub dbsc_refresh_path: String,
+    /// Accept bearer sessions for native clients (default `false`): `Authorization: Bearer`
+    /// on protected routes, and logins answering `X-Session-Transport: bearer` with a token in
+    /// place of cookies (see the `axum` module).
+    pub bearer_sessions: bool,
 }
 
 /// Resolved cookie names for all `passgate` cookies.
@@ -157,6 +161,7 @@ impl AuthConfig {
             dbsc_allowed_refresh_initiators: Vec::new(),
             dbsc_register_path: "/auth/dbsc/register".to_string(),
             dbsc_refresh_path: "/auth/dbsc/refresh".to_string(),
+            bearer_sessions: false,
         };
         cfg.validate()?;
         Ok(cfg)

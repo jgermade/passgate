@@ -592,3 +592,142 @@ async fn full_axum_sqlite_flow_dbsc_and_step_up() {
         assert!(refreshed_hdr.contains("Max-Age=600"));
     }
 }
+
+// A native client: the same login as a browser's, cookies swapped for headers, then a bearer
+// session on protected routes with no Origin and no CSRF token.
+#[tokio::test]
+async fn bearer_sessions_for_native_clients() {
+    let clock = Arc::new(MockClock::now());
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let mailer = Arc::new(MemoryMailer::new());
+    let mut cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x55; 32]).unwrap();
+    cfg.bearer_sessions = true;
+    let auth = Arc::new(
+        PassGate::new(cfg, store.clone(), mailer.clone())
+            .unwrap()
+            .with_clock(clock.clone()),
+    );
+    let app = passgate::axum::router(auth.clone());
+
+    // No Origin: a native client's login asks for bearer transport.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/login/email")
+                .header("x-session-transport", "bearer")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"email":"nat@example.com"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get(SET_COOKIE).is_none());
+    let flow = resp
+        .headers()
+        .get("x-passgate-flow")
+        .expect("flow header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(flow.starts_with("__Host-passgate-email="));
+
+    let code = mailer.last().expect("otp sent").code;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/login/code")
+                .header("x-session-transport", "bearer")
+                .header("x-passgate-flow", &flow)
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get(SET_COOKIE).is_none());
+    assert!(resp.headers().get("secure-session-registration").is_none());
+    let body = read_json(resp).await;
+    assert!(body.get("csrf").is_none());
+    assert_eq!(body["user"]["email"], "nat@example.com");
+    let token = body["token"].as_str().expect("bearer token").to_string();
+    // The token lives the idle window (24h by default), not the cookie's 10 minutes.
+    assert!(body["expires_at"].as_i64().unwrap() >= clock.now_unix() + 23 * 3600);
+
+    // Protected routes: the bearer header alone; a POST needs no Origin or CSRF token.
+    let account = |tok: String| {
+        Request::builder()
+            .method("GET")
+            .uri("/api/account")
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let resp = app.clone().oneshot(account(token.clone())).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // The bearer token is no cookie.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/account")
+                .header(COOKIE, format!("__Host-passgate={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // It slides: an hour before the idle window ends, a request moves it a whole window on.
+    clock.advance(Duration::from_secs(23 * 3600));
+    let resp = app.clone().oneshot(account(token.clone())).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    clock.advance(Duration::from_secs(12 * 3600));
+    let resp = app.clone().oneshot(account(token.clone())).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/logout")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let resp = app.clone().oneshot(account(token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+// Without `bearer_sessions` the header is ignored: no Origin, no login.
+#[tokio::test]
+async fn bearer_transport_off_by_default() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x56; 32]).unwrap();
+    let auth = Arc::new(PassGate::new(cfg, store, Arc::new(MemoryMailer::new())).unwrap());
+    let resp = passgate::axum::router(auth)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/login/email")
+                .header("x-session-transport", "bearer")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"email":"nat@example.com"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
