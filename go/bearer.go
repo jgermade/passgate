@@ -2,7 +2,6 @@ package passgate
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -115,19 +114,20 @@ func (s *Service) BearerTransport(next http.Handler) http.Handler {
 			_, _ = w.Write(rec.body.Bytes())
 			return
 		}
-		s.writeBearerSession(w, r.Context(), sessionToken, rec)
+		s.writeBearerSession(w, r, sessionToken, rec)
 	})
 }
 
 // writeBearerSession answers a login that started a session with a bearer session
 // for the same user, its token in the body in place of the CSRF token.
-func (s *Service) writeBearerSession(w http.ResponseWriter, ctx context.Context, token string, rec *recordedResponse) {
-	started, err := s.ExchangeForBearer(ctx, token)
+func (s *Service) writeBearerSession(w http.ResponseWriter, r *http.Request, token string, rec *recordedResponse) {
+	started, err := s.ExchangeForBearer(r.Context(), token)
 	if err != nil {
 		w.Header().Del("Content-Length")
 		s.writeAuthError(w, err)
 		return
 	}
+	_ = s.NoteSessionClient(r.Context(), started.Session.ID, clientIP(r), r.UserAgent())
 	body := map[string]any{}
 	if err := json.Unmarshal(rec.body.Bytes(), &body); err != nil {
 		body = map[string]any{}

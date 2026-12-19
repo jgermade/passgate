@@ -143,6 +143,10 @@ var migrations = []string{
 	INSERT INTO PFX_user_totp_v5 SELECT user_id, secret_enc, confirmed_at, last_step, recovery_hashes FROM PFX_user_totp;
 	DROP TABLE PFX_user_totp;
 	ALTER TABLE PFX_user_totp_v5 RENAME TO PFX_user_totp;`,
+	`ALTER TABLE PFX_sessions ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE PFX_sessions ADD COLUMN client_ip TEXT;
+	ALTER TABLE PFX_sessions ADD COLUMN user_agent TEXT;
+	UPDATE PFX_sessions SET last_used_at = created_at;`,
 }
 
 // Open opens (creating if needed) a SQLite database at path and runs migrations.
@@ -389,16 +393,18 @@ func scanTOTP(row scanner) (*passgate.TOTPRecord, error) {
 
 const sessionSelect = `
 	SELECT id, user_id, csrf_token, created_at, expires_at,
-	       idle_expires_at, absolute_expires_at, dbsc_id, dbsc_public_key, dbsc_alg, bearer
+	       idle_expires_at, absolute_expires_at, dbsc_id, dbsc_public_key, dbsc_alg, bearer,
+	       last_used_at, client_ip, user_agent
 	FROM PFX_sessions `
 
 func scanSession(row scanner) (*passgate.Session, error) {
 	var sess passgate.Session
-	var sCreated, sExp, sIdle, sAbs int64
-	var dbscID sql.NullString
+	var sCreated, sExp, sIdle, sAbs, sUsed int64
+	var dbscID, clientIP, userAgent sql.NullString
 	if err := row.Scan(
 		&sess.ID, &sess.UserID, &sess.CSRFToken, &sCreated, &sExp,
 		&sIdle, &sAbs, &dbscID, &sess.DBSCPublicKey, &sess.DBSCAlg, &sess.Bearer,
+		&sUsed, &clientIP, &userAgent,
 	); err != nil {
 		return nil, mapNotFound(err)
 	}
@@ -406,6 +412,9 @@ func scanSession(row scanner) (*passgate.Session, error) {
 	sess.ExpiresAt = fromUnix(sExp)
 	sess.IdleExpiresAt = fromUnix(sIdle)
 	sess.AbsoluteExpiresAt = fromUnix(sAbs)
+	sess.LastUsedAt = fromUnix(sUsed)
+	sess.ClientIP = clientIP.String
+	sess.UserAgent = userAgent.String
 	if dbscID.Valid {
 		sess.DBSCID = dbscID.String
 	}
@@ -773,12 +782,13 @@ func (s *Store) CreateSession(ctx context.Context, userID int64, now time.Time, 
 		IdleExpiresAt:     idleExp,
 		AbsoluteExpiresAt: absExp,
 		Bearer:            bearer,
+		LastUsedAt:        now,
 	}
 	if _, err := s.exec(ctx, `
-		INSERT INTO PFX_sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at, bearer)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO PFX_sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at, bearer, last_used_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.ID, h[:], userID, sess.CSRFToken,
-		sess.CreatedAt.Unix(), sess.ExpiresAt.Unix(), sess.IdleExpiresAt.Unix(), sess.AbsoluteExpiresAt.Unix(), bearer); err != nil {
+		sess.CreatedAt.Unix(), sess.ExpiresAt.Unix(), sess.IdleExpiresAt.Unix(), sess.AbsoluteExpiresAt.Unix(), bearer, now.Unix()); err != nil {
 		return "", nil, err
 	}
 	return token, sess, nil
@@ -864,9 +874,9 @@ func (s *Store) BindSessionDBSC(ctx context.Context, sessionID, alg string, pubK
 	res, err := tx.ExecContext(ctx, `
 		UPDATE PFX_sessions
 		SET prev_token_hash = token_hash, prev_token_expires_at = ?,
-		    token_hash = ?, expires_at = ?, idle_expires_at = ?, dbsc_id = ?, dbsc_public_key = ?, dbsc_alg = ?
+		    token_hash = ?, expires_at = ?, idle_expires_at = ?, dbsc_id = ?, dbsc_public_key = ?, dbsc_alg = ?, last_used_at = ?
 		WHERE id = ? AND dbsc_public_key IS NULL`,
-		prevExp.Unix(), h[:], cookieExp.Unix(), idleExp.Unix(), dbscID, pubKeyJWK, alg, sessionID)
+		prevExp.Unix(), h[:], cookieExp.Unix(), idleExp.Unix(), dbscID, pubKeyJWK, alg, now.Unix(), sessionID)
 	if err != nil {
 		return "", nil, err
 	}
@@ -910,16 +920,16 @@ func (s *Store) RefreshSessionDBSC(ctx context.Context, sessionID string, now ti
 		res, err = tx.ExecContext(ctx, `
 			UPDATE PFX_sessions
 			SET prev_token_hash = token_hash, prev_token_expires_at = ?,
-			    token_hash = ?, expires_at = ?, idle_expires_at = ?
+			    token_hash = ?, expires_at = ?, idle_expires_at = ?, last_used_at = ?
 			WHERE id = ? AND dbsc_public_key IS NOT NULL`,
-			prevExp.Unix(), h[:], cookieExp.Unix(), idleExp.Unix(), sessionID)
+			prevExp.Unix(), h[:], cookieExp.Unix(), idleExp.Unix(), now.Unix(), sessionID)
 	} else {
 		res, err = tx.ExecContext(ctx, `
 			UPDATE PFX_sessions
 			SET prev_token_hash = NULL, prev_token_expires_at = 0,
-			    token_hash = ?, expires_at = ?, idle_expires_at = ?
+			    token_hash = ?, expires_at = ?, idle_expires_at = ?, last_used_at = ?
 			WHERE id = ? AND dbsc_public_key IS NOT NULL`,
-			h[:], cookieExp.Unix(), idleExp.Unix(), sessionID)
+			h[:], cookieExp.Unix(), idleExp.Unix(), now.Unix(), sessionID)
 	}
 	if err != nil {
 		return "", nil, err
@@ -960,9 +970,9 @@ func (s *Store) RotateSession(ctx context.Context, oldSessionID string, now time
 	res, err := tx.ExecContext(ctx, `
 		UPDATE PFX_sessions
 		SET id = ?, token_hash = ?, prev_token_hash = NULL, prev_token_expires_at = 0,
-		    csrf_token = ?, expires_at = ?, idle_expires_at = ?
+		    csrf_token = ?, expires_at = ?, idle_expires_at = ?, last_used_at = ?
 		WHERE id = ?`,
-		newID, h[:], newCSRF, cookieExp.Unix(), idleExp.Unix(), oldSessionID)
+		newID, h[:], newCSRF, cookieExp.Unix(), idleExp.Unix(), now.Unix(), oldSessionID)
 	if err != nil {
 		return "", nil, err
 	}
@@ -991,12 +1001,14 @@ func (s *Store) ExtendUnboundSession(ctx context.Context, sessionID string, now 
 		    expires_at = CASE
 		        WHEN ? < (CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END) THEN ?
 		        ELSE (CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END)
-		    END
+		    END,
+		    last_used_at = ?
 		WHERE id = ? AND dbsc_public_key IS NULL
 		  AND expires_at > ? AND idle_expires_at > ? AND absolute_expires_at > ?
 		RETURNING expires_at`,
 		newIdle, newIdle,
 		newCookie, newIdle, newIdle, newCookie, newIdle, newIdle,
+		nowU,
 		sessionID, nowU, nowU, nowU,
 	).Scan(&outExp)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1013,9 +1025,10 @@ func (s *Store) TouchSessionIdle(ctx context.Context, sessionID string, now time
 	newIdle := now.Add(idleTTL).Unix()
 	_, err := s.exec(ctx, `
 		UPDATE PFX_sessions
-		SET idle_expires_at = CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END
+		SET idle_expires_at = CASE WHEN ? < absolute_expires_at THEN ? ELSE absolute_expires_at END,
+		    last_used_at = ?
 		WHERE id = ? AND idle_expires_at > ? AND absolute_expires_at > ?`,
-		newIdle, newIdle, sessionID, now.Unix(), now.Unix())
+		newIdle, newIdle, now.Unix(), sessionID, now.Unix(), now.Unix())
 	return err
 }
 
@@ -1046,6 +1059,33 @@ func (s *Store) DeleteUserSessions(ctx context.Context, userID int64) (int, erro
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
+}
+
+func (s *Store) SessionsByUser(ctx context.Context, userID int64, now time.Time) ([]*passgate.Session, error) {
+	nowU := now.Unix()
+	rows, err := s.query(ctx, sessionSelect+`
+		WHERE user_id = ? AND idle_expires_at > ? AND absolute_expires_at > ?
+		  AND (dbsc_public_key IS NOT NULL OR expires_at > ?)
+		ORDER BY created_at DESC, id`, userID, nowU, nowU, nowU)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*passgate.Session
+	for rows.Next() {
+		sess, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetSessionClient(ctx context.Context, sessionID, clientIP, userAgent string) error {
+	_, err := s.exec(ctx, `UPDATE PFX_sessions SET client_ip = NULLIF(?, ''), user_agent = NULLIF(?, '') WHERE id = ?`,
+		clientIP, userAgent, sessionID)
+	return err
 }
 
 var _ passgate.Store = (*Store)(nil)

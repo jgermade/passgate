@@ -112,6 +112,13 @@ type Session struct {
 	// CookieExtended is true when AuthenticateCookie slid an active unbound
 	// session's expiry and the HTTP layer should re-emit Set-Cookie.
 	CookieExtended bool `json:"-"`
+	// LastUsedAt is when it was last used: its start, then each time its expiry
+	// slides or its token rotates (so to within a minute or so).
+	LastUsedAt time.Time `json:"last_used_at"`
+	// ClientIP and UserAgent are where it started, as the HTTP layer saw it
+	// (SessionStore.SetSessionClient).
+	ClientIP  string `json:"client_ip,omitempty"`
+	UserAgent string `json:"user_agent,omitempty"`
 }
 
 // DeviceBound reports whether this session is cryptographically bound to a DBSC device key.
@@ -193,6 +200,11 @@ type SessionStore interface {
 	DeleteExpiredSessions(ctx context.Context, now time.Time) (int, error)
 	// DeleteUserSessions revokes every session of a user; returns how many there were.
 	DeleteUserSessions(ctx context.Context, userID int64) (int, error)
+	// SessionsByUser lists the live sessions of a user, newest first.
+	SessionsByUser(ctx context.Context, userID int64, now time.Time) ([]*Session, error)
+	// SetSessionClient notes where a session started: the client's IP and
+	// User-Agent (either may be empty).
+	SetSessionClient(ctx context.Context, sessionID, clientIP, userAgent string) error
 }
 
 // Store is everything passgate keeps: a UserStore, a CredentialStore and a SessionStore. The
@@ -637,6 +649,7 @@ func (m *MemoryStore) CreateSession(_ context.Context, userID int64, now time.Ti
 		IdleExpiresAt:     idleExp,
 		AbsoluteExpiresAt: absExp,
 		Bearer:            bearer,
+		LastUsedAt:        now,
 	}
 	m.sessions[sess.ID] = &memSessionEntry{
 		tokenHash: HashToken(token),
@@ -728,6 +741,7 @@ func (m *MemoryStore) BindSessionDBSC(_ context.Context, sessionID, alg string, 
 	e.tokenHash = HashToken(newToken)
 	e.session.ExpiresAt = cookieExp
 	e.session.IdleExpiresAt = idleExp
+	e.session.LastUsedAt = now
 	e.session.DBSCID = RandomToken(16)
 	e.session.DBSCPublicKey = append([]byte(nil), pubKeyJWK...)
 	e.session.DBSCAlg = alg
@@ -761,6 +775,7 @@ func (m *MemoryStore) RefreshSessionDBSC(_ context.Context, sessionID string, no
 	e.tokenHash = HashToken(newToken)
 	e.session.ExpiresAt = cookieExp
 	e.session.IdleExpiresAt = idleExp
+	e.session.LastUsedAt = now
 	return newToken, cloneSession(e.session), nil
 }
 
@@ -785,6 +800,7 @@ func (m *MemoryStore) RotateSession(_ context.Context, oldSessionID string, now 
 	sess.CSRFToken = RandomToken(32)
 	sess.ExpiresAt = cookieExp
 	sess.IdleExpiresAt = idleExp
+	sess.LastUsedAt = now
 	m.sessions[sess.ID] = &memSessionEntry{
 		tokenHash: HashToken(newToken),
 		session:   sess,
@@ -807,6 +823,7 @@ func (m *MemoryStore) ExtendUnboundSession(_ context.Context, sessionID string, 
 	newCookie := clampTime(now.Add(cookieTTL), newIdle)
 	e.session.IdleExpiresAt = newIdle
 	e.session.ExpiresAt = newCookie
+	e.session.LastUsedAt = now
 	return newCookie, true, nil
 }
 
@@ -820,6 +837,7 @@ func (m *MemoryStore) TouchSessionIdle(_ context.Context, sessionID string, now 
 	now = now.Truncate(time.Second)
 	if now.Before(e.session.IdleExpiresAt) && now.Before(e.session.AbsoluteExpiresAt) {
 		e.session.IdleExpiresAt = clampTime(now.Add(idleTTL), e.session.AbsoluteExpiresAt)
+		e.session.LastUsedAt = now
 	}
 	return nil
 }
@@ -856,6 +874,36 @@ func (m *MemoryStore) DeleteUserSessions(_ context.Context, userID int64) (int, 
 		}
 	}
 	return removed, nil
+}
+
+func (m *MemoryStore) SessionsByUser(_ context.Context, userID int64, now time.Time) ([]*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*Session
+	for _, e := range m.sessions {
+		s := &e.session
+		if s.UserID != userID || !now.Before(s.AbsoluteExpiresAt) || !now.Before(s.IdleExpiresAt) || (!s.DeviceBound() && !now.Before(s.ExpiresAt)) {
+			continue
+		}
+		out = append(out, cloneSession(*s))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) SetSessionClient(_ context.Context, sessionID, clientIP, userAgent string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.sessions[sessionID]; ok {
+		e.session.ClientIP = clientIP
+		e.session.UserAgent = userAgent
+	}
+	return nil
 }
 
 func (m *MemoryStore) DeleteUserCredentials(_ context.Context, userID int64) error {

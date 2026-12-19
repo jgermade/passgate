@@ -125,7 +125,7 @@ func TestSQLiteInTheApplicationsDatabase(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("the application's users table was touched: %d, %v", n, err)
 	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_migrations`).Scan(&n); err != nil || n != 5 {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_migrations`).Scan(&n); err != nil || n != 6 {
 		t.Fatalf("migrations recorded = %d, %v", n, err)
 	}
 	if err := st.Close(); err != nil {
@@ -160,7 +160,7 @@ func TestSQLiteLegacyDatabaseTakenUp(t *testing.T) {
 	}
 	for _, q := range []string{
 		`DROP TABLE migrations`,
-		`PRAGMA user_version = 5`,
+		`PRAGMA user_version = 6`, // the schema it holds: every migration
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(err)
@@ -174,7 +174,44 @@ func TestSQLiteLegacyDatabaseTakenUp(t *testing.T) {
 		t.Fatalf("user after take-up = %+v, %v", got, err)
 	}
 	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM migrations`).Scan(&n); err != nil || n != 5 {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM migrations`).Scan(&n); err != nil || n != 6 {
 		t.Fatalf("migrations recorded = %d, %v", n, err)
+	}
+}
+
+func TestSQLiteSessionsByUser(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", "file::memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	st, err := sqlite.New(ctx, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	u, err := st.EnsureUser(ctx, "a@example.com", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, first, _ := st.CreateSession(ctx, u.ID, now, 10*time.Minute, time.Hour, 24*time.Hour, false)
+	_, second, _ := st.CreateSession(ctx, u.ID, now.Add(time.Second), 10*time.Minute, time.Hour, 24*time.Hour, false)
+	if err := st.SetSessionClient(ctx, first.ID, "203.0.113.9", "Laptop/1.0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TouchSessionIdle(ctx, first.ID, now.Add(2*time.Minute), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	list, err := st.SessionsByUser(ctx, u.ID, now.Add(2*time.Minute))
+	if err != nil || len(list) != 2 || list[0].ID != second.ID || list[1].ID != first.ID {
+		t.Fatalf("sessions = %+v, %v", list, err)
+	}
+	if got := list[1]; got.ClientIP != "203.0.113.9" || got.UserAgent != "Laptop/1.0" || !got.LastUsedAt.Equal(now.Add(2*time.Minute)) {
+		t.Fatalf("first session = %+v", got)
+	}
+	if list, _ := st.SessionsByUser(ctx, u.ID, now.Add(11*time.Minute)); len(list) != 0 {
+		t.Fatalf("expired sessions listed: %d", len(list))
 	}
 }

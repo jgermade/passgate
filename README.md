@@ -284,6 +284,13 @@ form), turn that off: `AuthConfig::auto_create_users = false` (Rust) or
 `PassGate::create_user(email, username, email_verified)` / `Service.CreateUser(ctx, email,
 username, emailVerified)`, with an email address, a username, or both.
 
+**Sessions.** Each session keeps when it was last used and the IP and `User-Agent` it started
+from (noted by the `session_client` middleware in Rust, `Service.SessionClient` in Go, both
+applied for you). `list_sessions` / `ListSessions`, `revoke_user_session` / `RevokeUserSession`,
+`revoke_other_sessions` / `RevokeOtherSessions` and `revoke_all_sessions` / `RevokeAllSessions`
+give an account page its "where you're signed in" and "sign out everywhere"; the endpoints
+below serve the same.
+
 **Attempt limits.** `AuthConfig::rate_limits` / `Config.RateLimits`:
 
 | Limit | Default |
@@ -325,6 +332,9 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Rout
 | `POST /api/account/passkeys/options` | User + CSRF | Start resident passkey registration |
 | `POST /api/account/passkeys` | User + CSRF + Step-Up* | Save passkey and rotate session ID/cookie/CSRF (*exempt when no step-up factor enrolled) |
 | `DELETE /api/account/passkeys/{id}` | User + CSRF + Step-Up | Delete passkey |
+| `GET /api/account/sessions` | User | The user's live sessions, newest first: `id`, `created_at`, `last_used_at`, `expires_at`, `client_ip`, `user_agent`, `device_bound`, `bearer`, `current` |
+| `DELETE /api/account/sessions/{id}` | User + CSRF | Revoke one of the user's sessions (the current one clears its cookie) |
+| `POST /api/account/sessions/revoke-others` | User + CSRF | Revoke every session of the user but this one; returns `{"revoked": n}` |
 | `POST /api/auth/step-up/options` | User + CSRF | Start user-verified passkey step-up ceremony |
 | `POST /api/auth/step-up` | User + CSRF | Verify passkey, rotate session, return single-use `step_up_token` + new `csrf` |
 | `POST /api/auth/step-up/totp` | User + CSRF | Verify TOTP code for step-up, rotate session, return single-use `step_up_token` + new `csrf` |

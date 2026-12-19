@@ -229,7 +229,7 @@ func (s *Service) RequireStepUp(next http.Handler) http.Handler {
 
 // Handlers are passgate's HTTP endpoints, each a plain http.Handler with its
 // guards already in place (same-origin, the signed-in user and CSRF, step-up,
-// and BearerTransport for native clients),
+// BearerTransport for native clients, SessionClient noting where sessions start),
 // to mount on whatever router the application uses, at the paths it wants:
 //
 //	h := svc.Handlers()
@@ -239,7 +239,7 @@ func (s *Service) RequireStepUp(next http.Handler) http.Handler {
 // Routes lists them with passgate's default paths, and Handler mounts those on
 // a net/http mux. Two paths are not free: DBSCRegister and DBSCRefresh must be
 // served at Config's DBSCRegisterPath and DBSCRefreshPath (the browser is told
-// those), and DeletePasskey reads the passkey's ID from the path value "id"
+// those), and DeletePasskey and RevokeSession read the ID from the path value "id"
 // where the router sets it (net/http's patterns, chi), otherwise from the
 // path's last segment.
 type Handlers struct {
@@ -252,6 +252,7 @@ type Handlers struct {
 	// The signed-in user (CSRF on state-changing methods).
 	Logout, Account, PasskeyRegisterOptions, TOTPSetup, TOTPConfirm http.Handler
 	StepUpOptions, StepUp, StepUpTOTP                               http.Handler
+	Sessions, RevokeSession, RevokeOtherSessions                    http.Handler
 
 	// The signed-in user and a recent step-up.
 	PasskeyRegister, DeletePasskey, SetPassword, DeleteTOTP http.Handler
@@ -262,7 +263,7 @@ type Handlers struct {
 
 // Handlers returns passgate's endpoints, guarded, for any router (see Handlers).
 func (s *Service) Handlers() Handlers {
-	t := s.BearerTransport
+	t := func(h http.Handler) http.Handler { return s.BearerTransport(s.SessionClient(h)) }
 	sameOrigin := func(fn http.HandlerFunc) http.Handler { return t(s.RequireSameOrigin(fn)) }
 	user := func(fn http.HandlerFunc) http.Handler { return t(s.RequireUser(fn)) }
 	sensitive := func(fn http.HandlerFunc) http.Handler { return t(s.RequireUser(s.RequireStepUp(fn))) }
@@ -290,6 +291,9 @@ func (s *Service) Handlers() Handlers {
 		StepUpOptions:          user(s.handleStepUpOptions),
 		StepUp:                 user(s.handleStepUp),
 		StepUpTOTP:             user(s.handleStepUpTOTP),
+		Sessions:               user(s.handleSessions),
+		RevokeSession:          user(s.handleRevokeSession),
+		RevokeOtherSessions:    user(s.handleRevokeOtherSessions),
 
 		PasskeyRegister: sensitive(s.handlePasskeyRegister),
 		DeletePasskey:   sensitive(s.handleDeletePasskey),
@@ -344,6 +348,10 @@ func (s *Service) Routes() []Route {
 		{http.MethodPost, "/api/account/totp/setup", h.TOTPSetup},
 		{http.MethodPost, "/api/account/totp/confirm", h.TOTPConfirm},
 		{http.MethodDelete, "/api/account/totp", h.DeleteTOTP},
+
+		{http.MethodGet, "/api/account/sessions", h.Sessions},
+		{http.MethodDelete, "/api/account/sessions/{id}", h.RevokeSession},
+		{http.MethodPost, "/api/account/sessions/revoke-others", h.RevokeOtherSessions},
 
 		{http.MethodPost, "/api/auth/step-up/options", h.StepUpOptions},
 		{http.MethodPost, "/api/auth/step-up", h.StepUp},
