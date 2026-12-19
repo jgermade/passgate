@@ -72,6 +72,12 @@ type Config struct {
 	// DisablePasskeys disables WebAuthn passkeys and step-up when true.
 	DisablePasskeys bool
 
+	// BearerSessions accepts bearer sessions for native clients (default false):
+	// Authorization: Bearer on protected routes, and logins sent with
+	// X-Session-Transport: bearer answered with a token in place of cookies (see
+	// Service.BearerTransport).
+	BearerSessions bool
+
 	// PrimaryFactors lists allowed primary login factors (default [FactorEmailOTP, FactorPasskey]).
 	PrimaryFactors []Factor
 	// SecondFactors lists allowed second factors (2FA) after a primary factor succeeds (default none).

@@ -311,7 +311,7 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Rout
 
 ### Bearer sessions (native clients)
 
-With `AuthConfig::bearer_sessions = true` (Rust only for now; off by default), a native client
+With `AuthConfig::bearer_sessions = true` in Rust, or `Config.BearerSessions = true` in Go (off by default), a native client
 (a mobile or desktop app with no browser cookie jar) runs the same endpoints without cookies:
 
 - It sends `X-Session-Transport: bearer` on login requests. No `Origin` is needed, and the
@@ -327,8 +327,10 @@ With `AuthConfig::bearer_sessions = true` (Rust only for now; off by default), a
 A bearer token is refused as a cookie, and a cookie session's token is refused as a bearer
 token. In Rust, `PassGate::start_bearer_session`, `authenticate_bearer` and
 `exchange_for_bearer` expose the same flow outside axum; in Go, `Service.StartBearerSession`,
-`AuthenticateBearer` and `ExchangeForBearer` (the Go HTTP handlers do not speak the bearer
-transport yet).
+`AuthenticateBearer` and `ExchangeForBearer`. Over HTTP, the transport is a middleware applied
+for you: `passgate::axum::bearer_transport` in `router`, and `Service.BearerTransport` around
+every handler of `Service.Handlers()` in Go (so any router gets it). In both, `expires_at` is in
+Unix seconds.
 
 ## Security model and limitations
 

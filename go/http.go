@@ -139,11 +139,13 @@ func clientIP(r *http.Request) string {
 	return "unknown"
 }
 
-// RequireSameOrigin rejects cross-origin unauthenticated POST/DELETE requests.
+// RequireSameOrigin rejects cross-origin unauthenticated POST/DELETE requests
+// (a native client's, with Config.BearerSessions, carries no ambient cookie and
+// is let through: see BearerTransport).
 func (s *Service) RequireSameOrigin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-		if !s.sameOrigin(r) {
+		if !s.wantsBearer(r) && !s.sameOrigin(r) {
 			writeError(w, http.StatusForbidden, "Cross-origin request blocked.")
 			return
 		}
@@ -154,9 +156,26 @@ func (s *Service) RequireSameOrigin(next http.Handler) http.Handler {
 // RequireUser authenticates the short-lived session cookie, slides active
 // unbound sessions (re-emitting Set-Cookie), checks Origin + X-CSRF-Token on
 // state-changing methods, and attaches *Authenticated to request context.
+//
+// With Config.BearerSessions, an Authorization: Bearer header is taken instead:
+// a bearer session's token, no cookie read, no Origin or CSRF check (a header the
+// browser never sends by itself).
 func (s *Service) RequireUser(next http.Handler) http.Handler {
 	names := s.cfg.CookieNames()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token := bearerToken(r); s.cfg.BearerSessions && token != "" {
+			sess, user, err := s.AuthenticateBearer(r.Context(), token)
+			if err != nil {
+				s.writeAuthError(w, err)
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+			}
+			ctx := context.WithValue(r.Context(), ctxKey{}, &Authenticated{Session: sess, User: user})
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 		if skipped := r.Header.Get("Secure-Session-Skipped"); skipped != "" {
 			s.log.Warn("passgate: dbsc refresh skipped by browser", "reason", skipped, "path", r.URL.Path, "ip", clientIP(r))
 		}
@@ -209,7 +228,8 @@ func (s *Service) RequireStepUp(next http.Handler) http.Handler {
 }
 
 // Handlers are passgate's HTTP endpoints, each a plain http.Handler with its
-// guards already in place (same-origin, the signed-in user and CSRF, step-up),
+// guards already in place (same-origin, the signed-in user and CSRF, step-up,
+// and BearerTransport for native clients),
 // to mount on whatever router the application uses, at the paths it wants:
 //
 //	h := svc.Handlers()
@@ -242,9 +262,10 @@ type Handlers struct {
 
 // Handlers returns passgate's endpoints, guarded, for any router (see Handlers).
 func (s *Service) Handlers() Handlers {
-	sameOrigin := func(fn http.HandlerFunc) http.Handler { return s.RequireSameOrigin(fn) }
-	user := func(fn http.HandlerFunc) http.Handler { return s.RequireUser(fn) }
-	sensitive := func(fn http.HandlerFunc) http.Handler { return s.RequireUser(s.RequireStepUp(fn)) }
+	t := s.BearerTransport
+	sameOrigin := func(fn http.HandlerFunc) http.Handler { return t(s.RequireSameOrigin(fn)) }
+	user := func(fn http.HandlerFunc) http.Handler { return t(s.RequireUser(fn)) }
+	sensitive := func(fn http.HandlerFunc) http.Handler { return t(s.RequireUser(s.RequireStepUp(fn))) }
 	return Handlers{
 		EmailLogin:          sameOrigin(s.handleEmailLogin),
 		EmailCancel:         sameOrigin(s.handleEmailCancel),
@@ -275,8 +296,8 @@ func (s *Service) Handlers() Handlers {
 		SetPassword:     sensitive(s.handleSetPassword),
 		DeleteTOTP:      sensitive(s.handleDeleteTOTP),
 
-		DBSCRegister: http.HandlerFunc(s.handleDBSCRegister),
-		DBSCRefresh:  http.HandlerFunc(s.handleDBSCRefresh),
+		DBSCRegister: t(http.HandlerFunc(s.handleDBSCRegister)),
+		DBSCRefresh:  t(http.HandlerFunc(s.handleDBSCRefresh)),
 	}
 }
 
