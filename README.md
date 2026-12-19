@@ -305,6 +305,11 @@ routes are mounted once, so new DBSC paths need the router built again. Changing
 party leaves passkeys registered for the old one unusable; changing the cookie base name signs
 browsers out. `config()` now returns the configuration in force (`Arc<AuthConfig>` in Rust).
 
+**Tokens of your own.** `sign_token(purpose, value, ttl)` / `SignToken(purpose, body, ttl)` sign
+a short-lived token with the service secret, bound to its purpose (an invitation link, a media
+URL); `verify_token` / `VerifyToken` check it. They live apart from passgate's own tokens, so
+neither can pass for the other. The contents are readable: put nothing secret in them.
+
 **Attempt limits.** `AuthConfig::rate_limits` / `Config.RateLimits`:
 
 | Limit | Default |

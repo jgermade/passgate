@@ -985,3 +985,32 @@ async fn reconfigure_takes_effect_without_a_restart() {
     assert!(auth.passkeys_enabled());
     assert!(auth.begin_passkey_login().is_ok());
 }
+
+#[tokio::test]
+async fn tokens_of_the_application_s_own() {
+    let clock = Arc::new(MockClock::from_unix(1_700_000_000));
+    let auth = PassGate::new(
+        test_config("https://app.example.com"),
+        Arc::new(MemoryStore::new()),
+        Arc::new(MemoryMailer::new()),
+    )
+    .unwrap()
+    .with_clock(clock.clone());
+    let tok = auth.sign_token("invite", &"a@example.com", Duration::from_secs(60));
+    let email: String = auth.verify_token("invite", &tok).unwrap();
+    assert_eq!(email, "a@example.com");
+    assert!(auth.verify_token::<String>("media", &tok).is_err());
+    // A token the app signs under one of passgate's purposes is not passgate's.
+    let forged = auth.sign_token(
+        "email-login",
+        &serde_json::json!({"flow_id": "x", "email": "a@example.com"}),
+        Duration::from_secs(60),
+    );
+    assert!(
+        auth.finish_email_login(&forged, "123456", None)
+            .await
+            .is_err()
+    );
+    clock.advance(Duration::from_secs(61));
+    assert!(auth.verify_token::<String>("invite", &tok).is_err());
+}

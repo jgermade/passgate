@@ -1,6 +1,8 @@
 use std::sync::{Arc, RwLock};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use webauthn_rs::prelude::{
     CreationChallengeResponse, Passkey, PublicKeyCredential, RegisterPublicKeyCredential,
     RequestChallengeResponse,
@@ -238,6 +240,23 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     {
         self.allow_email = Arc::new(policy);
         self
+    }
+
+    /// Sign `value` as a short-lived token of the application's own, for `purpose` (an
+    /// invitation link, a media URL, a step in a flow of yours), valid for `ttl`. It is
+    /// HMAC-signed with the service secret and bound to its purpose, and it lives in a namespace
+    /// of its own, so it can never pass for one of passgate's tokens nor theirs for one of yours.
+    /// It is readable (base64 JSON): put nothing secret in `value`.
+    pub fn sign_token<T: Serialize>(&self, purpose: &str, value: &T, ttl: Duration) -> String {
+        self.signer
+            .sign(&format!("app:{purpose}"), value, self.now_unix(), ttl)
+    }
+
+    /// Check a token from [`sign_token`](Self::sign_token): its signature, its purpose and that
+    /// it has not expired. `Err(AuthError::InvalidInput)` otherwise.
+    pub fn verify_token<T: DeserializeOwned>(&self, purpose: &str, token: &str) -> Result<T> {
+        self.signer
+            .verify(&format!("app:{purpose}"), token, self.now_unix())
     }
 
     /// The configuration in force now (see [`reconfigure`](Self::reconfigure)).
@@ -1295,7 +1314,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     }
 
     /// How long a session's token lives: a cookie's short TTL, or a bearer token's idle window.
-    fn token_ttl(&self, bearer: bool) -> std::time::Duration {
+    fn token_ttl(&self, bearer: bool) -> Duration {
         if bearer {
             self.cfg().session_idle_ttl
         } else {

@@ -867,3 +867,21 @@ func userIDOf(u *User) int64 {
 	}
 	return u.ID
 }
+
+// SignToken signs body as a short-lived token of the application's own, for
+// purpose (an invitation link, a media URL, a step in a flow of yours), valid for
+// ttl. It is HMAC-signed with the service secret and bound to its purpose, in a
+// namespace of its own, so it can never pass for one of passgate's tokens nor
+// theirs for one of yours. It is readable (base64 JSON): put nothing secret in body.
+func (s *Service) SignToken(purpose string, body any, ttl time.Duration) string {
+	return s.signer.sign("app:"+purpose, body, s.now(), ttl)
+}
+
+// VerifyToken checks a token from SignToken (signature, purpose, expiry) and
+// decodes its body into dst. ErrInvalidInput otherwise.
+func (s *Service) VerifyToken(purpose, token string, dst any) error {
+	if err := s.signer.verify("app:"+purpose, token, s.now(), dst); err != nil {
+		return fmt.Errorf("%w: invalid or expired token", ErrInvalidInput)
+	}
+	return nil
+}
