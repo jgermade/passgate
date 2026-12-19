@@ -123,13 +123,6 @@ type emailFlow struct {
 	Email string `json:"e"`
 }
 
-const (
-	codeMaxAttempts   = 5
-	emailRateWindow   = 15 * time.Minute
-	emailRateMaxPerTo = 5
-	emailRateMaxPerIP = 20
-)
-
 type codeCheck int
 
 const (
@@ -145,14 +138,16 @@ type pendingCode struct {
 }
 
 type codeStore struct {
+	limits  RateLimits
 	mu      sync.Mutex
 	codes   map[string]*pendingCode
 	byEmail map[string][]time.Time
 	byIP    map[string][]time.Time
 }
 
-func newCodeStore() *codeStore {
+func newCodeStore(limits RateLimits) *codeStore {
 	return &codeStore{
+		limits:  limits,
 		codes:   map[string]*pendingCode{},
 		byEmail: map[string][]time.Time{},
 		byIP:    map[string][]time.Time{},
@@ -162,8 +157,8 @@ func newCodeStore() *codeStore {
 func (c *codeStore) allowRequest(email, clientIP string, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cutoff := now.Add(-emailRateWindow)
-	prune := func(list []time.Time) []time.Time {
+	prune := func(list []time.Time, window time.Duration) []time.Time {
+		cutoff := now.Add(-window)
 		out := list[:0]
 		for _, t := range list {
 			if t.After(cutoff) {
@@ -172,9 +167,9 @@ func (c *codeStore) allowRequest(email, clientIP string, now time.Time) bool {
 		}
 		return out
 	}
-	eList := prune(c.byEmail[email])
-	ipList := prune(c.byIP[clientIP])
-	if len(eList) >= emailRateMaxPerTo || len(ipList) >= emailRateMaxPerIP {
+	eList := prune(c.byEmail[email], c.limits.CodesPerEmail.Window)
+	ipList := prune(c.byIP[clientIP], c.limits.CodesPerIP.Window)
+	if len(eList) >= c.limits.CodesPerEmail.Max || len(ipList) >= c.limits.CodesPerIP.Max {
 		c.byEmail[email] = eList
 		c.byIP[clientIP] = ipList
 		return false
@@ -213,7 +208,7 @@ func (c *codeStore) check(flowID, candidate string, now time.Time) codeCheck {
 		return codeOK
 	}
 	entry.attempts++
-	if entry.attempts >= codeMaxAttempts {
+	if entry.attempts >= c.limits.CodeAttempts {
 		delete(c.codes, flowID)
 		return codeExpired
 	}

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
 use passgate::{
-    AuthConfig, AuthError, Clock, DbscRefreshOutcome, MemoryMailer, MemoryStore, MockClock,
+    AuthConfig, AuthError, Clock, DbscRefreshOutcome, Limit, MemoryMailer, MemoryStore, MockClock,
     PassGate, SessionStore, UserStore,
 };
 
@@ -741,4 +741,103 @@ async fn stores_join_users_with_sessions_kept_elsewhere() {
         store.sessions.delete_user_sessions(user.id).await.unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn rate_limits_come_from_the_config() {
+    let mut cfg = test_config("https://app.example.com");
+    cfg.rate_limits.codes_per_email = Limit::new(2, Duration::from_secs(60));
+    cfg.rate_limits.code_attempts = 2;
+    let mailer = Arc::new(MemoryMailer::new());
+    let auth = PassGate::new(cfg, Arc::new(MemoryStore::new()), mailer.clone()).unwrap();
+
+    // Two codes per address, then refused.
+    auth.start_email_login("a@example.com", "1.1.1.1")
+        .await
+        .unwrap();
+    let (_, flow) = auth
+        .start_email_login("a@example.com", "2.2.2.2")
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.start_email_login("a@example.com", "3.3.3.3").await,
+        Err(AuthError::RateLimited)
+    ));
+    // Two wrong guesses burn the code.
+    let code = mailer.last().unwrap().code;
+    assert!(matches!(
+        auth.finish_email_login(&flow, "000000", None).await,
+        Err(AuthError::InvalidCode)
+    ));
+    assert!(matches!(
+        auth.finish_email_login(&flow, "000001", None).await,
+        Err(AuthError::CodeExpired)
+    ));
+    assert!(matches!(
+        auth.finish_email_login(&flow, &code, None).await,
+        Err(AuthError::CodeExpired)
+    ));
+
+    let mut bad = test_config("https://app.example.com");
+    bad.rate_limits.totp_failures = Limit::new(0, Duration::from_secs(60));
+    assert!(matches!(bad.validate(), Err(AuthError::InvalidConfig(_))));
+}
+
+#[tokio::test]
+async fn only_accounts_the_application_created_sign_in() {
+    let mut cfg = test_config("https://app.example.com");
+    cfg.auto_create_users = false;
+    let store = Arc::new(MemoryStore::new());
+    let mailer = Arc::new(MemoryMailer::new());
+    let auth = PassGate::new(cfg, store.clone(), mailer.clone()).unwrap();
+
+    // An unknown address is answered as a known one, but gets no code and no account.
+    let (email, flow) = auth
+        .start_email_login("stranger@example.com", "1.1.1.1")
+        .await
+        .unwrap();
+    assert_eq!(email, "stranger@example.com");
+    assert!(mailer.last().is_none());
+    assert!(
+        auth.finish_email_login(&flow, "123456", None)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        store.user_by_email("stranger@example.com").await,
+        Err(AuthError::NotFound)
+    ));
+
+    // An account the application created signs in.
+    let user = auth
+        .create_user(Some(" Invited@Example.com "), None, true)
+        .await
+        .unwrap();
+    assert_eq!(user.email, "invited@example.com");
+    assert!(user.email_verified());
+    let (_, flow) = auth
+        .start_email_login("invited@example.com", "1.1.1.1")
+        .await
+        .unwrap();
+    let code = mailer.last().expect("code sent").code;
+    let started = auth.finish_email_login(&flow, &code, None).await.unwrap();
+    assert_eq!(started.user.id, user.id);
+
+    // A username-only account, and the checks.
+    let owner = auth.create_user(None, Some("Owner"), false).await.unwrap();
+    assert_eq!(owner.username.as_deref(), Some("owner"));
+    assert!(owner.email.is_empty());
+    assert!(matches!(
+        auth.create_user(None, None, false).await,
+        Err(AuthError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        auth.create_user(Some("nope"), None, false).await,
+        Err(AuthError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        auth.create_user(Some("invited@example.com"), None, false)
+            .await,
+        Err(AuthError::Conflict)
+    ));
 }

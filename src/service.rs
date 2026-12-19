@@ -169,22 +169,27 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let signer = Signer::new(cfg.secret.clone());
         let dbsc = DbscStore::new(cfg.dbsc_challenge_ttl);
         let step_up = StepUpStore::new(cfg.step_up_ttl);
+        let rate_limits = cfg.rate_limits;
         Ok(Self {
             cfg,
             store,
             mailer,
             clock: Arc::new(SystemClock),
             signer,
-            codes: CodeStore::new(),
+            codes: CodeStore::with_limits(&rate_limits),
             dbsc,
             step_up,
             passkeys,
             allow_email: Arc::new(|_| true),
             mfa_nonces: NonceSet::default(),
-            // 10 failed password attempts per 15 min per identifier/IP.
-            password_limiter: AttemptLimiter::new(10, 15 * 60),
-            // 5 failed TOTP attempts per 15 min per IP/user (strict for 6-digit codes).
-            totp_limiter: AttemptLimiter::new(5, 15 * 60),
+            password_limiter: AttemptLimiter::new(
+                rate_limits.password_failures.max,
+                rate_limits.password_failures.window.as_secs() as i64,
+            ),
+            totp_limiter: AttemptLimiter::new(
+                rate_limits.totp_failures.max,
+                rate_limits.totp_failures.window.as_secs() as i64,
+            ),
         })
     }
 
@@ -376,8 +381,11 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             id: random_token(16),
             email: target_email.clone(),
         };
-        let may_sign_in =
-            (self.allow_email)(&target_email) && existing_user.as_ref().is_none_or(|u| !u.disabled);
+        let may_sign_in = (self.allow_email)(&target_email)
+            && match existing_user.as_ref() {
+                Some(u) => !u.disabled,
+                None => self.cfg.auto_create_users,
+            };
         if may_sign_in {
             let code = six_digits();
             self.codes
@@ -421,7 +429,17 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if flow.email.is_empty() || !(self.allow_email)(&flow.email) {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
-        let user = self.store.ensure_user(&flow.email, now).await?;
+        let user = if self.cfg.auto_create_users {
+            self.store.ensure_user(&flow.email, now).await?
+        } else {
+            match self.store.user_by_email(&flow.email).await {
+                Ok(u) => u,
+                Err(AuthError::NotFound) => {
+                    return Err(AuthError::Forbidden("account is not allowed".into()));
+                }
+                Err(err) => return Err(err),
+            }
+        };
         self.complete_primary_factor(&user, Factor::EmailOtp, previous_session_token)
             .await
     }
@@ -444,6 +462,57 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 Err(AuthError::Forbidden("second factor required".into()))
             }
         }
+    }
+
+    // --- Accounts the application creates ---
+
+    /// Create an account for the application (an invitation, an administrator's form, a seed),
+    /// with an email address and/or a username: no sign-up setting is needed, and none is
+    /// signed in. `email_verified` marks the address as already proven (the application vouches
+    /// for it). The email and username are validated and normalized as at sign-in; a taken one
+    /// is `Err(AuthError::Conflict)`. With [`AuthConfig::auto_create_users`] off, these (and
+    /// password sign-ups, when allowed) are the only accounts that sign in.
+    pub async fn create_user(
+        &self,
+        raw_email: Option<&str>,
+        raw_username: Option<&str>,
+        email_verified: bool,
+    ) -> Result<User> {
+        let email = match raw_email.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(e) => Some(
+                validate_email(e)
+                    .ok_or_else(|| AuthError::InvalidInput("enter a valid email address".into()))?,
+            ),
+            None => None,
+        };
+        let username = match raw_username.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => Some(validate_username(u).ok_or_else(|| {
+                AuthError::InvalidInput(
+                    "username must be 3-32 characters (a-z, 0-9, ., _, -)".into(),
+                )
+            })?),
+            None => None,
+        };
+        if email.is_none() && username.is_none() {
+            return Err(AuthError::InvalidInput(
+                "email or username is required".into(),
+            ));
+        }
+        let now = self.now_unix();
+        let verified_at = if email.is_some() && email_verified {
+            now
+        } else {
+            0
+        };
+        self.store
+            .create_user(
+                email.as_deref(),
+                username.as_deref(),
+                None,
+                verified_at,
+                now,
+            )
+            .await
     }
 
     // --- Password Signup, Email Verification, & Password Login ---
@@ -662,7 +731,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     ///
     /// Scans all confirmed, non-disabled TOTP enrollments without early exit so
     /// timing stays uniform and collisions (> 1 matching user in the same 30 s step)
-    /// are safely rejected. Enforces a strict per-IP rate limit (5 / 15 min) and
+    /// are safely rejected. Enforces a strict per-IP rate limit (`rate_limits.totp_failures`) and
     /// anti-replay per 30 s step.
     pub async fn login_totp(
         &self,

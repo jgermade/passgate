@@ -78,6 +78,15 @@ type Config struct {
 	// Service.BearerTransport).
 	BearerSessions bool
 
+	// DisableAutoCreateUsers stops an unknown email address that confirms a
+	// sign-in code from getting an account: only accounts the application created
+	// (Service.CreateUser, or password sign-up when allowed) sign in. An unknown
+	// address is answered as a known one (anti-enumeration) but gets no code.
+	DisableAutoCreateUsers bool
+
+	// RateLimits are the attempt limits; a zero field takes its default.
+	RateLimits RateLimits
+
 	// PrimaryFactors lists allowed primary login factors (default [FactorEmailOTP, FactorPasskey]).
 	PrimaryFactors []Factor
 	// SecondFactors lists allowed second factors (2FA) after a primary factor succeeds (default none).
@@ -116,6 +125,35 @@ type Config struct {
 	DBSCRefreshPath string
 
 	parsedURL *url.URL
+}
+
+// Limit is at most Max events per sliding Window.
+type Limit struct {
+	Max    int
+	Window time.Duration
+}
+
+// RateLimits are the attempt limits the Service enforces (Config.RateLimits).
+type RateLimits struct {
+	// CodesPerEmail: sign-in codes sent to one address (default 5 per 15m).
+	CodesPerEmail Limit
+	// CodesPerIP: sign-in codes requested from one IP (default 20 per hour).
+	CodesPerIP Limit
+	// CodeAttempts: wrong guesses before a code is burned (default 5).
+	CodeAttempts int
+	// PasswordFailures: failed passwords per identifier and per IP (default 10 per 15m).
+	PasswordFailures Limit
+	// TOTPFailures: failed TOTP codes per IP and per user (default 5 per 15m).
+	TOTPFailures Limit
+}
+
+func (l *Limit) orDefault(max int, window time.Duration) {
+	if l.Max == 0 {
+		l.Max = max
+	}
+	if l.Window == 0 {
+		l.Window = window
+	}
 }
 
 // CookieNames holds the resolved names for all passgate cookies.
@@ -193,6 +231,14 @@ func (c *Config) applyDefaults() {
 	if c.MinPasswordLen == 0 {
 		c.MinPasswordLen = 12
 	}
+	r := &c.RateLimits
+	r.CodesPerEmail.orDefault(5, 15*time.Minute)
+	r.CodesPerIP.orDefault(20, time.Hour)
+	if r.CodeAttempts == 0 {
+		r.CodeAttempts = 5
+	}
+	r.PasswordFailures.orDefault(10, 15*time.Minute)
+	r.TOTPFailures.orDefault(5, 15*time.Minute)
 	if c.DBSCRegisterPath == "" {
 		c.DBSCRegisterPath = "/auth/dbsc/register"
 	}
@@ -229,6 +275,17 @@ func (c *Config) Validate() error {
 	}
 	if c.SessionCookieTTL < MinSessionCookieTTL || c.SessionCookieTTL > MaxSessionCookieTTL {
 		return fmt.Errorf("%w: session_cookie_ttl must be between 5m and 10m", ErrInvalidConfig)
+	}
+	for name, l := range map[string]Limit{
+		"codes_per_email": c.RateLimits.CodesPerEmail, "codes_per_ip": c.RateLimits.CodesPerIP,
+		"password_failures": c.RateLimits.PasswordFailures, "totp_failures": c.RateLimits.TOTPFailures,
+	} {
+		if l.Max < 0 || l.Window < 0 {
+			return fmt.Errorf("%w: rate_limits.%s cannot be negative", ErrInvalidConfig, name)
+		}
+	}
+	if c.RateLimits.CodeAttempts < 0 {
+		return fmt.Errorf("%w: rate_limits.code_attempts cannot be negative", ErrInvalidConfig)
 	}
 	if c.SessionIdleTTL < c.SessionCookieTTL {
 		return fmt.Errorf("%w: session_idle_ttl must be at least session_cookie_ttl", ErrInvalidConfig)

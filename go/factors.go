@@ -165,6 +165,40 @@ func (s *Service) consumeMFANonce(flow mfaFlow) error {
 	return nil
 }
 
+// CreateUser creates an account for the application (an invitation, an
+// administrator's form, a seed) with an email address and/or a username: no
+// sign-up setting is needed, and none is signed in. emailVerified marks the
+// address as already proven (the application vouches for it). The email and
+// username are validated and normalized as at sign-in; a taken one is
+// ErrConflict. With Config.DisableAutoCreateUsers, these (and password sign-ups,
+// when allowed) are the only accounts that sign in.
+func (s *Service) CreateUser(ctx context.Context, rawEmail, rawUsername string, emailVerified bool) (*User, error) {
+	var email, username string
+	if trimmed := strings.TrimSpace(rawEmail); trimmed != "" {
+		norm, ok := ValidateEmail(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("%w: enter a valid email address", ErrInvalidInput)
+		}
+		email = norm
+	}
+	if trimmed := strings.TrimSpace(rawUsername); trimmed != "" {
+		norm, ok := ValidateUsername(trimmed)
+		if !ok {
+			return nil, fmt.Errorf("%w: username must be 3-32 characters (a-z, 0-9, ., _, -)", ErrInvalidInput)
+		}
+		username = norm
+	}
+	if email == "" && username == "" {
+		return nil, fmt.Errorf("%w: email or username is required", ErrInvalidInput)
+	}
+	now := s.now()
+	var verifiedAt int64
+	if email != "" && emailVerified {
+		verifiedAt = now.Unix()
+	}
+	return s.store.CreateUser(ctx, email, username, "", verifiedAt, now)
+}
+
 // RegisterPassword creates a new account with email and/or username + Argon2id password.
 // When email is provided and Config.RequireEmailVerification is true, an OTP is emailed
 // to verify ownership and VerificationRequired is returned.

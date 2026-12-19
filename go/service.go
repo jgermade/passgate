@@ -102,11 +102,11 @@ func New(cfg Config, store Store, mailer Mailer, opts ...Option) (*Service, erro
 		log:             slog.Default(),
 		signer:          signer{key: append([]byte(nil), cfg.Secret...)},
 		nonces:          newNonceSet(),
-		codes:           newCodeStore(),
+		codes:           newCodeStore(cfg.RateLimits),
 		dbsc:            newDBSCStore(cfg.DBSCChallengeTTL),
 		stepUp:          newStepUpStore(cfg.StepUpTTL),
-		passwordLimiter: newAttemptLimiter(10, 15*60),
-		totpLimiter:     newAttemptLimiter(5, 15*60),
+		passwordLimiter: newAttemptLimiter(cfg.RateLimits.PasswordFailures.Max, int64(cfg.RateLimits.PasswordFailures.Window/time.Second)),
+		totpLimiter:     newAttemptLimiter(cfg.RateLimits.TOTPFailures.Max, int64(cfg.RateLimits.TOTPFailures.Window/time.Second)),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -198,7 +198,8 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP s
 		return "", "", ErrRateLimited
 	}
 	flow := emailFlow{ID: RandomToken(16), Email: targetEmail}
-	maySignIn := s.allowEmail(targetEmail) && (existingUser == nil || !existingUser.Disabled)
+	maySignIn := s.allowEmail(targetEmail) &&
+		(existingUser != nil && !existingUser.Disabled || existingUser == nil && !s.cfg.DisableAutoCreateUsers)
 	if maySignIn {
 		code := sixDigits()
 		s.codes.add(flow.ID, code, now, s.cfg.EmailCodeTTL)
@@ -231,7 +232,16 @@ func (s *Service) FinishEmailLoginOutcome(ctx context.Context, flowCookie, rawCo
 	if flow.Email == "" || !s.allowEmail(flow.Email) {
 		return nil, ErrForbidden
 	}
-	u, err := s.store.EnsureUser(ctx, flow.Email, now)
+	var u *User
+	var err error
+	if s.cfg.DisableAutoCreateUsers {
+		u, err = s.store.UserByEmail(ctx, flow.Email)
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrForbidden
+		}
+	} else {
+		u, err = s.store.EnsureUser(ctx, flow.Email, now)
+	}
 	if err != nil {
 		return nil, err
 	}

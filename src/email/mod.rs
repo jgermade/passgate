@@ -18,12 +18,6 @@ use subtle::ConstantTimeEq;
 use crate::crypto::random_token;
 use crate::error::{AuthError, Result};
 
-const MAX_CODE_ATTEMPTS: usize = 5;
-const CODES_PER_EMAIL: usize = 5;
-const CODE_EMAIL_WINDOW_SECS: i64 = 15 * 60;
-const CODES_PER_IP: usize = 20;
-const CODE_IP_WINDOW_SECS: i64 = 60 * 60;
-
 /// Sign-in OTP email payload passed to a [`Mailer`] implementation.
 #[derive(Debug, Clone)]
 pub struct EmailCode {
@@ -318,6 +312,7 @@ struct PendingCode {
 /// In-memory OTP store with single-use verification, attempt burning, and sliding-window rate limits.
 pub struct CodeStore {
     pending: Mutex<HashMap<String, PendingCode>>,
+    max_attempts: usize,
     by_email: RateLimiter,
     by_ip: RateLimiter,
 }
@@ -329,11 +324,24 @@ impl Default for CodeStore {
 }
 
 impl CodeStore {
+    /// A store with the default limits ([`crate::config::RateLimits::default`]).
     pub fn new() -> Self {
+        Self::with_limits(&crate::config::RateLimits::default())
+    }
+
+    /// A store enforcing `limits` (codes per address and per IP, guesses per code).
+    pub fn with_limits(limits: &crate::config::RateLimits) -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),
-            by_email: RateLimiter::new(CODES_PER_EMAIL, CODE_EMAIL_WINDOW_SECS),
-            by_ip: RateLimiter::new(CODES_PER_IP, CODE_IP_WINDOW_SECS),
+            max_attempts: limits.code_attempts,
+            by_email: RateLimiter::new(
+                limits.codes_per_email.max,
+                limits.codes_per_email.window.as_secs() as i64,
+            ),
+            by_ip: RateLimiter::new(
+                limits.codes_per_ip.max,
+                limits.codes_per_ip.window.as_secs() as i64,
+            ),
         }
     }
 
@@ -354,7 +362,7 @@ impl CodeStore {
         );
     }
 
-    /// Verify a 6-digit code in constant time. Single-use; burned after 5 wrong guesses.
+    /// Verify a 6-digit code in constant time. Single-use; burned after the configured wrong guesses (5 by default).
     pub fn check(&self, flow_id: &str, code: &str, now_unix: i64) -> CodeCheck {
         let mut pending = self.pending.lock().expect("code store lock poisoned");
         let Some(entry) = pending.get_mut(flow_id) else {
@@ -370,7 +378,7 @@ impl CodeStore {
             return CodeCheck::Ok;
         }
         entry.attempts += 1;
-        if entry.attempts >= MAX_CODE_ATTEMPTS {
+        if entry.attempts >= self.max_attempts {
             pending.remove(flow_id);
             return CodeCheck::Expired;
         }

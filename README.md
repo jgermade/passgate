@@ -274,6 +274,28 @@ Migrations are recorded in `{prefix}migrations`, and a database from before (ver
 
 ---
 
+## Accounts and limits
+
+**Who gets an account.** By default an unknown email address that confirms a sign-in code gets
+an account. To keep accounts to the ones the application makes (invitations, an administrator's
+form), turn that off: `AuthConfig::auto_create_users = false` (Rust) or
+`Config.DisableAutoCreateUsers = true` (Go). An unknown address is then answered as a known one
+(no enumeration) but gets no code. The application creates accounts with
+`PassGate::create_user(email, username, email_verified)` / `Service.CreateUser(ctx, email,
+username, emailVerified)`, with an email address, a username, or both.
+
+**Attempt limits.** `AuthConfig::rate_limits` / `Config.RateLimits`:
+
+| Limit | Default |
+| --- | --- |
+| Sign-in codes per address | 5 per 15 min |
+| Sign-in codes per IP | 20 per hour |
+| Wrong guesses per code | 5 |
+| Failed passwords per identifier and per IP | 10 per 15 min |
+| Failed TOTP codes per IP and per user | 5 per 15 min |
+
+In Go a zero field takes its default.
+
 ## HTTP Endpoints
 
 Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Routes()` (Go) expose the exact same contract at these default paths (mount the handlers elsewhere as above):

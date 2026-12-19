@@ -114,6 +114,56 @@ pub struct AuthConfig {
     /// on protected routes, and logins answering `X-Session-Transport: bearer` with a token in
     /// place of cookies (see the `axum` module).
     pub bearer_sessions: bool,
+    /// Create an account when an unknown email address confirms a sign-in code (default
+    /// `true`). With `false` only accounts the application created (with
+    /// [`crate::PassGate::create_user`], or password sign-up when allowed) sign in: an unknown
+    /// address is answered as a known one (anti-enumeration) but gets no code.
+    pub auto_create_users: bool,
+    /// Attempt limits (defaults: 5 codes per address per 15 min, 20 per IP per hour, 5 guesses
+    /// per code, 10 failed passwords and 5 failed TOTP codes per 15 min).
+    pub rate_limits: RateLimits,
+}
+
+/// At most `max` events per sliding `window`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub max: usize,
+    pub window: Duration,
+}
+
+impl Limit {
+    /// `max` events per `window`.
+    pub const fn new(max: usize, window: Duration) -> Self {
+        Self { max, window }
+    }
+}
+
+/// The attempt limits [`crate::PassGate`] enforces, per [`AuthConfig::rate_limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimits {
+    /// Sign-in codes sent to one address.
+    pub codes_per_email: Limit,
+    /// Sign-in codes requested from one IP.
+    pub codes_per_ip: Limit,
+    /// Wrong guesses before a code is burned.
+    pub code_attempts: usize,
+    /// Failed passwords per identifier and per IP.
+    pub password_failures: Limit,
+    /// Failed TOTP codes per IP and per user.
+    pub totp_failures: Limit,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        const MIN: u64 = 60;
+        Self {
+            codes_per_email: Limit::new(5, Duration::from_secs(15 * MIN)),
+            codes_per_ip: Limit::new(20, Duration::from_secs(60 * MIN)),
+            code_attempts: 5,
+            password_failures: Limit::new(10, Duration::from_secs(15 * MIN)),
+            totp_failures: Limit::new(5, Duration::from_secs(15 * MIN)),
+        }
+    }
 }
 
 /// Resolved cookie names for all `passgate` cookies.
@@ -162,6 +212,8 @@ impl AuthConfig {
             dbsc_register_path: "/auth/dbsc/register".to_string(),
             dbsc_refresh_path: "/auth/dbsc/refresh".to_string(),
             bearer_sessions: false,
+            auto_create_users: true,
+            rate_limits: RateLimits::default(),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -243,6 +295,24 @@ impl AuthConfig {
             return Err(AuthError::InvalidConfig(format!(
                 "min_password_len must be between {MIN_ALLOWED_PASSWORD_LEN} and {MAX_PASSWORD_LEN}"
             )));
+        }
+        let l = &self.rate_limits;
+        for (name, limit) in [
+            ("codes_per_email", l.codes_per_email),
+            ("codes_per_ip", l.codes_per_ip),
+            ("password_failures", l.password_failures),
+            ("totp_failures", l.totp_failures),
+        ] {
+            if limit.max == 0 || limit.window.is_zero() {
+                return Err(AuthError::InvalidConfig(format!(
+                    "rate_limits.{name} needs a max and a window above zero"
+                )));
+            }
+        }
+        if l.code_attempts == 0 {
+            return Err(AuthError::InvalidConfig(
+                "rate_limits.code_attempts must be at least 1".into(),
+            ));
         }
         for f in &self.step_up_factors {
             if !matches!(f, Factor::Passkey | Factor::Totp) {

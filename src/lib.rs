@@ -32,7 +32,7 @@ pub mod totp;
 pub mod axum;
 
 pub use clock::{Clock, MockClock, SystemClock};
-pub use config::{AuthConfig, CookieNames, Factor};
+pub use config::{AuthConfig, CookieNames, Factor, Limit, RateLimits};
 pub use dbsc::DbscInstructions;
 pub use email::{
     EmailCode, EmailTemplate, LogMailer, Mailer, MailerConfig, MemoryMailer, RenderedEmail,
