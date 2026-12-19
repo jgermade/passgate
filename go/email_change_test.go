@@ -11,7 +11,6 @@ import (
 	"time"
 
 	passgate "github.com/jgermade/passgate/go"
-	"github.com/jgermade/passgate/go/sqlite"
 )
 
 func TestEmailChangesOnlyOnceTheNewAddressConfirms(t *testing.T) {
@@ -22,11 +21,11 @@ func TestEmailChangesOnlyOnceTheNewAddressConfirms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, err := svc.CreateUser(ctx, "old@example.com", "", true)
+	user, err := store.CreateUser(ctx, "old@example.com", "", time.Now().Unix(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	taken, err := svc.CreateUser(ctx, "taken@example.com", "", true)
+	taken, err := store.CreateUser(ctx, "taken@example.com", "", time.Now().Unix(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,24 +78,6 @@ func TestEmailChangesOnlyOnceTheNewAddressConfirms(t *testing.T) {
 	}
 	if _, err := store.SetUserEmail(ctx, user.ID, "taken@example.com", 1); !errors.Is(err, passgate.ErrConflict) {
 		t.Fatalf("store conflict: %v", err)
-	}
-}
-
-func TestSQLiteSetUserEmail(t *testing.T) {
-	ctx := context.Background()
-	store, err := sqlite.OpenInMemory()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	a, _ := store.CreateUser(ctx, "ana@example.com", "", "", 1, time.Now())
-	b, _ := store.CreateUser(ctx, "bo@example.com", "", "", 1, time.Now())
-	moved, err := store.SetUserEmail(ctx, a.ID, "Ana@New.example", 5)
-	if err != nil || moved.Email != "ana@new.example" || moved.EmailVerifiedAt != 5 {
-		t.Fatalf("moved: %+v %v", moved, err)
-	}
-	if _, err := store.SetUserEmail(ctx, b.ID, "ana@new.example", 6); !errors.Is(err, passgate.ErrConflict) {
-		t.Fatalf("conflict: %v", err)
 	}
 }
 

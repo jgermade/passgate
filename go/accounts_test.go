@@ -72,7 +72,7 @@ func TestOnlyAccountsTheApplicationCreated(t *testing.T) {
 		t.Fatalf("account created: %v", err)
 	}
 
-	user, err := svc.CreateUser(ctx, " Invited@Example.com ", "", true)
+	user, err := store.CreateUser(ctx, " Invited@Example.com ", "", time.Now().Unix(), time.Now())
 	if err != nil || user.Email != "invited@example.com" || user.EmailVerifiedAt == 0 {
 		t.Fatalf("create: %+v %v", user, err)
 	}
@@ -89,17 +89,14 @@ func TestOnlyAccountsTheApplicationCreated(t *testing.T) {
 		t.Fatalf("invited sign-in: %v", err)
 	}
 
-	owner, err := svc.CreateUser(ctx, "", "Owner", false)
+	owner, err := store.CreateUser(ctx, "", "Owner", 0, time.Now())
 	if err != nil || owner.Username != "owner" || owner.Email != "" {
 		t.Fatalf("username-only: %+v %v", owner, err)
 	}
-	if _, err := svc.CreateUser(ctx, "", "", false); !errors.Is(err, passgate.ErrInvalidInput) {
+	if _, err := store.CreateUser(ctx, "", "", 0, time.Now()); !errors.Is(err, passgate.ErrInvalidInput) {
 		t.Fatalf("no identifier: %v", err)
 	}
-	if _, err := svc.CreateUser(ctx, "nope", "", false); !errors.Is(err, passgate.ErrInvalidInput) {
-		t.Fatalf("bad email: %v", err)
-	}
-	if _, err := svc.CreateUser(ctx, "invited@example.com", "", false); !errors.Is(err, passgate.ErrConflict) {
+	if _, err := store.CreateUser(ctx, "invited@example.com", "", 0, time.Now()); !errors.Is(err, passgate.ErrConflict) {
 		t.Fatalf("taken email: %v", err)
 	}
 }

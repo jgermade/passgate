@@ -40,18 +40,18 @@ func ValidateUsername(raw string) (string, bool) {
 	return s, true
 }
 
-// User is an account identified by email and/or username.
+// User is a person of the application's, as passgate sees them: an id, the
+// addresses they sign in with, whether their email is verified and whether they
+// may sign in at all. The application keeps its people where and how it likes
+// (UserStore); passgate keeps only their credentials and sessions, by ID.
 type User struct {
-	ID              int64     `json:"id"`
-	Email           string    `json:"email"`
-	Username        string    `json:"username,omitempty"`
-	WebAuthnID      []byte    `json:"-"`
-	Disabled        bool      `json:"disabled"`
-	CreatedAt       time.Time `json:"created_at"`
-	LastLoginAt     time.Time `json:"last_login_at"`
-	EmailVerifiedAt int64     `json:"email_verified_at"`
-	HasPassword     bool      `json:"has_password"`
-	TOTPEnabled     bool      `json:"totp_enabled"`
+	ID       int64  `json:"id"`
+	Email    string `json:"email"`
+	Username string `json:"username,omitempty"`
+	// Disabled users cannot sign in, and their sessions stop working.
+	Disabled bool `json:"disabled"`
+	// EmailVerifiedAt is when the email was proven (Unix seconds, 0 if not).
+	EmailVerifiedAt int64 `json:"email_verified_at"`
 }
 
 // AccountLabel returns a human-readable identifier for WebAuthn and otpauth:// URIs.
@@ -126,32 +126,43 @@ func (s *Session) DeviceBound() bool {
 	return s.DBSCID != "" && len(s.DBSCPublicKey) > 0
 }
 
-// UserStore persists accounts. An application with its own users implements this alone and
-// joins it to passgate's credentials and sessions with Stores.
+// UserStore is the application's people, which passgate reads and, in its own
+// flows, asks to create or change: implemented by the application over its own
+// users. passgate keeps no users of its own; MemoryStore has an in-memory one for
+// tests and demos.
 type UserStore interface {
-	EnsureUser(ctx context.Context, email string, now time.Time) (*User, error)
-	CreateUser(ctx context.Context, email, username, passwordHash string, emailVerifiedAt int64, now time.Time) (*User, error)
 	UserByID(ctx context.Context, id int64) (*User, error)
+	// UserByEmail and UserByUsername look up by the normalized value; ErrNotFound if none.
 	UserByEmail(ctx context.Context, email string) (*User, error)
 	UserByUsername(ctx context.Context, username string) (*User, error)
-	UserByWebAuthnID(ctx context.Context, webAuthnID []byte) (*User, error)
-	UserPasswordHash(ctx context.Context, userID int64) (string, error)
-	SetUserPassword(ctx context.Context, userID int64, passwordHash string) error
+	// CreateUser creates a user when someone signs up through passgate: an unknown
+	// address confirming a sign-in code (unless Config.DisableAutoCreateUsers) or a
+	// password sign-up. emailVerifiedAt is 0 while the address is unproven.
+	// ErrConflict if the email or username is taken; an application that makes its
+	// accounts itself returns ErrForbidden.
+	CreateUser(ctx context.Context, email, username string, emailVerifiedAt int64, now time.Time) (*User, error)
+	// MarkEmailVerified notes that the user proved their email with a code.
 	MarkEmailVerified(ctx context.Context, userID int64, now time.Time) (*User, error)
 	// SetUserEmail replaces a user's email address (normalized), verified at
-	// verifiedAt (Unix seconds). ErrConflict if another account has the address.
+	// verifiedAt (Unix seconds): an email change proved with a code. ErrConflict if
+	// another account has the address.
 	SetUserEmail(ctx context.Context, userID int64, email string, verifiedAt int64) (*User, error)
-	// SetUserDisabled enables or disables a user (Service.SetUserDisabled also revokes their sessions).
-	SetUserDisabled(ctx context.Context, userID int64, disabled bool) error
-	// DeleteUser deletes a user (Service.DeleteUser first removes their sessions and credentials).
-	DeleteUser(ctx context.Context, userID int64) error
-	// RecordLogin notes a sign-in (last_login_at); a store that keeps none may do nothing.
-	RecordLogin(ctx context.Context, userID int64, now time.Time) error
 }
 
-// CredentialStore persists TOTP enrollments and passkeys. It never looks users up: it can hold
-// credentials for users kept elsewhere.
+// CredentialStore persists credentials by user ID: password hashes, TOTP
+// enrollments, recovery codes, WebAuthn user handles and passkeys.
 type CredentialStore interface {
+	// PasswordHash is the user's Argon2id hash, "" if they have no password.
+	PasswordHash(ctx context.Context, userID int64) (string, error)
+	SetPasswordHash(ctx context.Context, userID int64, passwordHash string) error
+	// WebAuthnHandle is the user's WebAuthn user handle, nil if none was given.
+	WebAuthnHandle(ctx context.Context, userID int64) ([]byte, error)
+	// SetWebAuthnHandle gives the user their handle (once; it never changes after).
+	// ErrConflict if another user has it.
+	SetWebAuthnHandle(ctx context.Context, userID int64, handle []byte) error
+	// UserIDByWebAuthnHandle finds whose handle it is; ErrNotFound if nobody's.
+	UserIDByWebAuthnHandle(ctx context.Context, handle []byte) (int64, error)
+
 	SetTOTPPending(ctx context.Context, userID int64, secretEnc []byte) error
 	ConfirmTOTP(ctx context.Context, userID int64, confirmedAt, lastStep int64, recoveryHashes []string) error
 	TOTPByUser(ctx context.Context, userID int64) (*TOTPRecord, error)
@@ -165,7 +176,8 @@ type CredentialStore interface {
 	PasskeysByUser(ctx context.Context, userID int64) ([]*PasskeyRecord, error)
 	UpdatePasskey(ctx context.Context, credentialID, credentialJSON []byte, now time.Time) error
 	DeletePasskey(ctx context.Context, userID, passkeyID int64) error
-	// DeleteUserCredentials removes a user's TOTP enrollment and passkeys.
+	// DeleteUserCredentials removes every credential of the user: password, TOTP,
+	// recovery codes, WebAuthn handle and passkeys (the user is gone).
 	DeleteUserCredentials(ctx context.Context, userID int64) error
 }
 
@@ -211,16 +223,17 @@ type SessionStore interface {
 }
 
 // Store is everything passgate keeps: a UserStore, a CredentialStore and a SessionStore. The
-// built-in MemoryStore and github.com/jgermade/passgate/go/sqlite.Store implement all three;
-// Stores joins three different ones.
+// Stores joins the application's users with a store for the rest (such as
+// github.com/jgermade/passgate/go/sqlite.Store, or one of the application's own);
+// MemoryStore does all three, for tests and demos.
 type Store interface {
 	UserStore
 	CredentialStore
 	SessionStore
 }
 
-// Stores joins a UserStore, a CredentialStore and a SessionStore into a Store: for example an
-// application's own users beside passgate's credentials and sessions in SQLite.
+// Stores joins a UserStore, a CredentialStore and a SessionStore into a Store: the
+// application's users beside passgate's credentials and sessions.
 type Stores struct {
 	UserStore
 	CredentialStore
@@ -249,6 +262,7 @@ type MemoryStore struct {
 	nextPasskeyID  int64
 	users          map[int64]*User
 	passwordHashes map[int64]string
+	handles        map[int64][]byte
 	totps          map[int64]*TOTPRecord
 	passkeys       map[int64]*PasskeyRecord
 	sessions       map[string]*memSessionEntry
@@ -267,6 +281,7 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		users:          map[int64]*User{},
 		passwordHashes: map[int64]string{},
+		handles:        map[int64][]byte{},
 		totps:          map[int64]*TOTPRecord{},
 		passkeys:       map[int64]*PasskeyRecord{},
 		sessions:       map[string]*memSessionEntry{},
@@ -275,7 +290,6 @@ func NewMemoryStore() *MemoryStore {
 
 func cloneUser(u *User) *User {
 	cp := *u
-	cp.WebAuthnID = append([]byte(nil), u.WebAuthnID...)
 	return &cp
 }
 
@@ -299,31 +313,7 @@ func cloneSession(s Session) *Session {
 	return &cp
 }
 
-func (m *MemoryStore) EnsureUser(_ context.Context, rawEmail string, now time.Time) (*User, error) {
-	email := NormalizeEmail(rawEmail)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, u := range m.users {
-		if u.Email != "" && u.Email == email {
-			if u.EmailVerifiedAt == 0 {
-				u.EmailVerifiedAt = now.Unix()
-			}
-			return cloneUser(u), nil
-		}
-	}
-	m.nextUserID++
-	u := &User{
-		ID:              m.nextUserID,
-		Email:           email,
-		WebAuthnID:      newWebAuthnID(),
-		CreatedAt:       now.Truncate(time.Second),
-		EmailVerifiedAt: now.Unix(),
-	}
-	m.users[u.ID] = u
-	return cloneUser(u), nil
-}
-
-func (m *MemoryStore) CreateUser(_ context.Context, rawEmail, rawUsername, passwordHash string, emailVerifiedAt int64, now time.Time) (*User, error) {
+func (m *MemoryStore) CreateUser(_ context.Context, rawEmail, rawUsername string, emailVerifiedAt int64, _ time.Time) (*User, error) {
 	email := NormalizeEmail(rawEmail)
 	username := NormalizeUsername(rawUsername)
 	if email == "" && username == "" {
@@ -332,27 +322,13 @@ func (m *MemoryStore) CreateUser(_ context.Context, rawEmail, rawUsername, passw
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, u := range m.users {
-		if email != "" && u.Email == email {
-			return nil, ErrConflict
-		}
-		if username != "" && u.Username == username {
+		if email != "" && u.Email == email || username != "" && u.Username == username {
 			return nil, ErrConflict
 		}
 	}
 	m.nextUserID++
-	u := &User{
-		ID:              m.nextUserID,
-		Email:           email,
-		Username:        username,
-		WebAuthnID:      newWebAuthnID(),
-		CreatedAt:       now.Truncate(time.Second),
-		EmailVerifiedAt: emailVerifiedAt,
-		HasPassword:     passwordHash != "",
-	}
+	u := &User{ID: m.nextUserID, Email: email, Username: username, EmailVerifiedAt: emailVerifiedAt}
 	m.users[u.ID] = u
-	if passwordHash != "" {
-		m.passwordHashes[u.ID] = passwordHash
-	}
 	return cloneUser(u), nil
 }
 
@@ -396,42 +372,6 @@ func (m *MemoryStore) UserByUsername(_ context.Context, rawUsername string) (*Us
 	return nil, ErrNotFound
 }
 
-func (m *MemoryStore) UserByWebAuthnID(_ context.Context, webAuthnID []byte) (*User, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, u := range m.users {
-		if bytes.Equal(u.WebAuthnID, webAuthnID) {
-			return cloneUser(u), nil
-		}
-	}
-	return nil, ErrNotFound
-}
-
-func (m *MemoryStore) UserPasswordHash(_ context.Context, userID int64) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, ok := m.users[userID]; !ok {
-		return "", ErrNotFound
-	}
-	return m.passwordHashes[userID], nil
-}
-
-func (m *MemoryStore) SetUserPassword(_ context.Context, userID int64, passwordHash string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	u, ok := m.users[userID]
-	if !ok {
-		return ErrNotFound
-	}
-	u.HasPassword = passwordHash != ""
-	if passwordHash == "" {
-		delete(m.passwordHashes, userID)
-	} else {
-		m.passwordHashes[userID] = passwordHash
-	}
-	return nil
-}
-
 func (m *MemoryStore) MarkEmailVerified(_ context.Context, userID int64, now time.Time) (*User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -466,7 +406,10 @@ func (m *MemoryStore) SetUserEmail(_ context.Context, userID int64, rawEmail str
 	return cloneUser(u), nil
 }
 
-func (m *MemoryStore) SetUserDisabled(_ context.Context, userID int64, disabled bool) error {
+// SetUserDisabled disables or re-enables one of this in-memory directory's users
+// (tests and demos; an application disables its own users, and passgate refuses
+// them from the next request).
+func (m *MemoryStore) SetUserDisabled(userID int64, disabled bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u, ok := m.users[userID]
@@ -477,32 +420,57 @@ func (m *MemoryStore) SetUserDisabled(_ context.Context, userID int64, disabled 
 	return nil
 }
 
-func (m *MemoryStore) DeleteUser(_ context.Context, userID int64) error {
+func (m *MemoryStore) PasswordHash(_ context.Context, userID int64) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.users[userID]; !ok {
-		return ErrNotFound
+	return m.passwordHashes[userID], nil
+}
+
+func (m *MemoryStore) SetPasswordHash(_ context.Context, userID int64, passwordHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if passwordHash == "" {
+		delete(m.passwordHashes, userID)
+	} else {
+		m.passwordHashes[userID] = passwordHash
 	}
-	delete(m.users, userID)
-	delete(m.passwordHashes, userID)
 	return nil
 }
 
-func (m *MemoryStore) RecordLogin(_ context.Context, userID int64, now time.Time) error {
+func (m *MemoryStore) WebAuthnHandle(_ context.Context, userID int64) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if u, ok := m.users[userID]; ok {
-		u.LastLoginAt = now.Truncate(time.Second)
+	return append([]byte(nil), m.handles[userID]...), nil
+}
+
+func (m *MemoryStore) SetWebAuthnHandle(_ context.Context, userID int64, handle []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, h := range m.handles {
+		if id != userID && bytes.Equal(h, handle) {
+			return ErrConflict
+		}
+	}
+	if _, ok := m.handles[userID]; !ok {
+		m.handles[userID] = append([]byte(nil), handle...)
 	}
 	return nil
+}
+
+func (m *MemoryStore) UserIDByWebAuthnHandle(_ context.Context, handle []byte) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, h := range m.handles {
+		if bytes.Equal(h, handle) {
+			return id, nil
+		}
+	}
+	return 0, ErrNotFound
 }
 
 func (m *MemoryStore) SetTOTPPending(_ context.Context, userID int64, secretEnc []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if u, ok := m.users[userID]; ok {
-		u.TOTPEnabled = false
-	}
 	m.totps[userID] = &TOTPRecord{
 		UserID:    userID,
 		SecretEnc: append([]byte(nil), secretEnc...),
@@ -520,9 +488,6 @@ func (m *MemoryStore) ConfirmTOTP(_ context.Context, userID int64, confirmedAt, 
 	rec.ConfirmedAt = confirmedAt
 	rec.LastStep = lastStep
 	rec.RecoveryHashes = append([]string(nil), recoveryHashes...)
-	if u, ok := m.users[userID]; ok {
-		u.TOTPEnabled = true
-	}
 	return nil
 }
 
@@ -584,9 +549,6 @@ func (m *MemoryStore) ConsumeTOTPRecovery(_ context.Context, userID int64, codeH
 func (m *MemoryStore) DeleteTOTP(_ context.Context, userID int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if u, ok := m.users[userID]; ok {
-		u.TOTPEnabled = false
-	}
 	delete(m.totps, userID)
 	return nil
 }
@@ -939,8 +901,7 @@ func (m *MemoryStore) DeleteUserCredentials(_ context.Context, userID int64) err
 			delete(m.passkeys, id)
 		}
 	}
-	if u, ok := m.users[userID]; ok {
-		u.TOTPEnabled = false
-	}
+	delete(m.passwordHashes, userID)
+	delete(m.handles, userID)
 	return nil
 }

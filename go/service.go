@@ -288,15 +288,17 @@ func (s *Service) FinishEmailLoginOutcome(ctx context.Context, flowCookie, rawCo
 	if flow.Email == "" || !s.allowEmail(flow.Email) {
 		return nil, ErrForbidden
 	}
-	var u *User
-	var err error
-	if s.conf().DisableAutoCreateUsers {
-		u, err = s.store.UserByEmail(ctx, flow.Email)
-		if errors.Is(err, ErrNotFound) {
-			return nil, ErrForbidden
-		}
-	} else {
-		u, err = s.store.EnsureUser(ctx, flow.Email, now)
+	// The code proved the address: an existing account's email is verified by it,
+	// and an unknown address gets an account when the application lets passgate
+	// make them.
+	u, err := s.store.UserByEmail(ctx, flow.Email)
+	switch {
+	case err == nil && u.EmailVerifiedAt == 0:
+		u, err = s.store.MarkEmailVerified(ctx, u.ID, now)
+	case errors.Is(err, ErrNotFound) && !s.conf().DisableAutoCreateUsers:
+		u, err = s.store.CreateUser(ctx, flow.Email, "", now.Unix(), now)
+	case errors.Is(err, ErrNotFound):
+		return nil, ErrForbidden
 	}
 	if err != nil {
 		return nil, err
@@ -385,9 +387,6 @@ func (s *Service) openSession(ctx context.Context, user *User, prevSessionToken 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.RecordLogin(ctx, user.ID, now); err != nil {
-		return nil, err
-	}
 	started := &StartedSession{CookieToken: token, Session: sess, User: user}
 	if !bearer {
 		ch := s.dbsc.issue("reg", sess.ID, now)
@@ -466,8 +465,7 @@ func (s *Service) AuthenticateBearer(ctx context.Context, token string) (*Sessio
 	return sess, user, nil
 }
 
-// sessionUser is the signed-in user of a live session: found, enabled and allowed, with
-// TOTPEnabled read from the credentials store.
+// sessionUser is the signed-in user of a live session: found, enabled and allowed.
 func (s *Service) sessionUser(ctx context.Context, sess *Session) (*User, error) {
 	user, err := s.store.UserByID(ctx, sess.UserID)
 	if err != nil {
@@ -479,11 +477,6 @@ func (s *Service) sessionUser(ctx context.Context, sess *Session) (*User, error)
 	if user.Disabled || !s.emailPolicyAllows(user) {
 		return nil, ErrUnauthenticated
 	}
-	enabled, err := s.hasConfirmedTOTP(ctx, user.ID)
-	if err != nil {
-		return nil, err
-	}
-	user.TOTPEnabled = enabled
 	return user, nil
 }
 
@@ -496,28 +489,41 @@ func (s *Service) hasConfirmedTOTP(ctx context.Context, userID int64) (bool, err
 	return rec != nil && rec.ConfirmedAt > 0, nil
 }
 
-// SetUserDisabled disables or re-enables a user; disabling revokes all of their sessions.
-func (s *Service) SetUserDisabled(ctx context.Context, userID int64, disabled bool) error {
-	if err := s.store.SetUserDisabled(ctx, userID, disabled); err != nil {
-		return err
-	}
-	if disabled {
-		if _, err := s.store.DeleteUserSessions(ctx, userID); err != nil {
-			return err
-		}
-	}
-	return nil
+// UserCredentials says which credentials a user has (Service.CredentialsOf).
+type UserCredentials struct {
+	Password bool `json:"password"`
+	TOTP     bool `json:"totp"`
+	Passkeys int  `json:"passkeys"`
 }
 
-// DeleteUser removes a user with their sessions and credentials.
-func (s *Service) DeleteUser(ctx context.Context, userID int64) error {
+// CredentialsOf says which credentials user has, for an account page.
+func (s *Service) CredentialsOf(ctx context.Context, user *User) (UserCredentials, error) {
+	var out UserCredentials
+	hash, err := s.store.PasswordHash(ctx, user.ID)
+	if err != nil {
+		return out, err
+	}
+	if out.TOTP, err = s.hasConfirmedTOTP(ctx, user.ID); err != nil {
+		return out, err
+	}
+	keys, err := s.store.PasskeysByUser(ctx, user.ID)
+	if err != nil {
+		return out, err
+	}
+	out.Password, out.Passkeys = hash != "", len(keys)
+	return out, nil
+}
+
+// ForgetUser forgets a user the application has deleted: their sessions end and
+// their credentials (password, TOTP, recovery codes, passkeys) are deleted. To
+// keep someone out without deleting them, mark them disabled in the
+// application's store: passgate refuses a disabled user from the next request
+// (RevokeAllSessions ends their sessions at once).
+func (s *Service) ForgetUser(ctx context.Context, userID int64) error {
 	if _, err := s.store.DeleteUserSessions(ctx, userID); err != nil {
 		return err
 	}
-	if err := s.store.DeleteUserCredentials(ctx, userID); err != nil {
-		return err
-	}
-	return s.store.DeleteUser(ctx, userID)
+	return s.store.DeleteUserCredentials(ctx, userID)
 }
 
 // RevokeSession deletes the session row (including any bound DBSC public key)
@@ -652,7 +658,11 @@ func (s *Service) FinishPasskeyLoginOutcome(ctx context.Context, ceremonyCookie 
 		return nil, err
 	}
 	findUser := func(_, userHandle []byte) (webauthn.User, error) {
-		u, err := s.store.UserByWebAuthnID(ctx, userHandle)
+		id, err := s.store.UserIDByWebAuthnHandle(ctx, userHandle)
+		if err != nil {
+			return nil, err
+		}
+		u, err := s.store.UserByID(ctx, id)
 		if err != nil {
 			return nil, err
 		}

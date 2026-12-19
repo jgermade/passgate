@@ -242,7 +242,7 @@ func TestStandaloneTOTPWithoutUserPlusEmail2FAAndCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	user, err := store.EnsureUser(ctx, "dave@example.com", now)
+	user, err := store.CreateUser(ctx, "dave@example.com", "", now.Unix(), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestStandaloneTOTPWithoutUserPlusEmail2FAAndCollision(t *testing.T) {
 	}
 
 	// Collision test: two users with the same TOTP secret -> standalone TOTP rejects safely.
-	user2, _ := store.EnsureUser(ctx, "eve@example.com", now)
+	user2, _ := store.CreateUser(ctx, "eve@example.com", "", now.Unix(), now)
 	rec1, _ := store.TOTPByUser(ctx, user.ID)
 	_ = store.SetTOTPPending(ctx, user2.ID, rec1.SecretEnc)
 	_ = store.ConfirmTOTP(ctx, user2.ID, now.Unix(), step1, nil)
@@ -306,11 +306,12 @@ func TestStandaloneTOTPWithoutUserPlusEmail2FAAndCollision(t *testing.T) {
 
 func TestHTTPSQLitePasswordAndTOTP2FAFlow(t *testing.T) {
 	now := time.Unix(1_700_000_500, 0)
-	store, err := sqlite.OpenInMemory()
+	sq, err := sqlite.OpenInMemory()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	defer func() { _ = sq.Close() }()
+	store := passgate.Stores{UserStore: passgate.NewMemoryStore(), CredentialStore: sq, SessionStore: sq}
 	mailer := &passgate.MemoryMailer{}
 
 	cfg := passgate.DefaultConfig("https://app.example.com", "PassGate Test", bytes.Repeat([]byte{0xCD}, 32))

@@ -81,7 +81,11 @@ func (s *Service) eligibleSecondFactors(ctx context.Context, user *User, primary
 		var available bool
 		switch f {
 		case FactorTOTP:
-			available = user.TOTPEnabled
+			has, err := s.hasConfirmedTOTP(ctx, user.ID)
+			if err != nil {
+				return nil, err
+			}
+			available = has
 		case FactorPasskey:
 			if s.PasskeysEnabled() {
 				keys, err := s.store.PasskeysByUser(ctx, user.ID)
@@ -93,7 +97,11 @@ func (s *Service) eligibleSecondFactors(ctx context.Context, user *User, primary
 		case FactorEmailOTP:
 			available = user.Email != ""
 		case FactorPassword:
-			available = user.HasPassword
+			hash, err := s.store.PasswordHash(ctx, user.ID)
+			if err != nil {
+				return nil, err
+			}
+			available = hash != ""
 		}
 		if available {
 			out = append(out, f)
@@ -165,40 +173,6 @@ func (s *Service) consumeMFANonce(flow mfaFlow) error {
 	return nil
 }
 
-// CreateUser creates an account for the application (an invitation, an
-// administrator's form, a seed) with an email address and/or a username: no
-// sign-up setting is needed, and none is signed in. emailVerified marks the
-// address as already proven (the application vouches for it). The email and
-// username are validated and normalized as at sign-in; a taken one is
-// ErrConflict. With Config.DisableAutoCreateUsers, these (and password sign-ups,
-// when allowed) are the only accounts that sign in.
-func (s *Service) CreateUser(ctx context.Context, rawEmail, rawUsername string, emailVerified bool) (*User, error) {
-	var email, username string
-	if trimmed := strings.TrimSpace(rawEmail); trimmed != "" {
-		norm, ok := ValidateEmail(trimmed)
-		if !ok {
-			return nil, fmt.Errorf("%w: enter a valid email address", ErrInvalidInput)
-		}
-		email = norm
-	}
-	if trimmed := strings.TrimSpace(rawUsername); trimmed != "" {
-		norm, ok := ValidateUsername(trimmed)
-		if !ok {
-			return nil, fmt.Errorf("%w: username must be 3-32 characters (a-z, 0-9, ., _, -)", ErrInvalidInput)
-		}
-		username = norm
-	}
-	if email == "" && username == "" {
-		return nil, fmt.Errorf("%w: email or username is required", ErrInvalidInput)
-	}
-	now := s.now()
-	var verifiedAt int64
-	if email != "" && emailVerified {
-		verifiedAt = now.Unix()
-	}
-	return s.store.CreateUser(ctx, email, username, "", verifiedAt, now)
-}
-
 // RegisterPassword creates a new account with email and/or username + Argon2id password.
 // When email is provided and Config.RequireEmailVerification is true, an OTP is emailed
 // to verify ownership and VerificationRequired is returned.
@@ -252,8 +226,11 @@ func (s *Service) RegisterPassword(ctx context.Context, rawEmail, rawUsername, p
 	if email != "" && !needsVerify {
 		verifiedAt = now.Unix()
 	}
-	user, err := s.store.CreateUser(ctx, email, username, pwHash, verifiedAt, now)
+	user, err := s.store.CreateUser(ctx, email, username, verifiedAt, now)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.store.SetPasswordHash(ctx, user.ID, pwHash); err != nil {
 		return nil, err
 	}
 
@@ -345,7 +322,7 @@ func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, cl
 		return nil, err
 	}
 
-	hash, err := s.store.UserPasswordHash(ctx, user.ID)
+	hash, err := s.store.PasswordHash(ctx, user.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -626,7 +603,7 @@ func (s *Service) SetPassword(ctx context.Context, sess *Session, user *User, cu
 	if err := ValidatePassword(newPassword, s.conf().MinPasswordLen); err != nil {
 		return "", nil, err
 	}
-	existing, err := s.store.UserPasswordHash(ctx, user.ID)
+	existing, err := s.store.PasswordHash(ctx, user.ID)
 	if err != nil {
 		return "", nil, err
 	}
@@ -637,7 +614,7 @@ func (s *Service) SetPassword(ctx context.Context, sess *Session, user *User, cu
 	if err != nil {
 		return "", nil, err
 	}
-	if err := s.store.SetUserPassword(ctx, user.ID, hash); err != nil {
+	if err := s.store.SetPasswordHash(ctx, user.ID, hash); err != nil {
 		return "", nil, err
 	}
 	return s.rotateSession(ctx, sess, s.now())
@@ -834,8 +811,14 @@ func (s *Service) AvailableStepUpFactors(ctx context.Context, user *User) ([]Fac
 			out = append(out, FactorPasskey)
 		}
 	}
-	if s.conf().AllowsStepUp(FactorTOTP) && user.TOTPEnabled {
-		out = append(out, FactorTOTP)
+	if s.conf().AllowsStepUp(FactorTOTP) {
+		has, err := s.hasConfirmedTOTP(ctx, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		if has {
+			out = append(out, FactorTOTP)
+		}
 	}
 	return out, nil
 }

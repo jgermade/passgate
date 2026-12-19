@@ -45,11 +45,14 @@ Defaults remain `[EmailOtp, Passkey]` primary with no 2FA and `[Passkey]` step-u
 
 ```toml
 [dependencies]
-# Default (axum + sqlite):
-passgate = "0.1"
+# Default (axum):
+passgate = "0.3"
 
-# Core-only without Axum or SQLite:
-# passgate = { version = "0.1", default-features = false }
+# With the SQLite credential and session store:
+# passgate = { version = "0.3", features = ["sqlite"] }
+
+# Core only, without Axum:
+# passgate = { version = "0.3", default-features = false }
 ```
 
 ### Quickstart with Axum + SQLite
@@ -57,7 +60,7 @@ passgate = "0.1"
 ```rust
 use std::sync::Arc;
 use axum::{Extension, Json, Router, middleware, routing::post};
-use passgate::{AuthConfig, EmailCode, Factor, Mailer, PassGate, SqliteStore};
+use passgate::{AuthConfig, EmailCode, Factor, Mailer, PassGate, SqliteStore, Stores};
 use passgate::axum::{Authenticated, require_step_up, require_user};
 
 #[tokio::main]
@@ -73,7 +76,10 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     cfg.allow_password_signup = true;
     cfg.require_email_verification = true;
 
-    let store = Arc::new(SqliteStore::open("auth.db")?);
+    // Users are yours (MyUsers implements passgate::UserStore over your users table);
+    // passgate keeps credentials and sessions, here in SQLite.
+    let sqlite = SqliteStore::open("auth.db")?;
+    let store = Arc::new(Stores::new(MyUsers::new(), sqlite.clone(), sqlite));
     let mailer = Arc::new(MyMailer); // yours: writes and sends each code's email
     let auth = Arc::new(PassGate::new(cfg, store, mailer)?);
 
@@ -130,15 +136,27 @@ let app = Router::new().nest("/auth", sign_in.merge(account).with_state(auth));
 Outside Axum, `PassGate`'s methods (`start_email_login`, `authenticate_cookie`, and so on) are
 the same flows without HTTP.
 
-### Storage: in your own database, or with your own users
+### Users are the application's; storage is yours to choose
 
-The store is three traits: `UserStore`, `CredentialStore` (TOTP and passkeys) and
-`SessionStore`. `AuthStore` is any type that has all three. `MemoryStore` and `SqliteStore`
-implement every one of them, and `Stores::new(users, credentials, sessions)` joins three
-different ones. For example, your application's own users table (your `UserStore`) can sit
-beside passgate's sessions and credentials in SQLite. Sessions and credentials never look users
-up: `PassGate` checks the user (disabled, allowed) itself, and `PassGate::delete_user` and
-`set_user_disabled` remove or revoke what belongs to them.
+passgate keeps to security: credentials (password hashes, TOTP, passkeys), sessions and the
+short-lived state of each flow. The users are the application's. passgate reads them through
+the `UserStore` trait (look a user up by ID, email or username; create one when a sign-in may
+create accounts; mark an email verified; change it), and the application implements it over its
+own users table, with whatever columns it likes beyond `User`'s.
+
+The store is three traits: `UserStore`, `CredentialStore` and `SessionStore`. `AuthStore` is any
+type that has all three, and `Stores::new(users, credentials, sessions)` joins three different
+ones. Nothing requires SQLite: implement `CredentialStore` and `SessionStore` over Postgres,
+Redis or anything else, or use the ones passgate ships:
+
+- `MemoryStore` implements all three, for tests and demos. Its `set_user_disabled` stands in for
+  the application's own flag.
+- `SqliteStore` (feature `sqlite`) implements `CredentialStore` and `SessionStore`.
+
+`PassGate` checks the user on every request: a user the application disables (`User::disabled`)
+is refused at once, whatever sessions it holds. `PassGate::forget_user(user_id)` deletes a
+user's sessions and credentials when the application deletes the user, and
+`credentials_of(&user)` says which ones a user has (password, TOTP, passkeys).
 
 `SqliteStore` can live in your application's database:
 
@@ -151,7 +169,10 @@ let store = SqliteStore::shared(conn.clone(), "auth_")?;
 
 Its migrations are recorded in `{prefix}migrations`, so it never touches your
 `PRAGMA user_version`. A database from before (versioned with `user_version`) is taken up where it
-was. Its tables keep no foreign keys to `{prefix}users`.
+was. Its tables keep no foreign keys to the application's users. A database of passgate 0.2,
+which kept users itself, has its password hashes and passkey user handles moved to
+`{prefix}passwords` and `{prefix}webauthn_handles`; its `{prefix}users` table is left to the
+application, or dropped if it is empty.
 
 ---
 
@@ -162,7 +183,7 @@ The Go implementation mirrors the Rust crate's security model, composable factor
 ### Packages
 
 - `github.com/jgermade/passgate/go` (`package passgate`) — core `Service`, `Config`, `Factor`, `Store` interface + `MemoryStore`, `Mailer` interface + `LogMailer`/`MemoryMailer`, password hashing, TOTP, DBSC, WebAuthn passkeys, step-up, and `net/http` handlers & middleware.
-- `github.com/jgermade/passgate/go/sqlite` (`package sqlite`) — pure-Go SQLite `Store` backed by `modernc.org/sqlite` with automatic migrations and WAL mode.
+- `github.com/jgermade/passgate/go/sqlite` (`package sqlite`) — optional pure-Go SQLite credential and session store backed by `modernc.org/sqlite` with automatic migrations and WAL mode.
 
 ### Installation
 
@@ -196,11 +217,14 @@ func main() {
 	cfg.AllowPasswordSignup = true
 	cfg.RequireEmailVerification = true
 
-	store, err := sqlite.Open("auth.db")
+	db, err := sqlite.Open("auth.db")
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer store.Close()
+	defer db.Close()
+	// Users are yours (myUsers implements passgate.UserStore over your users table);
+	// passgate keeps credentials and sessions, here in SQLite.
+	store := passgate.Stores{UserStore: myUsers{}, CredentialStore: db, SessionStore: db}
 
 	// myMailer is yours: a passgate.Mailer that writes and sends each code's email.
 	svc, err := passgate.New(cfg, store, myMailer{})
@@ -258,8 +282,10 @@ path's last segment.
 
 The same split holds in Go: `UserStore`, `CredentialStore` and `SessionStore` interfaces,
 `Store` embedding all three, and `passgate.Stores{UserStore: ..., CredentialStore: ...,
-SessionStore: ...}` to join different ones. `Service.DeleteUser` and `Service.SetUserDisabled`
-remove or revoke a user's sessions and credentials.
+SessionStore: ...}` to join different ones. The users are the application's `UserStore`;
+`passgate.MemoryStore` implements all three (tests, demos) and `sqlite.Store` the credential
+and session stores. `Service.ForgetUser` deletes a user's sessions and credentials, and
+`Service.CredentialsOf` says which ones a user has.
 
 ```go
 // passgate's tables in your own *sql.DB, each named with the prefix; Close leaves db open.
@@ -267,7 +293,8 @@ store, err := sqlite.New(ctx, db, "auth_")
 ```
 
 Migrations are recorded in `{prefix}migrations`, and a database from before (versioned with
-`PRAGMA user_version`) is taken up where it was.
+`PRAGMA user_version`) is taken up where it was, its users' passwords and passkey handles moved
+over as in Rust.
 
 ---
 
@@ -277,9 +304,9 @@ Migrations are recorded in `{prefix}migrations`, and a database from before (ver
 an account. To keep accounts to the ones the application makes (invitations, an administrator's
 form), turn that off: `AuthConfig::auto_create_users = false` (Rust) or
 `Config.DisableAutoCreateUsers = true` (Go). An unknown address is then answered as a known one
-(no enumeration) but gets no code. The application creates accounts with
-`PassGate::create_user(email, username, email_verified)` / `Service.CreateUser(ctx, email,
-username, emailVerified)`, with an email address, a username, or both.
+(no enumeration) but gets no code. The application creates accounts in its own users table,
+which its `UserStore` reads; its `create_user` / `CreateUser` may also refuse (`Forbidden`) to
+keep sign-up closed whatever the configuration says.
 
 **Sessions.** Each session keeps when it was last used and the IP and `User-Agent` it started
 from (noted by the `session_client` middleware in Rust, `Service.SessionClient` in Go, both
@@ -348,7 +375,7 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Rout
 | `POST /api/login/2fa/passkey/options` | Same-origin + 2FA cookie | Start passkey 2FA ceremony |
 | `POST /api/login/2fa/passkey` | Same-origin + 2FA cookie | Complete passkey 2FA |
 | `POST /api/logout` | User + CSRF | Revoke session and delete stored DBSC public key |
-| `GET /api/account` | User | Return signed-in user, `csrf`, `device_bound`, `passkeys`, and `step_up_methods` |
+| `GET /api/account` | User | Return signed-in user, `csrf`, `device_bound`, `passkeys`, `step_up_methods`, and `credentials` (`password`, `totp`, `passkeys`) |
 | `POST /api/account/password` | User + CSRF + Step-Up | Set or change password and rotate session |
 | `POST /api/account/email` | User + CSRF + Step-Up | Start an email change: `{"email"}`; a code goes to the new address (`409` if another account has it) |
 | `POST /api/account/email/verify` | User + CSRF | Finish it with `{"code"}`: the account takes the address, verified, and the session rotates; returns `{"user", "csrf"}` |

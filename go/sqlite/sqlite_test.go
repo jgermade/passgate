@@ -21,10 +21,7 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 	defer st.Close()
 
 	now := time.Now().Truncate(time.Second)
-	u, err := st.EnsureUser(ctx, "Alice@Example.com", now)
-	if err != nil || u.Email != "alice@example.com" || len(u.WebAuthnID) != 32 {
-		t.Fatalf("EnsureUser = %+v, %v", u, err)
-	}
+	u := &passgate.User{ID: 1}
 
 	// Unbound session extends on activity and expires on inactivity.
 	tok, sess, err := st.CreateSession(ctx, u.ID, now, 10*time.Minute, time.Hour, 12*time.Hour, false)
@@ -82,7 +79,7 @@ func TestSQLiteStoreSessionLifecycleAndGraceWindow(t *testing.T) {
 		t.Fatalf("refreshed token invalid: %v", err)
 	}
 
-	// Revoking a user's sessions (Service.SetUserDisabled does) deletes DBSC keys too.
+	// Revoking a user's sessions deletes DBSC keys too.
 	if n, err := st.DeleteUserSessions(ctx, u.ID); err != nil || n == 0 {
 		t.Fatalf("delete user sessions: %d, %v", n, err)
 	}
@@ -110,10 +107,7 @@ func TestSQLiteInTheApplicationsDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().Truncate(time.Second)
-	u, err := st.EnsureUser(ctx, "host@example.com", now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	u := &passgate.User{ID: 42}
 	tok, _, err := st.CreateSession(ctx, u.ID, now, 10*time.Minute, time.Hour, 12*time.Hour, true)
 	if err != nil {
 		t.Fatal(err)
@@ -125,7 +119,7 @@ func TestSQLiteInTheApplicationsDatabase(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("the application's users table was touched: %d, %v", n, err)
 	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_migrations`).Scan(&n); err != nil || n != 6 {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_migrations`).Scan(&n); err != nil || n != 7 {
 		t.Fatalf("migrations recorded = %d, %v", n, err)
 	}
 	if err := st.Close(); err != nil {
@@ -148,34 +142,118 @@ func TestSQLiteLegacyDatabaseTakenUp(t *testing.T) {
 	}
 	db.SetMaxOpenConns(1)
 	defer db.Close()
-	// A database from before the migrations table, its schema counted by PRAGMA user_version.
 	st, err := sqlite.New(ctx, db, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Truncate(time.Second)
-	u, err := st.EnsureUser(ctx, "old@example.com", now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Turn it back into a database of passgate 0.2: no migrations table, its schema
+	// counted by PRAGMA user_version, users (with their passwords and passkey
+	// handles) in passgate's own table.
 	for _, q := range []string{
 		`DROP TABLE migrations`,
-		`PRAGMA user_version = 6`, // the schema it holds: every migration
+		`DROP TABLE passwords`,
+		`DROP TABLE webauthn_handles`,
+		`CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, username TEXT UNIQUE,
+			password_hash TEXT, webauthn_id BLOB NOT NULL UNIQUE)`,
+		`INSERT INTO users (id, email, password_hash, webauthn_id) VALUES (7, 'old@example.com', '$argon2id$x', x'0102')`,
+		`PRAGMA user_version = 6`,
 	} {
 		if _, err := db.Exec(q); err != nil {
-			t.Fatal(err)
+			t.Fatalf("%s: %v", q, err)
 		}
 	}
 	st, err = sqlite.New(ctx, db, "")
 	if err != nil {
 		t.Fatalf("legacy take-up: %v", err)
 	}
-	if got, err := st.UserByID(ctx, u.ID); err != nil || got.Email != "old@example.com" {
-		t.Fatalf("user after take-up = %+v, %v", got, err)
+	if h, err := st.PasswordHash(ctx, 7); err != nil || h != "$argon2id$x" {
+		t.Fatalf("password after take-up = %q, %v", h, err)
+	}
+	if id, err := st.UserIDByWebAuthnHandle(ctx, []byte{1, 2}); err != nil || id != 7 {
+		t.Fatalf("handle after take-up = %d, %v", id, err)
 	}
 	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM migrations`).Scan(&n); err != nil || n != 6 {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM migrations`).Scan(&n); err != nil || n != 7 {
 		t.Fatalf("migrations recorded = %d, %v", n, err)
+	}
+	// The users are the application's now: a table holding some is left to it.
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("users table = %d, %v", n, err)
+	}
+}
+
+func TestSQLiteEmptyLegacyUsersTableDropped(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", "file::memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if _, err := sqlite.New(ctx, db, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`DELETE FROM migrations WHERE version = 7`,
+		`DROP TABLE passwords`,
+		`DROP TABLE webauthn_handles`,
+		`CREATE TABLE users (id INTEGER PRIMARY KEY, password_hash TEXT, webauthn_id BLOB NOT NULL UNIQUE)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if _, err := sqlite.New(ctx, db, ""); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'users'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("empty users table kept: %d, %v", n, err)
+	}
+}
+
+func TestSQLiteCredentials(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.OpenInMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if h, err := st.PasswordHash(ctx, 1); err != nil || h != "" {
+		t.Fatalf("no password = %q, %v", h, err)
+	}
+	if err := st.SetPasswordHash(ctx, 1, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetPasswordHash(ctx, 1, "b"); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := st.PasswordHash(ctx, 1); h != "b" {
+		t.Fatalf("password = %q", h)
+	}
+	if h, err := st.WebAuthnHandle(ctx, 1); err != nil || h != nil {
+		t.Fatalf("no handle = %x, %v", h, err)
+	}
+	if err := st.SetWebAuthnHandle(ctx, 1, []byte("h1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetWebAuthnHandle(ctx, 1, []byte("h1")); err != nil {
+		t.Fatalf("same handle again: %v", err)
+	}
+	if err := st.SetWebAuthnHandle(ctx, 2, []byte("h1")); !errors.Is(err, passgate.ErrConflict) {
+		t.Fatalf("another user's handle: %v", err)
+	}
+	if id, err := st.UserIDByWebAuthnHandle(ctx, []byte("h1")); err != nil || id != 1 {
+		t.Fatalf("by handle = %d, %v", id, err)
+	}
+	if err := st.DeleteUserCredentials(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := st.PasswordHash(ctx, 1); h != "" {
+		t.Fatal("password survived")
+	}
+	if _, err := st.UserIDByWebAuthnHandle(ctx, []byte("h1")); !errors.Is(err, passgate.ErrNotFound) {
+		t.Fatalf("handle survived: %v", err)
 	}
 }
 
@@ -192,10 +270,7 @@ func TestSQLiteSessionsByUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().Truncate(time.Second)
-	u, err := st.EnsureUser(ctx, "a@example.com", now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	u := &passgate.User{ID: 3}
 	_, first, _ := st.CreateSession(ctx, u.ID, now, 10*time.Minute, time.Hour, 24*time.Hour, false)
 	_, second, _ := st.CreateSession(ctx, u.ID, now.Add(time.Second), 10*time.Minute, time.Hour, 24*time.Hour, false)
 	if err := st.SetSessionClient(ctx, first.ID, "203.0.113.9", "Laptop/1.0"); err != nil {

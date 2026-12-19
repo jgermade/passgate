@@ -172,6 +172,14 @@ struct EmailVerifyFlow {
     email: String,
 }
 
+/// Which credentials a user has ([`PassGate::credentials_of`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserCredentials {
+    pub password: bool,
+    pub totp: bool,
+    pub passkeys: usize,
+}
+
 /// Core framework-agnostic authentication service coordinating composable
 /// primary and second factors (Email+OTP, Password, TOTP, WebAuthn Passkeys),
 /// DBSC device-bound sessions, session rotation, and step-up.
@@ -353,7 +361,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                         && !self.store.passkeys_by_user(user.id).await?.is_empty()
                 }
                 Factor::EmailOtp => !user.email.is_empty(),
-                Factor::Password => user.has_password,
+                Factor::Password => self.store.password_hash(user.id).await?.is_some(),
             };
             if available {
                 out.push(f);
@@ -540,16 +548,20 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if flow.email.is_empty() || !(self.allow_email)(&flow.email) {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
-        let user = if self.cfg().auto_create_users {
-            self.store.ensure_user(&flow.email, now).await?
-        } else {
-            match self.store.user_by_email(&flow.email).await {
-                Ok(u) => u,
-                Err(AuthError::NotFound) => {
-                    return Err(AuthError::Forbidden("account is not allowed".into()));
-                }
-                Err(err) => return Err(err),
+        // The code proved the address: an existing account's email is verified by it, and an
+        // unknown address gets an account when the application lets passgate make them.
+        let user = match self.store.user_by_email(&flow.email).await {
+            Ok(u) if u.email_verified_at == 0 => self.store.mark_email_verified(u.id, now).await?,
+            Ok(u) => u,
+            Err(AuthError::NotFound) if self.cfg().auto_create_users => {
+                self.store
+                    .create_user(Some(&flow.email), None, now, now)
+                    .await?
             }
+            Err(AuthError::NotFound) => {
+                return Err(AuthError::Forbidden("account is not allowed".into()));
+            }
+            Err(err) => return Err(err),
         };
         self.complete_primary_factor(&user, Factor::EmailOtp, previous_session_token)
             .await
@@ -573,57 +585,6 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 Err(AuthError::Forbidden("second factor required".into()))
             }
         }
-    }
-
-    // --- Accounts the application creates ---
-
-    /// Create an account for the application (an invitation, an administrator's form, a seed),
-    /// with an email address and/or a username: no sign-up setting is needed, and none is
-    /// signed in. `email_verified` marks the address as already proven (the application vouches
-    /// for it). The email and username are validated and normalized as at sign-in; a taken one
-    /// is `Err(AuthError::Conflict)`. With [`AuthConfig::auto_create_users`] off, these (and
-    /// password sign-ups, when allowed) are the only accounts that sign in.
-    pub async fn create_user(
-        &self,
-        raw_email: Option<&str>,
-        raw_username: Option<&str>,
-        email_verified: bool,
-    ) -> Result<User> {
-        let email = match raw_email.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(e) => Some(
-                validate_email(e)
-                    .ok_or_else(|| AuthError::InvalidInput("enter a valid email address".into()))?,
-            ),
-            None => None,
-        };
-        let username = match raw_username.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(u) => Some(validate_username(u).ok_or_else(|| {
-                AuthError::InvalidInput(
-                    "username must be 3-32 characters (a-z, 0-9, ., _, -)".into(),
-                )
-            })?),
-            None => None,
-        };
-        if email.is_none() && username.is_none() {
-            return Err(AuthError::InvalidInput(
-                "email or username is required".into(),
-            ));
-        }
-        let now = self.now_unix();
-        let verified_at = if email.is_some() && email_verified {
-            now
-        } else {
-            0
-        };
-        self.store
-            .create_user(
-                email.as_deref(),
-                username.as_deref(),
-                None,
-                verified_at,
-                now,
-            )
-            .await
     }
 
     // --- Password Signup, Email Verification, & Password Login ---
@@ -702,14 +663,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         };
         let user = self
             .store
-            .create_user(
-                email.as_deref(),
-                username.as_deref(),
-                Some(&pw_hash),
-                verified_at,
-                now,
-            )
+            .create_user(email.as_deref(), username.as_deref(), verified_at, now)
             .await?;
+        self.store.set_password_hash(user.id, &pw_hash).await?;
 
         if needs_email_verify {
             let target = email.expect("checked is_some");
@@ -814,7 +770,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             return Err(AuthError::Unauthenticated);
         };
 
-        let hash_opt = self.store.user_password_hash(user.id).await?;
+        let hash_opt = self.store.password_hash(user.id).await?;
         let valid = match hash_opt {
             Some(ref h) => verify_password(password, h),
             None => {
@@ -1073,14 +1029,14 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             return Err(AuthError::NotFound);
         }
         validate_password(new_password, self.cfg().min_password_len)?;
-        if let Some(existing_hash) = self.store.user_password_hash(user.id).await? {
+        if let Some(existing_hash) = self.store.password_hash(user.id).await? {
             let supplied = current_password.unwrap_or_default();
             if !verify_password(supplied, &existing_hash) {
                 return Err(AuthError::Forbidden("current password is incorrect".into()));
             }
         }
         let hash = hash_password(new_password)?;
-        self.store.set_user_password(user.id, &hash).await?;
+        self.store.set_password_hash(user.id, &hash).await?;
         let now = self.now_unix();
         self.rotate_session_inner(sess, now).await
     }
@@ -1300,7 +1256,6 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 bearer,
             )
             .await?;
-        self.store.record_login(user.id, now).await?;
         let dbsc_registration_header = (!bearer).then(|| {
             let challenge = self.dbsc.issue("reg", &session.id, now);
             format_registration_header(&self.cfg().dbsc_register_path, &challenge)
@@ -1412,10 +1367,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         Ok((sess, user))
     }
 
-    /// The signed-in user of a live session: found, enabled and allowed, with
-    /// `totp_enabled` read from the credentials store.
+    /// The signed-in user of a live session: found, enabled and allowed.
     async fn session_user(&self, sess: &Session) -> Result<User> {
-        let mut user = self
+        let user = self
             .store
             .user_by_id(sess.user_id)
             .await
@@ -1426,7 +1380,6 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if user.disabled || !self.email_policy_allows(&user) {
             return Err(AuthError::Unauthenticated);
         }
-        user.totp_enabled = self.has_confirmed_totp(user.id).await?;
         Ok(user)
     }
 
@@ -1439,20 +1392,23 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .is_some_and(|rec| rec.confirmed_at > 0))
     }
 
-    /// Disable or re-enable a user; disabling revokes all of their sessions.
-    pub async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
-        self.store.set_user_disabled(user_id, disabled).await?;
-        if disabled {
-            self.store.delete_user_sessions(user_id).await?;
-        }
-        Ok(())
+    /// Which credentials `user` has, for an account page: a password, TOTP, how many passkeys.
+    pub async fn credentials_of(&self, user: &User) -> Result<UserCredentials> {
+        Ok(UserCredentials {
+            password: self.store.password_hash(user.id).await?.is_some(),
+            totp: self.has_confirmed_totp(user.id).await?,
+            passkeys: self.store.passkeys_by_user(user.id).await?.len(),
+        })
     }
 
-    /// Delete a user with their sessions, TOTP enrollment, recovery codes and passkeys.
-    pub async fn delete_user(&self, user_id: i64) -> Result<()> {
+    /// Forget a user the application has deleted: their sessions end and their credentials
+    /// (password, TOTP, recovery codes, passkeys) are deleted. To keep someone out without
+    /// deleting them, mark them disabled in the application's store: passgate refuses a
+    /// disabled user from the next request ([`revoke_all_sessions`](Self::revoke_all_sessions)
+    /// ends their sessions at once).
+    pub async fn forget_user(&self, user_id: i64) -> Result<()> {
         self.store.delete_user_sessions(user_id).await?;
-        self.store.delete_user_credentials(user_id).await?;
-        self.store.delete_user(user_id).await
+        self.store.delete_user_credentials(user_id).await
     }
 
     // --- A user's sessions ---
@@ -1698,6 +1654,20 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .ok_or(AuthError::NotFound)
     }
 
+    /// `user_id`'s WebAuthn user handle, given now if they had none.
+    async fn webauthn_handle_for(&self, user_id: i64) -> Result<uuid::Uuid> {
+        if let Some(h) = self.store.webauthn_handle(user_id).await? {
+            return Ok(h);
+        }
+        self.store
+            .set_webauthn_handle(user_id, uuid::Uuid::new_v4())
+            .await?;
+        self.store
+            .webauthn_handle(user_id)
+            .await?
+            .ok_or(AuthError::NotFound)
+    }
+
     async fn load_user_passkeys(&self, user_id: i64) -> Result<Vec<Passkey>> {
         let records = self.store.passkeys_by_user(user_id).await?;
         let mut out = Vec::with_capacity(records.len());
@@ -1744,11 +1714,19 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .verify("passkey-login", ceremony_cookie, now)
             .map_err(|_| AuthError::WebAuthn("passkey login ceremony expired".into()))?;
         let (user_handle, _) = engine.identify_login(credential)?;
-        let user = self
+        let user_id = self
             .store
-            .user_by_webauthn_id(user_handle)
+            .user_id_by_webauthn_handle(user_handle)
             .await
             .map_err(|_| AuthError::Unauthenticated)?;
+        let user = self
+            .store
+            .user_by_id(user_id)
+            .await
+            .map_err(|_| AuthError::Unauthenticated)?;
+        if user.disabled || !self.email_policy_allows(&user) {
+            return Err(AuthError::Unauthenticated);
+        }
         let mut passkeys = self.load_user_passkeys(user.id).await?;
         let (cred_id, updated_json) =
             engine.finish_login(&cookie, credential, &mut passkeys, now)?;
@@ -1787,13 +1765,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let engine = self.passkey_engine()?;
         let now = self.now_unix();
         let existing = self.load_user_passkeys(user.id).await?;
-        let (ccr, cookie) = engine.begin_register(
-            user.id,
-            user.webauthn_id,
-            user.account_label(),
-            &existing,
-            now,
-        )?;
+        let handle = self.webauthn_handle_for(user.id).await?;
+        let (ccr, cookie) =
+            engine.begin_register(user.id, handle, user.account_label(), &existing, now)?;
         let signed = self.signer.sign(
             "passkey-register",
             &cookie,

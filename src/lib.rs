@@ -11,7 +11,9 @@
 //!
 //! ## Feature flags
 //! - `axum` *(default)*: ready-to-mount [`axum::router`], [`axum::require_user`], and [`axum::require_step_up`] middleware.
-//! - `sqlite` *(default)*: built-in [`store::sqlite::SqliteStore`] backed by bundled SQLite with automatic migrations.
+//! - `sqlite`: [`store::sqlite::SqliteStore`], passgate's credentials and sessions in bundled
+//!   SQLite with automatic migrations. Storage is behind traits ([`UserStore`],
+//!   [`CredentialStore`], [`SessionStore`]); this is one implementation, not a requirement.
 //!
 //! ## Email
 //! passgate sends one-time codes through a [`Mailer`] the application provides: it neither
@@ -40,7 +42,7 @@ pub use email::{CodePurpose, EmailCode, LogMailer, Mailer, MemoryMailer, Swappab
 pub use error::{AuthError, Result};
 pub use service::{
     DbscRefreshOutcome, EmailPolicy, LoginOutcome, PassGate, PasswordSignupOutcome, SessionInfo,
-    StartedSession, StepUpResult, TotpConfirmResult, TotpSetup,
+    StartedSession, StepUpResult, TotpConfirmResult, TotpSetup, UserCredentials,
 };
 pub use stepup::STEP_UP_HEADER;
 pub use store::{

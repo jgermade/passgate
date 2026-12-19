@@ -356,7 +356,7 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			u, _ := store.EnsureUser(ctx, "alice@example.com", clk.Now())
+			u, _ := store.CreateUser(ctx, "alice@example.com", "", clk.Now().Unix(), clk.Now())
 			started, err := svc.StartSession(ctx, u, "")
 			if err != nil {
 				t.Fatal(err)
@@ -455,7 +455,7 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, _ := store.EnsureUser(ctx, "alice@example.com", clk.Now())
+	u, _ := store.CreateUser(ctx, "alice@example.com", "", clk.Now().Unix(), clk.Now())
 
 	// Idle non-DBSC session expires after 10m of inactivity.
 	idle, _ := svc.StartSession(ctx, u, "")

@@ -19,12 +19,16 @@ import (
 	passgate "github.com/jgermade/passgate/go"
 )
 
-// Store is a SQLite-backed passgate.Store with automatic migrations and WAL mode.
+// Store keeps passgate's credentials and sessions in SQLite (a
+// passgate.CredentialStore and passgate.SessionStore), with automatic migrations.
+// Users are the application's: join them with passgate.Stores{UserStore: myUsers,
+// CredentialStore: store, SessionStore: store}.
 //
-// It can keep a database of its own (Open, OpenInMemory) or live in the application's (New),
-// its tables named with a prefix beside the application's. Sessions and credentials keep no
-// foreign key to users, so they can also serve users kept elsewhere (passgate.Stores);
-// Service.DeleteUser removes them itself.
+// It can keep a database of its own (Open, OpenInMemory, WAL mode) or live in the
+// application's (New), its tables named with a prefix beside the application's. A
+// users table from passgate 0.2 is left in place for the application to take its
+// people from (dropped if empty); its password hashes and WebAuthn handles move to
+// passgate's own tables.
 type Store struct {
 	db     *sql.DB
 	prefix string
@@ -147,7 +151,25 @@ var migrations = []string{
 	ALTER TABLE PFX_sessions ADD COLUMN client_ip TEXT;
 	ALTER TABLE PFX_sessions ADD COLUMN user_agent TEXT;
 	UPDATE PFX_sessions SET last_used_at = created_at;`,
+	// Users belong to the application: passgate keeps password hashes and WebAuthn
+	// user handles by user ID. A users table from before is left to the
+	// application (dropped if empty).
+	`CREATE TABLE PFX_passwords (
+		user_id INTEGER PRIMARY KEY,
+		hash    TEXT NOT NULL
+	);
+	INSERT INTO PFX_passwords (user_id, hash)
+		SELECT id, password_hash FROM PFX_users WHERE password_hash != '';
+	CREATE TABLE PFX_webauthn_handles (
+		user_id INTEGER PRIMARY KEY,
+		handle  BLOB NOT NULL UNIQUE
+	);
+	INSERT INTO PFX_webauthn_handles (user_id, handle) SELECT id, webauthn_id FROM PFX_users;`,
 }
+
+// usersMovedOut is the migration that moved users out: once it has run, an empty
+// users table is dropped.
+const usersMovedOut = 7
 
 // Open opens (creating if needed) a SQLite database at path and runs migrations.
 func Open(path string) (*Store, error) {
@@ -321,6 +343,17 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if done < usersMovedOut {
+		var any int
+		if err := conn.QueryRowContext(ctx, q(`SELECT EXISTS (SELECT 1 FROM PFX_users)`)).Scan(&any); err != nil {
+			return err
+		}
+		if any == 0 {
+			if _, err := conn.ExecContext(ctx, q(`DROP TABLE PFX_users`)); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -359,27 +392,6 @@ func newWebAuthnID() []byte {
 }
 
 type scanner interface{ Scan(dest ...any) error }
-
-const userSelectCols = `
-	u.id, u.email, u.username, u.webauthn_id, u.disabled, u.created_at, u.last_login_at,
-	u.email_verified_at, (u.password_hash != ''), COALESCE(t.confirmed_at > 0, 0) `
-
-const userFrom = `
-	FROM PFX_users u
-	LEFT JOIN PFX_user_totp t ON t.user_id = u.id `
-
-func scanUser(row scanner) (*passgate.User, error) {
-	var u passgate.User
-	var created, lastLogin int64
-	if err := row.Scan(
-		&u.ID, &u.Email, &u.Username, &u.WebAuthnID, &u.Disabled,
-		&created, &lastLogin, &u.EmailVerifiedAt, &u.HasPassword, &u.TOTPEnabled,
-	); err != nil {
-		return nil, mapNotFound(err)
-	}
-	u.CreatedAt, u.LastLoginAt = fromUnix(created), fromUnix(lastLogin)
-	return &u, nil
-}
 
 func scanTOTP(row scanner) (*passgate.TOTPRecord, error) {
 	var rec passgate.TOTPRecord
@@ -421,161 +433,43 @@ func scanSession(row scanner) (*passgate.Session, error) {
 	return &sess, nil
 }
 
-func (s *Store) EnsureUser(ctx context.Context, rawEmail string, now time.Time) (*passgate.User, error) {
-	email := passgate.NormalizeEmail(rawEmail)
-	if u, err := s.UserByEmail(ctx, email); err == nil {
-		if u.EmailVerifiedAt == 0 {
-			return s.MarkEmailVerified(ctx, u.ID, now)
-		}
-		return u, nil
-	} else if !errors.Is(err, passgate.ErrNotFound) {
-		return nil, err
-	}
-	ts := now.Truncate(time.Second).Unix()
-	res, err := s.exec(ctx, `
-		INSERT INTO PFX_users (email, webauthn_id, created_at, email_verified_at)
-		VALUES (?, ?, ?, ?)`,
-		email, newWebAuthnID(), ts, ts)
-	if isUniqueViolation(err) {
-		return s.UserByEmail(ctx, email)
-	}
-	if err != nil {
-		return nil, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
-	return s.UserByID(ctx, id)
-}
-
-func (s *Store) CreateUser(ctx context.Context, rawEmail, rawUsername, passwordHash string, emailVerifiedAt int64, now time.Time) (*passgate.User, error) {
-	email := passgate.NormalizeEmail(rawEmail)
-	username := passgate.NormalizeUsername(rawUsername)
-	if email == "" && username == "" {
-		return nil, passgate.ErrInvalidInput
-	}
-	res, err := s.exec(ctx, `
-		INSERT INTO PFX_users (email, username, webauthn_id, created_at, email_verified_at, password_hash)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		email, username, newWebAuthnID(), now.Truncate(time.Second).Unix(), emailVerifiedAt, passwordHash)
-	if isUniqueViolation(err) {
-		return nil, passgate.ErrConflict
-	}
-	if err != nil {
-		return nil, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
-	return s.UserByID(ctx, id)
-}
-
-func (s *Store) UserByID(ctx context.Context, id int64) (*passgate.User, error) {
-	return scanUser(s.queryRow(ctx,
-		`SELECT `+userSelectCols+userFrom+` WHERE u.id = ?`, id))
-}
-
-func (s *Store) UserByEmail(ctx context.Context, rawEmail string) (*passgate.User, error) {
-	email := passgate.NormalizeEmail(rawEmail)
-	if email == "" {
-		return nil, passgate.ErrNotFound
-	}
-	return scanUser(s.queryRow(ctx,
-		`SELECT `+userSelectCols+userFrom+` WHERE u.email = ?`, email))
-}
-
-func (s *Store) UserByUsername(ctx context.Context, rawUsername string) (*passgate.User, error) {
-	username := passgate.NormalizeUsername(rawUsername)
-	if username == "" {
-		return nil, passgate.ErrNotFound
-	}
-	return scanUser(s.queryRow(ctx,
-		`SELECT `+userSelectCols+userFrom+` WHERE u.username = ?`, username))
-}
-
-func (s *Store) UserByWebAuthnID(ctx context.Context, webAuthnID []byte) (*passgate.User, error) {
-	return scanUser(s.queryRow(ctx,
-		`SELECT `+userSelectCols+userFrom+` WHERE u.webauthn_id = ?`, webAuthnID))
-}
-
-func (s *Store) UserPasswordHash(ctx context.Context, userID int64) (string, error) {
+func (s *Store) PasswordHash(ctx context.Context, userID int64) (string, error) {
 	var hash string
-	err := s.queryRow(ctx, `SELECT password_hash FROM PFX_users WHERE id = ?`, userID).Scan(&hash)
-	if err != nil {
-		return "", mapNotFound(err)
+	err := s.queryRow(ctx, `SELECT hash FROM PFX_passwords WHERE user_id = ?`, userID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
 	}
-	return hash, nil
+	return hash, err
 }
 
-func (s *Store) SetUserPassword(ctx context.Context, userID int64, passwordHash string) error {
-	res, err := s.exec(ctx, `UPDATE PFX_users SET password_hash = ? WHERE id = ?`, passwordHash, userID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return passgate.ErrNotFound
-	}
-	return nil
-}
-
-func (s *Store) MarkEmailVerified(ctx context.Context, userID int64, now time.Time) (*passgate.User, error) {
-	res, err := s.exec(ctx,
-		`UPDATE PFX_users SET email_verified_at = CASE WHEN email_verified_at = 0 THEN ? ELSE email_verified_at END WHERE id = ?`,
-		now.Unix(), userID)
-	if err != nil {
-		return nil, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, passgate.ErrNotFound
-	}
-	return s.UserByID(ctx, userID)
-}
-
-func (s *Store) SetUserEmail(ctx context.Context, userID int64, rawEmail string, verifiedAt int64) (*passgate.User, error) {
-	email := passgate.NormalizeEmail(rawEmail)
-	if email == "" {
-		return nil, passgate.ErrInvalidInput
-	}
-	res, err := s.exec(ctx, `UPDATE PFX_users SET email = ?, email_verified_at = ? WHERE id = ?`, email, verifiedAt, userID)
-	if isUniqueViolation(err) {
-		return nil, passgate.ErrConflict
-	}
-	if err != nil {
-		return nil, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, passgate.ErrNotFound
-	}
-	return s.UserByID(ctx, userID)
-}
-
-func (s *Store) SetUserDisabled(ctx context.Context, userID int64, disabled bool) error {
-	res, err := s.exec(ctx, `UPDATE PFX_users SET disabled = ? WHERE id = ?`, disabled, userID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return passgate.ErrNotFound
-	}
-	return nil
-}
-
-func (s *Store) DeleteUser(ctx context.Context, userID int64) error {
-	res, err := s.exec(ctx, `DELETE FROM PFX_users WHERE id = ?`, userID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return passgate.ErrNotFound
-	}
-	return nil
-}
-
-func (s *Store) RecordLogin(ctx context.Context, userID int64, now time.Time) error {
-	_, err := s.exec(ctx, `UPDATE PFX_users SET last_login_at = ? WHERE id = ?`, now.Truncate(time.Second).Unix(), userID)
+func (s *Store) SetPasswordHash(ctx context.Context, userID int64, passwordHash string) error {
+	_, err := s.exec(ctx, `INSERT INTO PFX_passwords (user_id, hash) VALUES (?, ?)
+		ON CONFLICT (user_id) DO UPDATE SET hash = excluded.hash`, userID, passwordHash)
 	return err
+}
+
+func (s *Store) WebAuthnHandle(ctx context.Context, userID int64) ([]byte, error) {
+	var h []byte
+	err := s.queryRow(ctx, `SELECT handle FROM PFX_webauthn_handles WHERE user_id = ?`, userID).Scan(&h)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return h, err
+}
+
+func (s *Store) SetWebAuthnHandle(ctx context.Context, userID int64, handle []byte) error {
+	_, err := s.exec(ctx, `INSERT INTO PFX_webauthn_handles (user_id, handle) VALUES (?, ?)
+		ON CONFLICT (user_id) DO NOTHING`, userID, handle)
+	if isUniqueViolation(err) {
+		return passgate.ErrConflict
+	}
+	return err
+}
+
+func (s *Store) UserIDByWebAuthnHandle(ctx context.Context, handle []byte) (int64, error) {
+	var id int64
+	err := s.queryRow(ctx, `SELECT user_id FROM PFX_webauthn_handles WHERE handle = ?`, handle).Scan(&id)
+	return id, mapNotFound(err)
 }
 
 func (s *Store) SetTOTPPending(ctx context.Context, userID int64, secretEnc []byte) error {
@@ -777,8 +671,10 @@ func (s *Store) DeleteUserCredentials(ctx context.Context, userID int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM PFX_user_totp WHERE user_id = ?`, userID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM PFX_passkeys WHERE user_id = ?`, userID); err != nil {
-		return err
+	for _, table := range []string{"PFX_passkeys", "PFX_passwords", "PFX_webauthn_handles"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id = ?`, userID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1106,4 +1002,7 @@ func (s *Store) SetSessionClient(ctx context.Context, sessionID, clientIP, userA
 	return err
 }
 
-var _ passgate.Store = (*Store)(nil)
+var (
+	_ passgate.CredentialStore = (*Store)(nil)
+	_ passgate.SessionStore    = (*Store)(nil)
+)

@@ -91,7 +91,7 @@ async fn password_signup_email_verification_and_username_login() {
     assert_eq!(started.user.email, "alice@example.com");
     assert_eq!(started.user.username.as_deref(), Some("alice_01"));
     assert!(started.user.email_verified());
-    assert!(started.user.has_password);
+    assert!(auth.credentials_of(&started.user).await.unwrap().password);
 
     // Login with email OR username both succeed.
     assert!(matches!(
@@ -330,7 +330,12 @@ async fn standalone_totp_without_user_plus_email_2fa_and_collision_rejection() {
 
     // Provision a user and enroll TOTP.
     let user = store
-        .ensure_user("dave@example.com", clock.now_unix())
+        .create_user(
+            Some("dave@example.com"),
+            None,
+            clock.now_unix(),
+            clock.now_unix(),
+        )
         .await
         .unwrap();
     let sess = auth.start_session(&user, None).await.unwrap();
@@ -375,7 +380,12 @@ async fn standalone_totp_without_user_plus_email_2fa_and_collision_rejection() {
     // Collision test: if a second user has the exact same TOTP secret, standalone
     // TOTP login must reject safely instead of logging into the wrong account.
     let user2 = store
-        .ensure_user("eve@example.com", clock.now_unix())
+        .create_user(
+            Some("eve@example.com"),
+            None,
+            clock.now_unix(),
+            clock.now_unix(),
+        )
         .await
         .unwrap();
     let rec1 = store.totp_by_user(user.id).await.unwrap().unwrap();
@@ -415,12 +425,12 @@ async fn axum_sqlite_password_and_totp_2fa_http_flow() {
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use http_body_util::BodyExt;
-    use passgate::{STEP_UP_HEADER, SqliteStore};
+    use passgate::STEP_UP_HEADER;
     use std::collections::HashMap;
     use tower::ServiceExt;
 
     let clock = Arc::new(MockClock::from_unix(1_700_000_500));
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(sqlite_with_users());
     let mailer = Arc::new(MemoryMailer::default());
 
     let mut cfg = base_config("https://app.example.com");
@@ -645,4 +655,13 @@ async fn axum_sqlite_password_and_totp_2fa_http_flow() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+/// passgate's SQLite store for credentials and sessions, with an in-memory directory of users
+/// standing in for the application's.
+#[cfg(all(feature = "axum", feature = "sqlite"))]
+fn sqlite_with_users()
+-> passgate::Stores<passgate::MemoryStore, passgate::SqliteStore, passgate::SqliteStore> {
+    let sqlite = passgate::SqliteStore::open_in_memory().unwrap();
+    passgate::Stores::new(passgate::MemoryStore::new(), sqlite.clone(), sqlite)
 }

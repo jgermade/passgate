@@ -323,7 +323,12 @@ async fn dbsc_es256_and_rs256_lifecycle_and_stolen_cookie_revocation() {
         .with_clock(clock.clone());
 
         let user = store
-            .ensure_user("alice@example.com", clock.now_unix())
+            .create_user(
+                Some("alice@example.com"),
+                None,
+                clock.now_unix(),
+                clock.now_unix(),
+            )
             .await
             .unwrap();
         let started = auth.start_session(&user, None).await.unwrap();
@@ -462,7 +467,12 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
         .unwrap()
         .with_clock(clock.clone());
     let user = store
-        .ensure_user("alice@example.com", clock.now_unix())
+        .create_user(
+            Some("alice@example.com"),
+            None,
+            clock.now_unix(),
+            clock.now_unix(),
+        )
         .await
         .unwrap();
 
@@ -608,7 +618,12 @@ async fn passkey_registration_login_step_up_and_rotation() {
         .with_clock(clock.clone());
 
     let user = store
-        .ensure_user("alice@example.com", clock.now_unix())
+        .create_user(
+            Some("alice@example.com"),
+            None,
+            clock.now_unix(),
+            clock.now_unix(),
+        )
         .await
         .unwrap();
     let started = auth.start_session(&user, None).await.unwrap();
@@ -708,13 +723,7 @@ async fn stores_join_users_with_sessions_kept_elsewhere() {
     let clock = Arc::new(MockClock::from_unix(1_700_000_000));
     let users = MemoryStore::new();
     let user = users
-        .create_user(
-            Some("zoe@example.com"),
-            None,
-            None,
-            1_700_000_000,
-            1_700_000_000,
-        )
+        .create_user(Some("zoe@example.com"), None, 1_700_000_000, 1_700_000_000)
         .await
         .unwrap();
     let store = Arc::new(Stores::new(users, MemoryStore::new(), MemoryStore::new()));
@@ -729,14 +738,16 @@ async fn stores_join_users_with_sessions_kept_elsewhere() {
         .await
         .unwrap();
     assert_eq!(signed_in.id, user.id);
-    assert!(store.users.user_by_id(user.id).await.unwrap().last_login_at > 0);
 
-    auth.set_user_disabled(user.id, true).await.unwrap();
+    // The application disables its user: refused from the next request.
+    store.users.set_user_disabled(user.id, true).unwrap();
     assert!(
         auth.authenticate_cookie(&started.cookie_token)
             .await
             .is_err()
     );
+    // It deletes them: passgate forgets their sessions and credentials.
+    auth.forget_user(user.id).await.unwrap();
     assert_eq!(
         store.sessions.delete_user_sessions(user.id).await.unwrap(),
         0
@@ -810,12 +821,10 @@ async fn only_accounts_the_application_created_sign_in() {
     ));
 
     // An account the application created signs in.
-    let user = auth
-        .create_user(Some(" Invited@Example.com "), None, true)
+    let user = store
+        .create_user(Some("invited@example.com"), None, 0, 0)
         .await
         .unwrap();
-    assert_eq!(user.email, "invited@example.com");
-    assert!(user.email_verified());
     let (_, flow) = auth
         .start_email_login("invited@example.com", "1.1.1.1", None)
         .await
@@ -823,24 +832,8 @@ async fn only_accounts_the_application_created_sign_in() {
     let code = mailer.last().expect("code sent").code;
     let started = auth.finish_email_login(&flow, &code, None).await.unwrap();
     assert_eq!(started.user.id, user.id);
-
-    // A username-only account, and the checks.
-    let owner = auth.create_user(None, Some("Owner"), false).await.unwrap();
-    assert_eq!(owner.username.as_deref(), Some("owner"));
-    assert!(owner.email.is_empty());
-    assert!(matches!(
-        auth.create_user(None, None, false).await,
-        Err(AuthError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        auth.create_user(Some("nope"), None, false).await,
-        Err(AuthError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        auth.create_user(Some("invited@example.com"), None, false)
-            .await,
-        Err(AuthError::Conflict)
-    ));
+    // The code proved the address.
+    assert!(started.user.email_verified());
 }
 
 #[tokio::test]
@@ -853,12 +846,12 @@ async fn email_changes_only_once_the_new_address_confirms() {
         mailer.clone(),
     )
     .unwrap();
-    let user = auth
-        .create_user(Some("old@example.com"), None, true)
+    let user = store
+        .create_user(Some("old@example.com"), None, 1, 1)
         .await
         .unwrap();
-    let taken = auth
-        .create_user(Some("taken@example.com"), None, true)
+    let taken = store
+        .create_user(Some("taken@example.com"), None, 1, 1)
         .await
         .unwrap();
     let started = auth.start_session(&user, None).await.unwrap();

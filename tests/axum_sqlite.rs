@@ -22,8 +22,7 @@ use tower::ServiceExt;
 
 use passgate::axum::{Authenticated, require_step_up, require_user};
 use passgate::{
-    AuthConfig, Clock, MemoryMailer, MockClock, PassGate, STEP_UP_HEADER, SessionStore,
-    SqliteStore, UserStore,
+    AuthConfig, Clock, MemoryMailer, MockClock, PassGate, STEP_UP_HEADER, SessionStore, UserStore,
 };
 
 const ORIGIN_URL: &str = "https://app.example.com";
@@ -219,7 +218,7 @@ async fn custom_sensitive_action(
 #[tokio::test]
 async fn full_axum_sqlite_flow_dbsc_and_step_up() {
     let clock = Arc::new(MockClock::now());
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(sqlite_with_users());
     let mailer = Arc::new(MemoryMailer::new());
     let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x77; 32]).unwrap();
     let auth = Arc::new(
@@ -598,7 +597,7 @@ async fn full_axum_sqlite_flow_dbsc_and_step_up() {
 #[tokio::test]
 async fn bearer_sessions_for_native_clients() {
     let clock = Arc::new(MockClock::now());
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(sqlite_with_users());
     let mailer = Arc::new(MemoryMailer::new());
     let mut cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x55; 32]).unwrap();
     cfg.bearer_sessions = true;
@@ -714,7 +713,7 @@ async fn bearer_sessions_for_native_clients() {
 // Without `bearer_sessions` the header is ignored: no Origin, no login.
 #[tokio::test]
 async fn bearer_transport_off_by_default() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(sqlite_with_users());
     let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x56; 32]).unwrap();
     let auth = Arc::new(PassGate::new(cfg, store, Arc::new(MemoryMailer::new())).unwrap());
     let resp = passgate::axum::router(auth)
@@ -741,7 +740,7 @@ async fn handlers_on_routes_of_your_own() {
         handle_account, handle_code_login, handle_email_login, require_same_origin,
     };
 
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(sqlite_with_users());
     let mailer = Arc::new(MemoryMailer::new());
     let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x77; 32]).unwrap();
     let auth = Arc::new(PassGate::new(cfg, store, mailer.clone()).unwrap());
@@ -845,7 +844,7 @@ async fn handlers_on_routes_of_your_own() {
 /// out, and cannot touch another user's session.
 #[tokio::test]
 async fn sessions_listed_and_revoked() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(sqlite_with_users());
     let mailer = Arc::new(MemoryMailer::new());
     let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x77; 32]).unwrap();
     let auth = Arc::new(PassGate::new(cfg, store, mailer.clone()).unwrap());
@@ -990,7 +989,7 @@ async fn sessions_listed_and_revoked() {
 
 #[tokio::test]
 async fn email_change_over_http() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(sqlite_with_users());
     let mailer = Arc::new(MemoryMailer::new());
     let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x78; 32]).unwrap();
     let auth = Arc::new(PassGate::new(cfg, store.clone(), mailer.clone()).unwrap());
@@ -1085,4 +1084,12 @@ async fn email_change_over_http() {
     assert_ne!(body["csrf"].as_str().unwrap(), csrf);
     assert!(jar.get("__Host-passgate-newemail").is_none());
     assert!(store.user_by_email("ana@example.com").await.is_err());
+}
+
+/// passgate's SQLite store for credentials and sessions, with an in-memory directory of users
+/// standing in for the application's.
+fn sqlite_with_users()
+-> passgate::Stores<passgate::MemoryStore, passgate::SqliteStore, passgate::SqliteStore> {
+    let sqlite = passgate::SqliteStore::open_in_memory().unwrap();
+    passgate::Stores::new(passgate::MemoryStore::new(), sqlite.clone(), sqlite)
 }

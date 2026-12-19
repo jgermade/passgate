@@ -763,8 +763,14 @@ func (s *Service) handleAccount(w http.ResponseWriter, r *http.Request) {
 	if stepUpMethods == nil {
 		stepUpMethods = []Factor{}
 	}
+	creds, err := s.CredentialsOf(r.Context(), a.User)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":            a.User,
+		"credentials":     creds,
 		"csrf":            a.Session.CSRFToken,
 		"device_bound":    a.Session.DeviceBound(),
 		"passkeys":        passkeys,

@@ -1241,11 +1241,16 @@ pub async fn handle_account<S: AuthStore, M: Mailer>(
         Ok(m) => m,
         Err(err) => return map_error(err),
     };
+    let credentials = match auth.credentials_of(&authed.user).await {
+        Ok(c) => c,
+        Err(err) => return map_error(err),
+    };
     let passkeys: Vec<PasskeyView> = list.into_iter().map(PasskeyView::from).collect();
     json_response(
         StatusCode::OK,
         &serde_json::json!({
             "user": authed.user,
+            "credentials": credentials,
             "csrf": authed.session.csrf_token,
             "device_bound": authed.session.is_device_bound(),
             "passkeys": passkeys,

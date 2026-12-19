@@ -11,7 +11,7 @@ categories = ["authentication", "web-programming"]
 exclude = ["go/", "go.mod", "go.sum"]
 
 [features]
-default = ["axum", "sqlite"]
+default = ["axum"]
 axum = ["dep:axum", "dep:cookie", "dep:http", "dep:tower"]
 sqlite = ["dep:rusqlite"]
 

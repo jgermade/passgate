@@ -10,11 +10,12 @@ use crate::crypto::{hash_token, random_token};
 use crate::error::{AuthError, Result};
 use crate::store::{
     CredentialStore, DBSC_ROTATION_GRACE_SECS, PasskeyRecord, Session, SessionStore, TotpRecord,
-    User, UserStore, normalize_email, normalize_username,
 };
 
-/// SQLite-backed [`AuthStore`] with versioned migrations, in a database of its own or in the
-/// application's.
+/// passgate's credentials and sessions in SQLite ([`CredentialStore`] and [`SessionStore`]),
+/// with versioned migrations, in a database of its own or in the application's. Users are the
+/// application's: join them with [`crate::Stores`], e.g.
+/// `Stores::new(my_users, sqlite.clone(), sqlite)` (a clone shares the connection).
 ///
 /// - [`SqliteStore::open`] / [`SqliteStore::open_in_memory`]: a database of its own (WAL mode,
 ///   foreign keys on).
@@ -23,11 +24,13 @@ use crate::store::{
 ///   (`""` or e.g. `"auth_"`). No connection setting is changed but for the migrations' time.
 ///
 /// Migrations are recorded in `{prefix}migrations` (a database from before, versioned with
-/// `PRAGMA user_version`, is taken up where it was). Sessions and credentials keep no foreign
-/// key to `{prefix}users`, so they can serve users kept elsewhere ([`crate::Stores`]).
+/// `PRAGMA user_version`, is taken up where it was). A `{prefix}users` table from passgate 0.2
+/// is left in place for the application to take its people from (dropped if empty); its
+/// password hashes and WebAuthn handles move to passgate's own tables.
 ///
 /// DBSC public keys live directly on the `sessions` table, so revoking or purging a session
 /// removes the bound key.
+#[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     prefix: String,
@@ -161,7 +164,25 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE PFX_sessions ADD COLUMN user_agent TEXT;
     UPDATE PFX_sessions SET last_used_at = created_at;
     "#,
+    // Users belong to the application: passgate keeps password hashes and WebAuthn user handles
+    // by user id. A `users` table from before is left to the application (dropped if empty).
+    r#"
+    CREATE TABLE PFX_passwords (
+        user_id INTEGER PRIMARY KEY,
+        hash    TEXT NOT NULL
+    );
+    INSERT INTO PFX_passwords (user_id, hash)
+        SELECT id, password_hash FROM PFX_users WHERE password_hash != '';
+    CREATE TABLE PFX_webauthn_handles (
+        user_id INTEGER PRIMARY KEY,
+        handle  BLOB NOT NULL UNIQUE
+    );
+    INSERT INTO PFX_webauthn_handles (user_id, handle) SELECT id, webauthn_id FROM PFX_users;
+    "#,
 ];
+
+/// The migration that moved users out: once it has run, an empty `users` table is dropped.
+const USERS_MOVED_OUT: usize = 7;
 
 fn map_err(err: rusqlite::Error) -> AuthError {
     if let rusqlite::Error::SqliteFailure(ref f, _) = err
@@ -305,46 +326,19 @@ fn migrate(conn: &mut Connection, prefix: &str) -> Result<()> {
     })();
     conn.execute_batch(&format!("PRAGMA foreign_keys = {foreign_keys};"))
         .map_err(map_err)?;
-    run
-}
-
-const USER_SELECT_COLS: &str = "
-    u.id, u.email, u.username, u.webauthn_id, u.disabled, u.created_at, u.last_login_at,
-    u.email_verified_at, (u.password_hash != ''), COALESCE(t.confirmed_at > 0, 0) ";
-
-const USER_FROM: &str = "
-    FROM PFX_users u
-    LEFT JOIN PFX_user_totp t ON t.user_id = u.id ";
-
-fn scan_user(row: &Row<'_>, offset: usize) -> rusqlite::Result<User> {
-    let raw_uuid: Vec<u8> = row.get(offset + 3)?;
-    let webauthn_id = Uuid::from_slice(&raw_uuid).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(
-            offset + 3,
-            rusqlite::types::Type::Blob,
-            Box::new(e),
-        )
-    })?;
-    let username_raw: String = row.get(offset + 2)?;
-    let disabled_int: i64 = row.get(offset + 4)?;
-    let has_pw_int: i64 = row.get(offset + 8)?;
-    let totp_int: i64 = row.get(offset + 9)?;
-    Ok(User {
-        id: row.get(offset)?,
-        email: row.get(offset + 1)?,
-        username: if username_raw.is_empty() {
-            None
-        } else {
-            Some(username_raw)
-        },
-        webauthn_id,
-        disabled: disabled_int != 0,
-        created_at: row.get(offset + 5)?,
-        last_login_at: row.get(offset + 6)?,
-        email_verified_at: row.get(offset + 7)?,
-        has_password: has_pw_int != 0,
-        totp_enabled: totp_int != 0,
-    })
+    run?;
+    if done < USERS_MOVED_OUT {
+        let empty: bool = conn
+            .query_row(&q("SELECT NOT EXISTS (SELECT 1 FROM PFX_users)"), [], |r| {
+                r.get(0)
+            })
+            .map_err(map_err)?;
+        if empty {
+            conn.execute_batch(&q("DROP TABLE PFX_users;"))
+                .map_err(map_err)?;
+        }
+    }
+    Ok(())
 }
 
 fn scan_totp(row: &Row<'_>, offset: usize) -> rusqlite::Result<TotpRecord> {
@@ -386,253 +380,71 @@ fn scan_session(row: &Row<'_>) -> rusqlite::Result<Session> {
     })
 }
 
-fn query_user_by_id(conn: &Connection, prefix: &str, id: i64) -> Result<User> {
-    let sql =
-        format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.id = ?1").replace("PFX_", prefix);
-    conn.query_row(&sql, params![id], |r| scan_user(r, 0))
-        .optional()
-        .map_err(map_err)?
-        .ok_or(AuthError::NotFound)
-}
-
 #[async_trait]
-impl UserStore for SqliteStore {
-    async fn ensure_user(&self, email: &str, now_unix: i64) -> Result<User> {
-        let email = normalize_email(email);
+impl CredentialStore for SqliteStore {
+    async fn password_hash(&self, user_id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let sel = self.q(&format!(
-            "SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.email = ?1"
-        ));
-        if let Some(mut u) = conn
-            .query_row(&sel, params![email], |r| scan_user(r, 0))
-            .optional()
-            .map_err(map_err)?
-        {
-            if u.email_verified_at == 0 {
-                conn.execute(
-                    &self.q("UPDATE PFX_users SET email_verified_at = ?1 WHERE id = ?2"),
-                    params![now_unix, u.id],
-                )
-                .map_err(map_err)?;
-                u.email_verified_at = now_unix;
-            }
-            return Ok(u);
-        }
-        let webauthn_id = Uuid::new_v4();
-        let res = conn.execute(
-            &self.q(
-                "INSERT INTO PFX_users (email, webauthn_id, created_at, email_verified_at)
-             VALUES (?1, ?2, ?3, ?3)",
-            ),
-            params![email, webauthn_id.as_bytes().as_slice(), now_unix],
-        );
-        match res {
-            Ok(_) => {
-                let id = conn.last_insert_rowid();
-                query_user_by_id(&conn, &self.prefix, id)
-            }
-            Err(err) => match map_err(err) {
-                AuthError::Conflict => conn
-                    .query_row(&sel, params![email], |r| scan_user(r, 0))
-                    .map_err(map_err),
-                other => Err(other),
-            },
-        }
+        conn.query_row(
+            &self.q("SELECT hash FROM PFX_passwords WHERE user_id = ?1"),
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_err)
     }
 
-    async fn create_user(
-        &self,
-        email: Option<&str>,
-        username: Option<&str>,
-        password_hash: Option<&str>,
-        email_verified_at: i64,
-        now_unix: i64,
-    ) -> Result<User> {
-        let email_norm = email.map(normalize_email).unwrap_or_default();
-        let username_norm = username.map(normalize_username).unwrap_or_default();
-        if email_norm.is_empty() && username_norm.is_empty() {
-            return Err(AuthError::InvalidInput(
-                "email or username is required".into(),
-            ));
-        }
-        let pw_hash = password_hash.unwrap_or_default();
-        let webauthn_id = Uuid::new_v4();
+    async fn set_password_hash(&self, user_id: i64, password_hash: &str) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
-            &self.q("INSERT INTO PFX_users (email, username, webauthn_id, created_at, email_verified_at, password_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
-            params![
-                email_norm,
-                username_norm,
-                webauthn_id.as_bytes().as_slice(),
-                now_unix,
-                email_verified_at,
-                pw_hash
-            ],
+            &self.q("INSERT INTO PFX_passwords (user_id, hash) VALUES (?1, ?2)
+                     ON CONFLICT (user_id) DO UPDATE SET hash = excluded.hash"),
+            params![user_id, password_hash],
         )
         .map_err(map_err)?;
-        let id = conn.last_insert_rowid();
-        query_user_by_id(&conn, &self.prefix, id)
+        Ok(())
     }
 
-    async fn user_by_id(&self, id: i64) -> Result<User> {
+    async fn webauthn_handle(&self, user_id: i64) -> Result<Option<Uuid>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        query_user_by_id(&conn, &self.prefix, id)
-    }
-
-    async fn user_by_email(&self, email: &str) -> Result<User> {
-        let email = normalize_email(email);
-        if email.is_empty() {
-            return Err(AuthError::NotFound);
-        }
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let sql = self.q(&format!(
-            "SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.email = ?1"
-        ));
-        conn.query_row(&sql, params![email], |r| scan_user(r, 0))
-            .optional()
-            .map_err(map_err)?
-            .ok_or(AuthError::NotFound)
-    }
-
-    async fn user_by_username(&self, username: &str) -> Result<User> {
-        let username = normalize_username(username);
-        if username.is_empty() {
-            return Err(AuthError::NotFound);
-        }
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let sql = self.q(&format!(
-            "SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.username = ?1"
-        ));
-        conn.query_row(&sql, params![username], |r| scan_user(r, 0))
-            .optional()
-            .map_err(map_err)?
-            .ok_or(AuthError::NotFound)
-    }
-
-    async fn user_by_webauthn_id(&self, webauthn_id: Uuid) -> Result<User> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let sql = self.q(&format!(
-            "SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.webauthn_id = ?1"
-        ));
-        conn.query_row(&sql, params![webauthn_id.as_bytes().as_slice()], |r| {
-            scan_user(r, 0)
-        })
-        .optional()
-        .map_err(map_err)?
-        .ok_or(AuthError::NotFound)
-    }
-
-    async fn user_password_hash(&self, user_id: i64) -> Result<Option<String>> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let raw: String = conn
+        let raw: Option<Vec<u8>> = conn
             .query_row(
-                &self.q("SELECT password_hash FROM PFX_users WHERE id = ?1"),
+                &self.q("SELECT handle FROM PFX_webauthn_handles WHERE user_id = ?1"),
                 params![user_id],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(map_err)?
-            .ok_or(AuthError::NotFound)?;
-        Ok(if raw.is_empty() { None } else { Some(raw) })
+            .map_err(map_err)?;
+        raw.map(|b| {
+            Uuid::from_slice(&b).map_err(|e| AuthError::Store(format!("webauthn handle: {e}")))
+        })
+        .transpose()
     }
 
-    async fn set_user_password(&self, user_id: i64, password_hash: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let n = conn
-            .execute(
-                &self.q("UPDATE PFX_users SET password_hash = ?1 WHERE id = ?2"),
-                params![password_hash, user_id],
-            )
-            .map_err(map_err)?;
-        if n == 0 {
-            return Err(AuthError::NotFound);
-        }
-        Ok(())
-    }
-
-    async fn mark_email_verified(&self, user_id: i64, now_unix: i64) -> Result<User> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let n = conn
-            .execute(
-                &self.q("UPDATE PFX_users SET email_verified_at = CASE WHEN email_verified_at = 0 THEN ?1 ELSE email_verified_at END WHERE id = ?2"),
-                params![now_unix, user_id],
-            )
-            .map_err(map_err)?;
-        if n == 0 {
-            return Err(AuthError::NotFound);
-        }
-        query_user_by_id(&conn, &self.prefix, user_id)
-    }
-
-    async fn set_user_email(&self, user_id: i64, email: &str, verified_at: i64) -> Result<User> {
-        let email = normalize_email(email);
-        if email.is_empty() {
-            return Err(AuthError::InvalidInput("email is required".into()));
-        }
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let n = conn
-            .execute(
-                &self.q("UPDATE PFX_users SET email = ?1, email_verified_at = ?2 WHERE id = ?3"),
-                params![email, verified_at, user_id],
-            )
-            .map_err(map_err)?;
-        if n == 0 {
-            return Err(AuthError::NotFound);
-        }
-        query_user_by_id(&conn, &self.prefix, user_id)
-    }
-
-    async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
-        let mut conn = self.conn.lock().expect("sqlite lock poisoned");
-        let tx = conn.transaction().map_err(map_err)?;
-        let n = tx
-            .execute(
-                &self.q("UPDATE PFX_users SET disabled = ?1 WHERE id = ?2"),
-                params![i64::from(disabled), user_id],
-            )
-            .map_err(map_err)?;
-        if n == 0 {
-            return Err(AuthError::NotFound);
-        }
-        if disabled {
-            tx.execute(
-                &self.q("DELETE FROM PFX_sessions WHERE user_id = ?1"),
-                params![user_id],
-            )
-            .map_err(map_err)?;
-        }
-        tx.commit().map_err(map_err)?;
-        Ok(())
-    }
-
-    async fn delete_user(&self, user_id: i64) -> Result<()> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let n = conn
-            .execute(
-                &self.q("DELETE FROM PFX_users WHERE id = ?1"),
-                params![user_id],
-            )
-            .map_err(map_err)?;
-        if n == 0 {
-            return Err(AuthError::NotFound);
-        }
-        Ok(())
-    }
-
-    async fn record_login(&self, user_id: i64, now_unix: i64) -> Result<()> {
+    async fn set_webauthn_handle(&self, user_id: i64, handle: Uuid) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
-            &self.q("UPDATE PFX_users SET last_login_at = ?1 WHERE id = ?2"),
-            params![now_unix, user_id],
+            &self.q(
+                "INSERT INTO PFX_webauthn_handles (user_id, handle) VALUES (?1, ?2)
+                     ON CONFLICT (user_id) DO NOTHING",
+            ),
+            params![user_id, handle.as_bytes().as_slice()],
         )
         .map_err(map_err)?;
         Ok(())
     }
-}
 
-#[async_trait]
-impl CredentialStore for SqliteStore {
+    async fn user_id_by_webauthn_handle(&self, handle: Uuid) -> Result<i64> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.query_row(
+            &self.q("SELECT user_id FROM PFX_webauthn_handles WHERE handle = ?1"),
+            params![handle.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_err)?
+        .ok_or(AuthError::NotFound)
+    }
+
     async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
@@ -857,11 +669,13 @@ impl CredentialStore for SqliteStore {
             params![user_id],
         )
         .map_err(map_err)?;
-        tx.execute(
-            &self.q("DELETE FROM PFX_passkeys WHERE user_id = ?1"),
-            params![user_id],
-        )
-        .map_err(map_err)?;
+        for table in ["PFX_passkeys", "PFX_passwords", "PFX_webauthn_handles"] {
+            tx.execute(
+                &self.q(&format!("DELETE FROM {table} WHERE user_id = ?1")),
+                params![user_id],
+            )
+            .map_err(map_err)?;
+        }
         tx.commit().map_err(map_err)
     }
 }

@@ -32,29 +32,19 @@ async fn prefixed_tables_beside_the_application_s() {
     let store = SqliteStore::shared(conn.clone(), "auth_").unwrap();
     assert_eq!(store.table_prefix(), "auth_");
 
-    let user = store.ensure_user("ana@example.com", 1).await.unwrap();
+    // Credentials by the application's user ids: a password, a WebAuthn handle.
+    store.set_password_hash(1, "$argon2id$demo").await.unwrap();
     assert_eq!(
-        store.user_by_email("ana@example.com").await.unwrap().id,
-        user.id
+        store.password_hash(1).await.unwrap().as_deref(),
+        Some("$argon2id$demo")
     );
-    // The address moves, and another account's address is refused.
-    let moved = store
-        .set_user_email(user.id, "Ana@New.example", 5)
-        .await
-        .unwrap();
-    assert_eq!(
-        (moved.email.as_str(), moved.email_verified_at),
-        ("ana@new.example", 5)
-    );
-    let other = store.ensure_user("bo@example.com", 1).await.unwrap();
+    let handle = uuid::Uuid::new_v4();
+    store.set_webauthn_handle(1, handle).await.unwrap();
+    assert_eq!(store.user_id_by_webauthn_handle(handle).await.unwrap(), 1);
     assert!(matches!(
-        store.set_user_email(other.id, "ana@new.example", 6).await,
+        store.set_webauthn_handle(2, handle).await,
         Err(passgate::AuthError::Conflict)
     ));
-    store
-        .set_user_email(user.id, "ana@example.com", 1)
-        .await
-        .unwrap();
 
     {
         let guard = conn.lock().unwrap();
@@ -62,14 +52,16 @@ async fn prefixed_tables_beside_the_application_s() {
         for name in [
             "auth_migrations",
             "auth_passkeys",
+            "auth_passwords",
             "auth_sessions",
             "auth_user_totp",
-            "auth_users",
+            "auth_webauthn_handles",
             "songs",
         ] {
             assert!(names.contains(&name.to_string()), "{name} in {names:?}");
         }
-        assert!(!names.contains(&"users".to_string()));
+        // No users of passgate's own.
+        assert!(!names.iter().any(|n| n.ends_with("users")), "{names:?}");
         // The application's own setting is left as it was.
         let version: i64 = guard
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -78,7 +70,7 @@ async fn prefixed_tables_beside_the_application_s() {
         let applied: i64 = guard
             .query_row("SELECT COUNT(*) FROM auth_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(applied, 6);
+        assert_eq!(applied, 7);
         guard
             .execute("INSERT INTO songs (title) VALUES ('Fiction')", [])
             .unwrap();
@@ -86,14 +78,11 @@ async fn prefixed_tables_beside_the_application_s() {
 
     // Opened again on the same database: nothing to run, the data kept.
     let again = SqliteStore::shared(conn.clone(), "auth_").unwrap();
-    assert_eq!(
-        again.user_by_email("ana@example.com").await.unwrap().id,
-        user.id
-    );
+    assert!(again.password_hash(1).await.unwrap().is_some());
 
     // Another prefix in the same database stays apart.
     let other = SqliteStore::shared(conn, "other_").unwrap();
-    assert!(other.user_by_email("ana@example.com").await.is_err());
+    assert!(other.password_hash(1).await.unwrap().is_none());
 
     assert!(
         SqliteStore::from_connection(Connection::open_in_memory().unwrap(), "bad-prefix").is_err()
@@ -101,27 +90,51 @@ async fn prefixed_tables_beside_the_application_s() {
 }
 
 #[tokio::test]
-async fn a_database_versioned_with_user_version_is_taken_up() {
+async fn a_passgate_0_2_database_moves_its_users_credentials_over() {
     let dir = std::env::temp_dir().join(format!("passgate-legacy-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&dir);
-    {
-        let store = SqliteStore::open(&dir).unwrap();
-        store.ensure_user("old@example.com", 1).await.unwrap();
-    }
-    // As a database from before the migrations table: four migrations, counted by user_version.
+    drop(SqliteStore::open(&dir).unwrap());
+    // As a database from passgate 0.2, before the migrations table: six migrations counted by
+    // user_version, and its own users with a password hash and a WebAuthn id.
+    let handle = uuid::Uuid::new_v4();
     {
         let conn = Connection::open(&dir).unwrap();
-        conn.execute_batch("DROP TABLE migrations; PRAGMA user_version = 4;")
-            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE migrations; DROP TABLE passwords; DROP TABLE webauthn_handles;
+             CREATE TABLE users (
+                 id INTEGER PRIMARY KEY, email TEXT NOT NULL DEFAULT '',
+                 username TEXT NOT NULL DEFAULT '', webauthn_id BLOB NOT NULL UNIQUE,
+                 disabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+                 last_login_at INTEGER NOT NULL DEFAULT 0,
+                 email_verified_at INTEGER NOT NULL DEFAULT 0,
+                 password_hash TEXT NOT NULL DEFAULT '');
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO users (id, email, webauthn_id, created_at, password_hash)
+             VALUES (5, 'old@example.com', ?1, 1, '$argon2id$old')",
+            [handle.as_bytes().as_slice()],
+        )
+        .unwrap();
     }
     let store = SqliteStore::open(&dir).unwrap();
-    assert!(store.user_by_email("old@example.com").await.is_ok());
+    assert_eq!(
+        store.password_hash(5).await.unwrap().as_deref(),
+        Some("$argon2id$old")
+    );
+    assert_eq!(store.user_id_by_webauthn_handle(handle).await.unwrap(), 5);
     let conn = store.connection();
     let guard = conn.lock().unwrap();
     let applied: i64 = guard
         .query_row("SELECT COUNT(*) FROM migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(applied, 6);
+    assert_eq!(applied, 7);
+    // The users are left for the application to take.
+    let kept: i64 = guard
+        .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1);
     drop(guard);
     let _ = std::fs::remove_file(&dir);
 }
@@ -130,13 +143,11 @@ async fn a_database_versioned_with_user_version_is_taken_up() {
 async fn sessions_and_credentials_for_users_kept_elsewhere() {
     let users = MemoryStore::new();
     let user = users
-        .ensure_user("zoe@example.com", 1_700_000_000)
+        .create_user(Some("zoe@example.com"), None, 1_700_000_000, 1_700_000_000)
         .await
         .unwrap();
     let sqlite =
         SqliteStore::from_connection(Connection::open_in_memory().unwrap(), "pg_").unwrap();
-    // The user is not in the SQLite store's own users table.
-    assert!(sqlite.user_by_id(user.id).await.is_err());
     sqlite.set_totp_pending(user.id, b"secret").await.unwrap();
     assert!(sqlite.totp_by_user(user.id).await.unwrap().is_some());
 
@@ -156,7 +167,7 @@ async fn sessions_and_credentials_for_users_kept_elsewhere() {
         .unwrap();
     assert_eq!(signed_in.id, user.id);
 
-    auth.delete_user(user.id).await.unwrap();
+    auth.forget_user(user.id).await.unwrap();
     assert!(
         store
             .credentials

@@ -18,7 +18,7 @@ func TestBearerSessionsForNativeClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, err := store.EnsureUser(ctx, "native@example.com", clk.Now())
+	user, err := store.CreateUser(ctx, "native@example.com", "", clk.Now().Unix(), clk.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,8 +58,8 @@ func TestBearerSessionsForNativeClients(t *testing.T) {
 		t.Fatal("the traded cookie session still works")
 	}
 
-	// Disabling the user revokes every session.
-	if err := svc.SetUserDisabled(ctx, user.ID, true); err != nil {
+	// A user the application disables is refused at once.
+	if err := store.SetUserDisabled(user.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := svc.AuthenticateBearer(ctx, traded.CookieToken); err == nil {
@@ -77,7 +77,7 @@ func TestStoresJoinUsersWithSessionsKeptElsewhere(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, err := users.EnsureUser(ctx, "split@example.com", clk.Now())
+	user, err := users.CreateUser(ctx, "split@example.com", "", clk.Now().Unix(), clk.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,13 +88,10 @@ func TestStoresJoinUsersWithSessionsKeptElsewhere(t *testing.T) {
 	if _, got, err := svc.AuthenticateCookie(ctx, started.CookieToken); err != nil || got.ID != user.ID {
 		t.Fatalf("authenticate = %+v, %v", got, err)
 	}
-	if u, _ := users.UserByID(ctx, user.ID); u.LastLoginAt.IsZero() {
-		t.Fatal("the sign-in was not recorded on the user store")
-	}
-	if err := svc.DeleteUser(ctx, user.ID); err != nil {
+	if err := svc.ForgetUser(ctx, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := elsewhere.SessionByToken(ctx, started.CookieToken, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
-		t.Fatalf("session survived the user's deletion: %v", err)
+		t.Fatalf("session survived forgetting the user: %v", err)
 	}
 }
