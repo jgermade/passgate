@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,17 +13,29 @@ use crate::store::{
     User, UserStore, normalize_email, normalize_username,
 };
 
-/// SQLite-backed [`AuthStore`] with automatic migrations, foreign keys, and WAL mode.
+/// SQLite-backed [`AuthStore`] with versioned migrations, in a database of its own or in the
+/// application's.
 ///
-/// DBSC public keys live directly on the `sessions` table, so revoking or purging
-/// a session (or disabling/deleting its user) atomically removes the bound key.
+/// - [`SqliteStore::open`] / [`SqliteStore::open_in_memory`]: a database of its own (WAL mode,
+///   foreign keys on).
+/// - [`SqliteStore::from_connection`] / [`SqliteStore::shared`]: the application's database,
+///   its connection handed over or shared, every table (and index) named with `table_prefix`
+///   (`""` or e.g. `"auth_"`). No connection setting is changed but for the migrations' time.
+///
+/// Migrations are recorded in `{prefix}migrations` (a database from before, versioned with
+/// `PRAGMA user_version`, is taken up where it was). Sessions and credentials keep no foreign
+/// key to `{prefix}users`, so they can serve users kept elsewhere ([`crate::Stores`]).
+///
+/// DBSC public keys live directly on the `sessions` table, so revoking or purging a session
+/// removes the bound key.
 pub struct SqliteStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
+    prefix: String,
 }
 
 const MIGRATIONS: &[&str] = &[
     r#"
-    CREATE TABLE users (
+    CREATE TABLE PFX_users (
         id            INTEGER PRIMARY KEY,
         email         TEXT NOT NULL UNIQUE,
         webauthn_id   BLOB NOT NULL UNIQUE,
@@ -31,20 +43,20 @@ const MIGRATIONS: &[&str] = &[
         created_at    INTEGER NOT NULL,
         last_login_at INTEGER NOT NULL DEFAULT 0
     );
-    CREATE TABLE passkeys (
+    CREATE TABLE PFX_passkeys (
         id            INTEGER PRIMARY KEY,
-        user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_id       INTEGER NOT NULL REFERENCES PFX_users(id) ON DELETE CASCADE,
         credential_id BLOB NOT NULL UNIQUE,
         name          TEXT NOT NULL,
         credential    TEXT NOT NULL,
         created_at    INTEGER NOT NULL,
         last_used_at  INTEGER NOT NULL DEFAULT 0
     );
-    CREATE INDEX passkeys_user ON passkeys(user_id);
-    CREATE TABLE sessions (
+    CREATE INDEX PFX_passkeys_user ON PFX_passkeys(user_id);
+    CREATE TABLE PFX_sessions (
         id                  TEXT PRIMARY KEY,
         token_hash          BLOB NOT NULL UNIQUE,
-        user_id             INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_id             INTEGER NOT NULL REFERENCES PFX_users(id) ON DELETE CASCADE,
         csrf_token          TEXT NOT NULL,
         created_at          INTEGER NOT NULL,
         expires_at          INTEGER NOT NULL,
@@ -54,16 +66,16 @@ const MIGRATIONS: &[&str] = &[
         dbsc_public_key     BLOB,
         dbsc_alg            TEXT
     );
-    CREATE INDEX sessions_user ON sessions(user_id);
-    CREATE UNIQUE INDEX sessions_dbsc_id ON sessions(dbsc_id) WHERE dbsc_id IS NOT NULL;
+    CREATE INDEX PFX_sessions_user ON PFX_sessions(user_id);
+    CREATE UNIQUE INDEX PFX_sessions_dbsc_id ON PFX_sessions(dbsc_id) WHERE dbsc_id IS NOT NULL;
     "#,
     r#"
-    ALTER TABLE sessions ADD COLUMN prev_token_hash BLOB;
-    ALTER TABLE sessions ADD COLUMN prev_token_expires_at INTEGER NOT NULL DEFAULT 0;
-    CREATE INDEX sessions_prev_token ON sessions(prev_token_hash) WHERE prev_token_hash IS NOT NULL;
+    ALTER TABLE PFX_sessions ADD COLUMN prev_token_hash BLOB;
+    ALTER TABLE PFX_sessions ADD COLUMN prev_token_expires_at INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX PFX_sessions_prev_token ON PFX_sessions(prev_token_hash) WHERE prev_token_hash IS NOT NULL;
     "#,
     r#"
-    CREATE TABLE users_v3 (
+    CREATE TABLE PFX_users_v3 (
         id                INTEGER PRIMARY KEY,
         email             TEXT NOT NULL DEFAULT '',
         username          TEXT NOT NULL DEFAULT '',
@@ -74,16 +86,16 @@ const MIGRATIONS: &[&str] = &[
         email_verified_at INTEGER NOT NULL DEFAULT 0,
         password_hash     TEXT NOT NULL DEFAULT ''
     );
-    INSERT INTO users_v3 (id, email, username, webauthn_id, disabled, created_at, last_login_at, email_verified_at, password_hash)
+    INSERT INTO PFX_users_v3 (id, email, username, webauthn_id, disabled, created_at, last_login_at, email_verified_at, password_hash)
         SELECT id, email, '', webauthn_id, disabled, created_at, last_login_at,
                CASE WHEN email != '' THEN created_at ELSE 0 END, ''
-        FROM users;
-    DROP TABLE users;
-    ALTER TABLE users_v3 RENAME TO users;
-    CREATE UNIQUE INDEX users_email ON users(email) WHERE email != '';
-    CREATE UNIQUE INDEX users_username ON users(username) WHERE username != '';
-    CREATE TABLE user_totp (
-        user_id         INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        FROM PFX_users;
+    DROP TABLE PFX_users;
+    ALTER TABLE PFX_users_v3 RENAME TO PFX_users;
+    CREATE UNIQUE INDEX PFX_users_email ON PFX_users(email) WHERE email != '';
+    CREATE UNIQUE INDEX PFX_users_username ON PFX_users(username) WHERE username != '';
+    CREATE TABLE PFX_user_totp (
+        user_id         INTEGER PRIMARY KEY REFERENCES PFX_users(id) ON DELETE CASCADE,
         secret_enc      BLOB NOT NULL,
         confirmed_at    INTEGER NOT NULL DEFAULT 0,
         last_step       INTEGER NOT NULL DEFAULT 0,
@@ -91,7 +103,57 @@ const MIGRATIONS: &[&str] = &[
     );
     "#,
     r#"
-    ALTER TABLE sessions ADD COLUMN bearer INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE PFX_sessions ADD COLUMN bearer INTEGER NOT NULL DEFAULT 0;
+    "#,
+    // Sessions and credentials without a foreign key to users: they can serve users kept
+    // elsewhere; `PassGate::delete_user` removes them itself.
+    r#"
+    CREATE TABLE PFX_passkeys_v5 (
+        id            INTEGER PRIMARY KEY,
+        user_id       INTEGER NOT NULL,
+        credential_id BLOB NOT NULL UNIQUE,
+        name          TEXT NOT NULL,
+        credential    TEXT NOT NULL,
+        created_at    INTEGER NOT NULL,
+        last_used_at  INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO PFX_passkeys_v5 SELECT id, user_id, credential_id, name, credential, created_at, last_used_at FROM PFX_passkeys;
+    DROP TABLE PFX_passkeys;
+    ALTER TABLE PFX_passkeys_v5 RENAME TO PFX_passkeys;
+    CREATE INDEX PFX_passkeys_user ON PFX_passkeys(user_id);
+    CREATE TABLE PFX_sessions_v5 (
+        id                    TEXT PRIMARY KEY,
+        token_hash            BLOB NOT NULL UNIQUE,
+        user_id               INTEGER NOT NULL,
+        csrf_token            TEXT NOT NULL,
+        created_at            INTEGER NOT NULL,
+        expires_at            INTEGER NOT NULL,
+        idle_expires_at       INTEGER NOT NULL,
+        absolute_expires_at   INTEGER NOT NULL,
+        dbsc_id               TEXT,
+        dbsc_public_key       BLOB,
+        dbsc_alg              TEXT,
+        prev_token_hash       BLOB,
+        prev_token_expires_at INTEGER NOT NULL DEFAULT 0,
+        bearer                INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO PFX_sessions_v5 SELECT id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at,
+        absolute_expires_at, dbsc_id, dbsc_public_key, dbsc_alg, prev_token_hash, prev_token_expires_at, bearer FROM PFX_sessions;
+    DROP TABLE PFX_sessions;
+    ALTER TABLE PFX_sessions_v5 RENAME TO PFX_sessions;
+    CREATE INDEX PFX_sessions_user ON PFX_sessions(user_id);
+    CREATE UNIQUE INDEX PFX_sessions_dbsc_id ON PFX_sessions(dbsc_id) WHERE dbsc_id IS NOT NULL;
+    CREATE INDEX PFX_sessions_prev_token ON PFX_sessions(prev_token_hash) WHERE prev_token_hash IS NOT NULL;
+    CREATE TABLE PFX_user_totp_v5 (
+        user_id         INTEGER PRIMARY KEY,
+        secret_enc      BLOB NOT NULL,
+        confirmed_at    INTEGER NOT NULL DEFAULT 0,
+        last_step       INTEGER NOT NULL DEFAULT 0,
+        recovery_hashes TEXT NOT NULL DEFAULT '[]'
+    );
+    INSERT INTO PFX_user_totp_v5 SELECT user_id, secret_enc, confirmed_at, last_step, recovery_hashes FROM PFX_user_totp;
+    DROP TABLE PFX_user_totp;
+    ALTER TABLE PFX_user_totp_v5 RENAME TO PFX_user_totp;
     "#,
 ];
 
@@ -105,48 +167,139 @@ fn map_err(err: rusqlite::Error) -> AuthError {
 }
 
 impl SqliteStore {
-    /// Open (or create) a SQLite database at `path` and run pending migrations.
+    /// Open (or create) a SQLite database of its own at `path` and run pending migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path).map_err(map_err)?;
-        Self::init(conn)
+        Self::own(conn)
     }
 
     /// Open an in-memory SQLite database (useful for tests).
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(map_err)?;
-        Self::init(conn)
+        Self::own(conn)
     }
 
-    fn init(mut conn: Connection) -> Result<Self> {
+    fn own(conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
         )
         .map_err(map_err)?;
+        Self::shared(Arc::new(Mutex::new(conn)), "")
+    }
 
-        // Read as `i64`: rusqlite 0.38 and later no longer read a `usize`.
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(map_err)?;
-        let version = usize::try_from(version).unwrap_or(0);
-        if version < MIGRATIONS.len() {
-            conn.execute_batch("PRAGMA foreign_keys = OFF;")
-                .map_err(map_err)?;
-            for (idx, sql) in MIGRATIONS.iter().enumerate().skip(version) {
-                let tx = conn.transaction().map_err(map_err)?;
-                tx.execute_batch(sql).map_err(map_err)?;
-                tx.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))
-                    .map_err(map_err)?;
-                tx.commit().map_err(map_err)?;
-            }
+    /// Keep `passgate`'s tables in the application's database, on a connection handed over:
+    /// every table and index named with `table_prefix` (letters, digits and `_`; may be empty).
+    pub fn from_connection(conn: Connection, table_prefix: &str) -> Result<Self> {
+        Self::shared(Arc::new(Mutex::new(conn)), table_prefix)
+    }
+
+    /// As [`Self::from_connection`], on a connection the application goes on using (take the
+    /// lock for as short as you can: the store takes it for each of its calls).
+    pub fn shared(conn: Arc<Mutex<Connection>>, table_prefix: &str) -> Result<Self> {
+        if !table_prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(AuthError::InvalidConfig(
+                "table_prefix may only hold letters, digits and '_'".into(),
+            ));
         }
-        conn.execute_batch("PRAGMA foreign_keys = ON;")
-            .map_err(map_err)?;
+        {
+            let mut guard = conn.lock().expect("sqlite lock poisoned");
+            migrate(&mut guard, table_prefix)?;
+        }
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn,
+            prefix: table_prefix.to_string(),
         })
     }
+
+    /// The connection the store works on (shared with the application's own queries).
+    pub fn connection(&self) -> Arc<Mutex<Connection>> {
+        self.conn.clone()
+    }
+
+    /// The table prefix, `""` for none.
+    pub fn table_prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// A statement with its tables' names prefixed.
+    fn q(&self, sql: &str) -> String {
+        sql.replace("PFX_", &self.prefix)
+    }
+}
+
+/// Run the migrations `{prefix}migrations` does not list yet, each in its own transaction, with
+/// foreign keys off meanwhile (as SQLite asks of a table's rebuild) and restored after.
+fn migrate(conn: &mut Connection, prefix: &str) -> Result<()> {
+    let q = |sql: &str| sql.replace("PFX_", prefix);
+    conn.execute_batch(&q("CREATE TABLE IF NOT EXISTS PFX_migrations (
+            version    INTEGER PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        );"))
+        .map_err(map_err)?;
+    let mut done: i64 = conn
+        .query_row(
+            &q("SELECT COALESCE(MAX(version), 0) FROM PFX_migrations"),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_err)?;
+    // A database of its own from before the migrations table: `PRAGMA user_version` counted them.
+    if done == 0 && prefix.is_empty() {
+        let legacy: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(map_err)?;
+        let has_users: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(map_err)?;
+        if legacy > 0 && has_users {
+            for version in 1..=legacy.min(MIGRATIONS.len() as i64) {
+                conn.execute(
+                    "INSERT INTO migrations (version, applied_at) VALUES (?1, 0)",
+                    params![version],
+                )
+                .map_err(map_err)?;
+            }
+            done = legacy.min(MIGRATIONS.len() as i64);
+        }
+    }
+    let done = usize::try_from(done).unwrap_or(0);
+    if done >= MIGRATIONS.len() {
+        return Ok(());
+    }
+    let foreign_keys: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .map_err(map_err)?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")
+        .map_err(map_err)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let run = (|| -> Result<()> {
+        for (idx, sql) in MIGRATIONS.iter().enumerate().skip(done) {
+            let tx = conn.transaction().map_err(map_err)?;
+            tx.execute_batch(&q(sql)).map_err(map_err)?;
+            tx.execute(
+                &q("INSERT INTO PFX_migrations (version, applied_at) VALUES (?1, ?2)"),
+                params![idx as i64 + 1, now],
+            )
+            .map_err(map_err)?;
+            tx.commit().map_err(map_err)?;
+        }
+        Ok(())
+    })();
+    conn.execute_batch(&format!("PRAGMA foreign_keys = {foreign_keys};"))
+        .map_err(map_err)?;
+    run
 }
 
 const USER_SELECT_COLS: &str = "
@@ -154,8 +307,8 @@ const USER_SELECT_COLS: &str = "
     u.email_verified_at, (u.password_hash != ''), COALESCE(t.confirmed_at > 0, 0) ";
 
 const USER_FROM: &str = "
-    FROM users u
-    LEFT JOIN user_totp t ON t.user_id = u.id ";
+    FROM PFX_users u
+    LEFT JOIN PFX_user_totp t ON t.user_id = u.id ";
 
 fn scan_user(row: &Row<'_>, offset: usize) -> rusqlite::Result<User> {
     let raw_uuid: Vec<u8> = row.get(offset + 3)?;
@@ -204,7 +357,7 @@ const SESSION_SELECT: &str = "
     SELECT s.id, s.user_id, s.csrf_token, s.created_at, s.expires_at,
            s.idle_expires_at, s.absolute_expires_at, s.dbsc_id, s.dbsc_public_key, s.dbsc_alg,
            s.bearer
-    FROM sessions s ";
+    FROM PFX_sessions s ";
 
 fn scan_session(row: &Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -224,8 +377,9 @@ fn scan_session(row: &Row<'_>) -> rusqlite::Result<Session> {
     })
 }
 
-fn query_user_by_id(conn: &Connection, id: i64) -> Result<User> {
-    let sql = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.id = ?1");
+fn query_user_by_id(conn: &Connection, prefix: &str, id: i64) -> Result<User> {
+    let sql =
+        format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.id = ?1").replace("PFX_", prefix);
     conn.query_row(&sql, params![id], |r| scan_user(r, 0))
         .optional()
         .map_err(map_err)?
@@ -237,7 +391,9 @@ impl UserStore for SqliteStore {
     async fn ensure_user(&self, email: &str, now_unix: i64) -> Result<User> {
         let email = normalize_email(email);
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let sel = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.email = ?1");
+        let sel = self.q(&format!(
+            "SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.email = ?1"
+        ));
         if let Some(mut u) = conn
             .query_row(&sel, params![email], |r| scan_user(r, 0))
             .optional()
@@ -245,7 +401,7 @@ impl UserStore for SqliteStore {
         {
             if u.email_verified_at == 0 {
                 conn.execute(
-                    "UPDATE users SET email_verified_at = ?1 WHERE id = ?2",
+                    &self.q("UPDATE PFX_users SET email_verified_at = ?1 WHERE id = ?2"),
                     params![now_unix, u.id],
                 )
                 .map_err(map_err)?;
@@ -255,14 +411,16 @@ impl UserStore for SqliteStore {
         }
         let webauthn_id = Uuid::new_v4();
         let res = conn.execute(
-            "INSERT INTO users (email, webauthn_id, created_at, email_verified_at)
+            &self.q(
+                "INSERT INTO PFX_users (email, webauthn_id, created_at, email_verified_at)
              VALUES (?1, ?2, ?3, ?3)",
+            ),
             params![email, webauthn_id.as_bytes().as_slice(), now_unix],
         );
         match res {
             Ok(_) => {
                 let id = conn.last_insert_rowid();
-                query_user_by_id(&conn, id)
+                query_user_by_id(&conn, &self.prefix, id)
             }
             Err(err) => match map_err(err) {
                 AuthError::Conflict => conn
@@ -292,8 +450,8 @@ impl UserStore for SqliteStore {
         let webauthn_id = Uuid::new_v4();
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
-            "INSERT INTO users (email, username, webauthn_id, created_at, email_verified_at, password_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &self.q("INSERT INTO PFX_users (email, username, webauthn_id, created_at, email_verified_at, password_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
             params![
                 email_norm,
                 username_norm,
@@ -305,12 +463,12 @@ impl UserStore for SqliteStore {
         )
         .map_err(map_err)?;
         let id = conn.last_insert_rowid();
-        query_user_by_id(&conn, id)
+        query_user_by_id(&conn, &self.prefix, id)
     }
 
     async fn user_by_id(&self, id: i64) -> Result<User> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        query_user_by_id(&conn, id)
+        query_user_by_id(&conn, &self.prefix, id)
     }
 
     async fn user_by_email(&self, email: &str) -> Result<User> {
@@ -319,7 +477,9 @@ impl UserStore for SqliteStore {
             return Err(AuthError::NotFound);
         }
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let sql = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.email = ?1");
+        let sql = self.q(&format!(
+            "SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.email = ?1"
+        ));
         conn.query_row(&sql, params![email], |r| scan_user(r, 0))
             .optional()
             .map_err(map_err)?
@@ -332,7 +492,9 @@ impl UserStore for SqliteStore {
             return Err(AuthError::NotFound);
         }
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let sql = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.username = ?1");
+        let sql = self.q(&format!(
+            "SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.username = ?1"
+        ));
         conn.query_row(&sql, params![username], |r| scan_user(r, 0))
             .optional()
             .map_err(map_err)?
@@ -341,7 +503,9 @@ impl UserStore for SqliteStore {
 
     async fn user_by_webauthn_id(&self, webauthn_id: Uuid) -> Result<User> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let sql = format!("SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.webauthn_id = ?1");
+        let sql = self.q(&format!(
+            "SELECT {USER_SELECT_COLS} {USER_FROM} WHERE u.webauthn_id = ?1"
+        ));
         conn.query_row(&sql, params![webauthn_id.as_bytes().as_slice()], |r| {
             scan_user(r, 0)
         })
@@ -354,7 +518,7 @@ impl UserStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let raw: String = conn
             .query_row(
-                "SELECT password_hash FROM users WHERE id = ?1",
+                &self.q("SELECT password_hash FROM PFX_users WHERE id = ?1"),
                 params![user_id],
                 |r| r.get(0),
             )
@@ -368,7 +532,7 @@ impl UserStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let n = conn
             .execute(
-                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                &self.q("UPDATE PFX_users SET password_hash = ?1 WHERE id = ?2"),
                 params![password_hash, user_id],
             )
             .map_err(map_err)?;
@@ -382,14 +546,14 @@ impl UserStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let n = conn
             .execute(
-                "UPDATE users SET email_verified_at = CASE WHEN email_verified_at = 0 THEN ?1 ELSE email_verified_at END WHERE id = ?2",
+                &self.q("UPDATE PFX_users SET email_verified_at = CASE WHEN email_verified_at = 0 THEN ?1 ELSE email_verified_at END WHERE id = ?2"),
                 params![now_unix, user_id],
             )
             .map_err(map_err)?;
         if n == 0 {
             return Err(AuthError::NotFound);
         }
-        query_user_by_id(&conn, user_id)
+        query_user_by_id(&conn, &self.prefix, user_id)
     }
 
     async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
@@ -397,7 +561,7 @@ impl UserStore for SqliteStore {
         let tx = conn.transaction().map_err(map_err)?;
         let n = tx
             .execute(
-                "UPDATE users SET disabled = ?1 WHERE id = ?2",
+                &self.q("UPDATE PFX_users SET disabled = ?1 WHERE id = ?2"),
                 params![i64::from(disabled), user_id],
             )
             .map_err(map_err)?;
@@ -405,8 +569,11 @@ impl UserStore for SqliteStore {
             return Err(AuthError::NotFound);
         }
         if disabled {
-            tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])
-                .map_err(map_err)?;
+            tx.execute(
+                &self.q("DELETE FROM PFX_sessions WHERE user_id = ?1"),
+                params![user_id],
+            )
+            .map_err(map_err)?;
         }
         tx.commit().map_err(map_err)?;
         Ok(())
@@ -415,7 +582,10 @@ impl UserStore for SqliteStore {
     async fn delete_user(&self, user_id: i64) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let n = conn
-            .execute("DELETE FROM users WHERE id = ?1", params![user_id])
+            .execute(
+                &self.q("DELETE FROM PFX_users WHERE id = ?1"),
+                params![user_id],
+            )
             .map_err(map_err)?;
         if n == 0 {
             return Err(AuthError::NotFound);
@@ -426,7 +596,7 @@ impl UserStore for SqliteStore {
     async fn record_login(&self, user_id: i64, now_unix: i64) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
-            "UPDATE users SET last_login_at = ?1 WHERE id = ?2",
+            &self.q("UPDATE PFX_users SET last_login_at = ?1 WHERE id = ?2"),
             params![now_unix, user_id],
         )
         .map_err(map_err)?;
@@ -438,25 +608,14 @@ impl UserStore for SqliteStore {
 impl CredentialStore for SqliteStore {
     async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM users WHERE id = ?1",
-                params![user_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_err)?;
-        if exists.is_none() {
-            return Err(AuthError::NotFound);
-        }
         conn.execute(
-            "INSERT INTO user_totp (user_id, secret_enc, confirmed_at, last_step, recovery_hashes)
+            &self.q("INSERT INTO PFX_user_totp (user_id, secret_enc, confirmed_at, last_step, recovery_hashes)
              VALUES (?1, ?2, 0, 0, '[]')
              ON CONFLICT(user_id) DO UPDATE SET
                secret_enc = excluded.secret_enc,
                confirmed_at = 0,
                last_step = 0,
-               recovery_hashes = '[]'",
+               recovery_hashes = '[]'"),
             params![user_id, secret_enc],
         )
         .map_err(map_err)?;
@@ -475,7 +634,7 @@ impl CredentialStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let n = conn
             .execute(
-                "UPDATE user_totp SET confirmed_at = ?1, last_step = ?2, recovery_hashes = ?3 WHERE user_id = ?4",
+                &self.q("UPDATE PFX_user_totp SET confirmed_at = ?1, last_step = ?2, recovery_hashes = ?3 WHERE user_id = ?4"),
                 params![confirmed_at, last_step, rec_json, user_id],
             )
             .map_err(map_err)?;
@@ -487,19 +646,8 @@ impl CredentialStore for SqliteStore {
 
     async fn totp_by_user(&self, user_id: i64) -> Result<Option<TotpRecord>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM users WHERE id = ?1",
-                params![user_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_err)?;
-        if exists.is_none() {
-            return Err(AuthError::NotFound);
-        }
         conn.query_row(
-            "SELECT user_id, secret_enc, confirmed_at, last_step, recovery_hashes FROM user_totp WHERE user_id = ?1",
+            &self.q("SELECT user_id, secret_enc, confirmed_at, last_step, recovery_hashes FROM PFX_user_totp WHERE user_id = ?1"),
             params![user_id],
             |r| scan_totp(r, 0),
         )
@@ -510,10 +658,10 @@ impl CredentialStore for SqliteStore {
     async fn list_confirmed_totps(&self) -> Result<Vec<TotpRecord>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let mut stmt = conn
-            .prepare(
+            .prepare(&self.q(
                 "SELECT t.user_id, t.secret_enc, t.confirmed_at, t.last_step, t.recovery_hashes
-                 FROM user_totp t WHERE t.confirmed_at > 0",
-            )
+                 FROM PFX_user_totp t WHERE t.confirmed_at > 0",
+            ))
             .map_err(map_err)?;
         let rows = stmt.query_map([], |r| scan_totp(r, 0)).map_err(map_err)?;
         let mut out = Vec::new();
@@ -527,7 +675,9 @@ impl CredentialStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let n = conn
             .execute(
-                "UPDATE user_totp SET last_step = MAX(last_step, ?1) WHERE user_id = ?2",
+                &self.q(
+                    "UPDATE PFX_user_totp SET last_step = MAX(last_step, ?1) WHERE user_id = ?2",
+                ),
                 params![last_step, user_id],
             )
             .map_err(map_err)?;
@@ -542,7 +692,9 @@ impl CredentialStore for SqliteStore {
         let tx = conn.transaction().map_err(map_err)?;
         let row: Option<(i64, String)> = tx
             .query_row(
-                "SELECT confirmed_at, recovery_hashes FROM user_totp WHERE user_id = ?1",
+                &self.q(
+                    "SELECT confirmed_at, recovery_hashes FROM PFX_user_totp WHERE user_id = ?1",
+                ),
                 params![user_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -563,7 +715,7 @@ impl CredentialStore for SqliteStore {
         let updated = serde_json::to_string(&hashes)
             .map_err(|e| AuthError::Store(format!("encode recovery hashes: {e}")))?;
         tx.execute(
-            "UPDATE user_totp SET recovery_hashes = ?1 WHERE user_id = ?2",
+            &self.q("UPDATE PFX_user_totp SET recovery_hashes = ?1 WHERE user_id = ?2"),
             params![updated, user_id],
         )
         .map_err(map_err)?;
@@ -573,8 +725,11 @@ impl CredentialStore for SqliteStore {
 
     async fn delete_totp(&self, user_id: i64) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        conn.execute("DELETE FROM user_totp WHERE user_id = ?1", params![user_id])
-            .map_err(map_err)?;
+        conn.execute(
+            &self.q("DELETE FROM PFX_user_totp WHERE user_id = ?1"),
+            params![user_id],
+        )
+        .map_err(map_err)?;
         Ok(())
     }
 
@@ -589,8 +744,8 @@ impl CredentialStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let id: i64 = conn
             .query_row(
-                "INSERT INTO passkeys (user_id, credential_id, name, credential, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
+                &self.q("INSERT INTO PFX_passkeys (user_id, credential_id, name, credential, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id"),
                 params![user_id, credential_id, name, credential_json, now_unix],
                 |r| r.get(0),
             )
@@ -609,10 +764,10 @@ impl CredentialStore for SqliteStore {
     async fn passkeys_by_user(&self, user_id: i64) -> Result<Vec<PasskeyRecord>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let mut stmt = conn
-            .prepare(
+            .prepare(&self.q(
                 "SELECT id, user_id, credential_id, name, credential, created_at, last_used_at
-                 FROM passkeys WHERE user_id = ?1 ORDER BY created_at, id",
-            )
+                 FROM PFX_passkeys WHERE user_id = ?1 ORDER BY created_at, id",
+            ))
             .map_err(map_err)?;
         let rows = stmt
             .query_map(params![user_id], |r| {
@@ -643,7 +798,7 @@ impl CredentialStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let n = conn
             .execute(
-                "UPDATE passkeys SET credential = ?1, last_used_at = ?2 WHERE credential_id = ?3",
+                &self.q("UPDATE PFX_passkeys SET credential = ?1, last_used_at = ?2 WHERE credential_id = ?3"),
                 params![credential_json, now_unix, credential_id],
             )
             .map_err(map_err)?;
@@ -657,7 +812,7 @@ impl CredentialStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let n = conn
             .execute(
-                "DELETE FROM passkeys WHERE id = ?1 AND user_id = ?2",
+                &self.q("DELETE FROM PFX_passkeys WHERE id = ?1 AND user_id = ?2"),
                 params![passkey_id, user_id],
             )
             .map_err(map_err)?;
@@ -670,10 +825,16 @@ impl CredentialStore for SqliteStore {
     async fn delete_user_credentials(&self, user_id: i64) -> Result<()> {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction().map_err(map_err)?;
-        tx.execute("DELETE FROM user_totp WHERE user_id = ?1", params![user_id])
-            .map_err(map_err)?;
-        tx.execute("DELETE FROM passkeys WHERE user_id = ?1", params![user_id])
-            .map_err(map_err)?;
+        tx.execute(
+            &self.q("DELETE FROM PFX_user_totp WHERE user_id = ?1"),
+            params![user_id],
+        )
+        .map_err(map_err)?;
+        tx.execute(
+            &self.q("DELETE FROM PFX_passkeys WHERE user_id = ?1"),
+            params![user_id],
+        )
+        .map_err(map_err)?;
         tx.commit().map_err(map_err)
     }
 }
@@ -713,8 +874,8 @@ impl SessionStore for SqliteStore {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction().map_err(map_err)?;
         tx.execute(
-            "INSERT INTO sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at, bearer)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            &self.q("INSERT INTO PFX_sessions (id, token_hash, user_id, csrf_token, created_at, expires_at, idle_expires_at, absolute_expires_at, bearer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
             params![
                 sess.id,
                 tok_hash.as_slice(),
@@ -737,7 +898,7 @@ impl SessionStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         if let Some(sess) = conn
             .query_row(
-                &format!("{SESSION_SELECT} WHERE s.token_hash = ?1"),
+                &self.q(&format!("{SESSION_SELECT} WHERE s.token_hash = ?1")),
                 params![tok_hash.as_slice()],
                 scan_session,
             )
@@ -754,9 +915,9 @@ impl SessionStore for SqliteStore {
         }
         let mut sess = conn
             .query_row(
-                &format!(
+                &self.q(&format!(
                     "{SESSION_SELECT} WHERE s.prev_token_hash = ?1 AND s.prev_token_expires_at > ?2"
-                ),
+                )),
                 params![tok_hash.as_slice(), now_unix],
                 scan_session,
             )
@@ -774,7 +935,7 @@ impl SessionStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let sess = conn
             .query_row(
-                &format!("{SESSION_SELECT} WHERE s.id = ?1"),
+                &self.q(&format!("{SESSION_SELECT} WHERE s.id = ?1")),
                 params![id],
                 scan_session,
             )
@@ -797,7 +958,7 @@ impl SessionStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let sess = conn
             .query_row(
-                &format!("{SESSION_SELECT} WHERE s.dbsc_id = ?1"),
+                &self.q(&format!("{SESSION_SELECT} WHERE s.dbsc_id = ?1")),
                 params![dbsc_id],
                 scan_session,
             )
@@ -826,7 +987,7 @@ impl SessionStore for SqliteStore {
         let tx = conn.transaction().map_err(map_err)?;
         let mut sess = tx
             .query_row(
-                &format!("{SESSION_SELECT} WHERE s.id = ?1"),
+                &self.q(&format!("{SESSION_SELECT} WHERE s.id = ?1")),
                 params![session_id],
                 scan_session,
             )
@@ -853,11 +1014,11 @@ impl SessionStore for SqliteStore {
 
         let n = tx
             .execute(
-                "UPDATE sessions
+                &self.q("UPDATE PFX_sessions
                  SET prev_token_hash = token_hash, prev_token_expires_at = ?1,
                      token_hash = ?2, expires_at = ?3, idle_expires_at = ?4,
                      dbsc_id = ?5, dbsc_public_key = ?6, dbsc_alg = ?7
-                 WHERE id = ?8 AND dbsc_public_key IS NULL",
+                 WHERE id = ?8 AND dbsc_public_key IS NULL"),
                 params![
                     prev_exp,
                     tok_hash.as_slice(),
@@ -893,7 +1054,7 @@ impl SessionStore for SqliteStore {
         let tx = conn.transaction().map_err(map_err)?;
         let mut sess = tx
             .query_row(
-                &format!("{SESSION_SELECT} WHERE s.id = ?1"),
+                &self.q(&format!("{SESSION_SELECT} WHERE s.id = ?1")),
                 params![session_id],
                 scan_session,
             )
@@ -916,10 +1077,10 @@ impl SessionStore for SqliteStore {
                 .min(sess.expires_at)
                 .min(idle_exp);
             tx.execute(
-                "UPDATE sessions
+                &self.q("UPDATE PFX_sessions
                  SET prev_token_hash = token_hash, prev_token_expires_at = ?1,
                      token_hash = ?2, expires_at = ?3, idle_expires_at = ?4
-                 WHERE id = ?5 AND dbsc_public_key IS NOT NULL",
+                 WHERE id = ?5 AND dbsc_public_key IS NOT NULL"),
                 params![
                     prev_exp,
                     tok_hash.as_slice(),
@@ -931,10 +1092,10 @@ impl SessionStore for SqliteStore {
             .map_err(map_err)?
         } else {
             tx.execute(
-                "UPDATE sessions
+                &self.q("UPDATE PFX_sessions
                  SET prev_token_hash = NULL, prev_token_expires_at = 0,
                      token_hash = ?1, expires_at = ?2, idle_expires_at = ?3
-                 WHERE id = ?4 AND dbsc_public_key IS NOT NULL",
+                 WHERE id = ?4 AND dbsc_public_key IS NOT NULL"),
                 params![tok_hash.as_slice(), cookie_exp, idle_exp, session_id],
             )
             .map_err(map_err)?
@@ -959,7 +1120,7 @@ impl SessionStore for SqliteStore {
         let tx = conn.transaction().map_err(map_err)?;
         let mut sess = tx
             .query_row(
-                &format!("{SESSION_SELECT} WHERE s.id = ?1"),
+                &self.q(&format!("{SESSION_SELECT} WHERE s.id = ?1")),
                 params![old_session_id],
                 scan_session,
             )
@@ -981,10 +1142,10 @@ impl SessionStore for SqliteStore {
 
         let n = tx
             .execute(
-                "UPDATE sessions
+                &self.q("UPDATE PFX_sessions
                  SET id = ?1, token_hash = ?2, prev_token_hash = NULL, prev_token_expires_at = 0,
                      csrf_token = ?3, expires_at = ?4, idle_expires_at = ?5
-                 WHERE id = ?6",
+                 WHERE id = ?6"),
                 params![
                     new_id,
                     tok_hash.as_slice(),
@@ -1018,7 +1179,7 @@ impl SessionStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let out: Option<i64> = conn
             .query_row(
-                "UPDATE sessions
+                &self.q("UPDATE PFX_sessions
                  SET idle_expires_at = CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END,
                      expires_at = CASE
                          WHEN ?2 < (CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END) THEN ?2
@@ -1026,7 +1187,7 @@ impl SessionStore for SqliteStore {
                      END
                  WHERE id = ?3 AND dbsc_public_key IS NULL
                    AND expires_at > ?4 AND idle_expires_at > ?4 AND absolute_expires_at > ?4
-                 RETURNING expires_at",
+                 RETURNING expires_at"),
                 params![new_idle, new_cookie, session_id, now_unix],
                 |r| r.get(0),
             )
@@ -1044,9 +1205,9 @@ impl SessionStore for SqliteStore {
         let new_idle = now_unix + idle_ttl.as_secs() as i64;
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
-            "UPDATE sessions
+            &self.q("UPDATE PFX_sessions
              SET idle_expires_at = CASE WHEN ?1 < absolute_expires_at THEN ?1 ELSE absolute_expires_at END
-             WHERE id = ?2 AND idle_expires_at > ?3 AND absolute_expires_at > ?3",
+             WHERE id = ?2 AND idle_expires_at > ?3 AND absolute_expires_at > ?3"),
             params![new_idle, session_id, now_unix],
         )
         .map_err(map_err)?;
@@ -1055,8 +1216,11 @@ impl SessionStore for SqliteStore {
 
     async fn delete_session(&self, session_id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
-            .map_err(map_err)?;
+        conn.execute(
+            &self.q("DELETE FROM PFX_sessions WHERE id = ?1"),
+            params![session_id],
+        )
+        .map_err(map_err)?;
         Ok(())
     }
 
@@ -1064,10 +1228,10 @@ impl SessionStore for SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let n = conn
             .execute(
-                "DELETE FROM sessions
+                &self.q("DELETE FROM PFX_sessions
                  WHERE absolute_expires_at <= ?1
                     OR idle_expires_at <= ?1
-                    OR (dbsc_public_key IS NULL AND expires_at <= ?1)",
+                    OR (dbsc_public_key IS NULL AND expires_at <= ?1)"),
                 params![now_unix],
             )
             .map_err(map_err)?;
@@ -1076,7 +1240,10 @@ impl SessionStore for SqliteStore {
 
     async fn delete_user_sessions(&self, user_id: i64) -> Result<usize> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])
-            .map_err(map_err)
+        conn.execute(
+            &self.q("DELETE FROM PFX_sessions WHERE user_id = ?1"),
+            params![user_id],
+        )
+        .map_err(map_err)
     }
 }

@@ -103,6 +103,29 @@ async fn add_ssh_key(Extension(authed): Extension<Authenticated>) -> Json<serde_
 }
 ```
 
+### Storage: in your own database, or with your own users
+
+The store is three traits: `UserStore`, `CredentialStore` (TOTP and passkeys) and
+`SessionStore`. `AuthStore` is any type that has all three. `MemoryStore` and `SqliteStore`
+implement every one of them, and `Stores::new(users, credentials, sessions)` joins three
+different ones. For example, your application's own users table (your `UserStore`) can sit
+beside passgate's sessions and credentials in SQLite. Sessions and credentials never look users
+up: `PassGate` checks the user (disabled, allowed) itself, and `PassGate::delete_user` and
+`set_user_disabled` remove or revoke what belongs to them.
+
+`SqliteStore` can live in your application's database:
+
+```rust
+// The connection handed over, or shared (Arc<Mutex<Connection>>) with your own queries;
+// every table and index named with the prefix.
+let store = SqliteStore::from_connection(conn, "auth_")?;
+let store = SqliteStore::shared(conn.clone(), "auth_")?;
+```
+
+Its migrations are recorded in `{prefix}migrations`, so it never touches your
+`PRAGMA user_version`. A database from before (versioned with `user_version`) is taken up where it
+was. Its tables keep no foreign keys to `{prefix}users`.
+
 ---
 
 ## Go Module
