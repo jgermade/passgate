@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
-	"time"
 
 	passgate "github.com/jgermade/passgate/go"
 )
@@ -87,19 +85,5 @@ func TestLocaleFromBodyOrAcceptLanguage(t *testing.T) {
 	}
 	if got := send(map[string]string{"email": "d@example.com"}, ""); got != "" {
 		t.Fatalf("no locale: %q", got)
-	}
-}
-
-func TestEachPurposeIsWordedItsOwnWay(t *testing.T) {
-	for purpose, want := range map[passgate.CodePurpose]string{
-		passgate.PurposeSignIn:       "sign in",
-		passgate.PurposeSecondFactor: "sign in",
-		passgate.PurposeVerifyEmail:  "verify your email address",
-		passgate.PurposeChangeEmail:  "confirm your new email address",
-	} {
-		m := passgate.RenderCodeEmail("App", passgate.EmailCode{To: "a@example.com", Code: "123456", TTL: 10 * time.Minute, Purpose: purpose})
-		if !strings.Contains(m.Subject, "123456") || !strings.Contains(m.Text, want) || !strings.Contains(m.HTML, want) {
-			t.Fatalf("%s: %q / %q", purpose, m.Subject, m.Text)
-		}
 	}
 }

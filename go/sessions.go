@@ -130,23 +130,26 @@ type clientNoter struct {
 }
 
 func (c *clientNoter) WriteHeader(status int) {
-	if !c.wrote {
-		c.wrote = true
-		name := c.s.conf().CookieNames().Session
-		for _, ck := range (&http.Response{Header: c.Header()}).Cookies() {
-			if ck.Name != name || ck.Value == "" || ck.MaxAge < 0 {
-				continue
-			}
-			if sess, err := c.s.store.SessionByToken(c.r.Context(), ck.Value, c.s.now()); err == nil {
-				_ = c.s.NoteSessionClient(c.r.Context(), sess.ID, clientIP(c.r), c.r.UserAgent())
-			}
+	if c.wrote {
+		return
+	}
+	c.wrote = true
+	name := c.s.conf().CookieNames().Session
+	for _, ck := range (&http.Response{Header: c.Header()}).Cookies() {
+		if ck.Name != name || ck.Value == "" || ck.MaxAge < 0 {
+			continue
+		}
+		if sess, err := c.s.store.SessionByToken(c.r.Context(), ck.Value, c.s.now()); err == nil {
+			_ = c.s.NoteSessionClient(c.r.Context(), sess.ID, clientIP(c.r), c.r.UserAgent())
 		}
 	}
 	c.ResponseWriter.WriteHeader(status)
 }
 
 func (c *clientNoter) Write(p []byte) (int, error) {
-	c.WriteHeader(http.StatusOK)
+	if !c.wrote {
+		c.WriteHeader(http.StatusOK)
+	}
 	return c.ResponseWriter.Write(p)
 }
 

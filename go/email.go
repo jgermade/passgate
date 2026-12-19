@@ -2,8 +2,6 @@ package passgate
 
 import (
 	"context"
-	"fmt"
-	"html"
 	"log/slog"
 	"net/mail"
 	"strings"
@@ -43,48 +41,14 @@ type EmailCode struct {
 	UserID int64
 }
 
-// Mailer delivers one-time sign-in codes. Built-in implementations include
-// MemoryMailer, LogMailer, and the providers in github.com/jgermade/passgate/go/mailer
-// (Sendmail/Postfix, SMTP, Mailgun).
+// Mailer delivers the one-time codes passgate sends by email. passgate neither
+// writes nor sends emails itself: the application implements this, wording each
+// email for its Purpose and Locale and sending it however it sends mail.
+//
+// Included: LogMailer (development), MemoryMailer (tests) and SwappableMailer (to
+// change mailers while running). examples/demo has a small mailer of its own.
 type Mailer interface {
 	SendCode(ctx context.Context, msg EmailCode) error
-}
-
-// RenderedEmail holds the subject, plain-text, and HTML bodies of an OTP message.
-type RenderedEmail struct {
-	Subject string
-	Text    string
-	HTML    string
-}
-
-// RenderCodeEmail produces clean plain-text and HTML bodies for a one-time code,
-// worded for its Purpose (in English: a Mailer that translates renders its own).
-func RenderCodeEmail(appName string, msg EmailCode) RenderedEmail {
-	if strings.TrimSpace(appName) == "" {
-		appName = "passgate"
-	}
-	mins := max(int(msg.TTL.Round(time.Minute)/time.Minute), 1)
-	kind, action := "sign-in", "sign in"
-	switch msg.Purpose {
-	case PurposeVerifyEmail:
-		kind, action = "verification", "verify your email address"
-	case PurposeChangeEmail:
-		kind, action = "verification", "confirm your new email address"
-	}
-	subject := fmt.Sprintf("Your %s %s code: %s", appName, kind, msg.Code)
-	text := fmt.Sprintf("Your %s %s code is: %s\n\nEnter it to %s. It expires in %d minutes.\nIf you did not request this code, you can ignore this message.\n",
-		appName, kind, msg.Code, action, mins)
-	escapedApp := html.EscapeString(appName)
-	escapedCode := html.EscapeString(msg.Code)
-	htmlBody := fmt.Sprintf(
-		`<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;color:#111;line-height:1.5">`+
-			`<p>Your %s %s code is:</p>`+
-			`<p style="font-size:28px;font-weight:700;letter-spacing:4px;margin:16px 0">%s</p>`+
-			`<p>Enter it to %s. It expires in %d minutes. If you did not request this code, you can ignore this message.</p>`+
-			`</body></html>`,
-		escapedApp, kind, escapedCode, action, mins,
-	)
-	return RenderedEmail{Subject: subject, Text: text, HTML: htmlBody}
 }
 
 // ValidateEmail normalizes and validates an email address for login.
@@ -167,7 +131,8 @@ func (m *MemoryMailer) All() []EmailCode {
 	return append([]EmailCode(nil), m.sent...)
 }
 
-// LogMailer writes sign-in codes to a logger (local development only).
+// LogMailer writes each code to a logger instead of sending it (local
+// development only).
 type LogMailer struct {
 	Log *slog.Logger
 }
@@ -177,7 +142,7 @@ func (l LogMailer) SendCode(_ context.Context, msg EmailCode) error {
 	if log == nil {
 		log = slog.Default()
 	}
-	log.Info("passgate sign-in code (log-only mailer)", "to", msg.To, "code", msg.Code, "ttl", msg.TTL.String())
+	log.Info("passgate code (log-only mailer)", "to", msg.To, "purpose", string(msg.Purpose), "locale", msg.Locale, "code", msg.Code, "ttl", msg.TTL.String())
 	return nil
 }
 

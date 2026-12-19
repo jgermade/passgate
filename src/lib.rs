@@ -12,8 +12,10 @@
 //! ## Feature flags
 //! - `axum` *(default)*: ready-to-mount [`axum::router`], [`axum::require_user`], and [`axum::require_step_up`] middleware.
 //! - `sqlite` *(default)*: built-in [`store::sqlite::SqliteStore`] backed by bundled SQLite with automatic migrations.
-//! - `smtp`: async [`SmtpMailer`] (Postfix, STARTTLS, implicit TLS, or plain localhost relay) powered by `lettre` + `rustls`.
-//! - `mailgun`: async [`MailgunMailer`] (US & EU regions) powered by `reqwest` + `rustls`.
+//!
+//! ## Email
+//! passgate sends one-time codes through a [`Mailer`] the application provides: it neither
+//! writes nor delivers emails itself. See `examples/demo.rs` for a small one.
 
 pub mod clock;
 pub mod config;
@@ -34,10 +36,7 @@ pub mod axum;
 pub use clock::{Clock, MockClock, SystemClock};
 pub use config::{AuthConfig, CookieNames, Factor, Limit, RateLimits};
 pub use dbsc::DbscInstructions;
-pub use email::{
-    CodePurpose, EmailCode, EmailTemplate, LogMailer, Mailer, MailerConfig, MemoryMailer,
-    RenderedEmail, SendmailMailer, SwappableMailer,
-};
+pub use email::{CodePurpose, EmailCode, LogMailer, Mailer, MemoryMailer, SwappableMailer};
 pub use error::{AuthError, Result};
 pub use service::{
     DbscRefreshOutcome, EmailPolicy, LoginOutcome, PassGate, PasswordSignupOutcome, SessionInfo,
@@ -49,9 +48,5 @@ pub use store::{
     TotpRecord, User, UserStore, normalize_email, normalize_username, validate_username,
 };
 
-#[cfg(feature = "mailgun")]
-pub use email::mailgun::{MailgunConfig, MailgunMailer, MailgunRegion};
-#[cfg(feature = "smtp")]
-pub use email::smtp::{SmtpConfig, SmtpMailer, SmtpTls};
 #[cfg(feature = "sqlite")]
 pub use store::sqlite::SqliteStore;

@@ -35,7 +35,7 @@ Defaults remain `[EmailOtp, Passkey]` primary with no 2FA and `[Passkey]` step-u
   - Re-sent cached challenges with a valid cryptographic signature receive `403` + a fresh challenge (revoking after > 3 consecutive stale retries); cryptographic failures immediately revoke the session and delete its stored public key (`401 Unauthorized` + `{"continue": false}` per W3C DBSC §8.8).
   - **30-second DBSC rotation grace window** across asynchronous bind/refresh rotations (cleared immediately on explicit logout or privilege rotation).
 - **Session lifecycle:** short-lived cookie (`5m`–`10m`, default `10m`) with `HttpOnly`, `Secure` (HTTPS), `SameSite=Lax`, `Path=/`, `Max-Age`, and `__Host-` prefix over HTTPS; inactivity timeout (`24h`); hard absolute ceiling (`7d`); active non-DBSC sessions slide forward within the idle and 7 d absolute ceilings while DBSC-bound sessions never slide on normal traffic; session ID, cookie token, and CSRF rotate on re-login, passkey/TOTP enrollment, password change, and step-up.
-- **Built-in email providers (Rust & Go):** `log`, `sendmail` (local Postfix `/usr/sbin/sendmail -i -t`), `smtp` (`starttls`, implicit `tls`, or plain localhost `none`), and `mailgun` (US & EU regions).
+- **Email is the application's:** passgate hands each one-time code to a `Mailer` the application implements (what the code is for, the account, the language asked for); the application writes the email and sends it however it sends mail. Included: a log-only mailer for development, an in-memory one for tests, and a swappable one. `examples/demo.rs` and `go/examples/demo` show a small mailer of their own.
 
 ---
 
@@ -45,11 +45,8 @@ Defaults remain `[EmailOtp, Passkey]` primary with no 2FA and `[Passkey]` step-u
 
 ```toml
 [dependencies]
-# Default (axum + sqlite + sendmail/log mailers):
+# Default (axum + sqlite):
 passgate = "0.1"
-
-# Enable SMTP (Postfix/relays) and/or Mailgun HTTP API:
-# passgate = { version = "0.1", features = ["smtp", "mailgun"] }
 
 # Core-only without Axum or SQLite:
 # passgate = { version = "0.1", default-features = false }
@@ -60,7 +57,7 @@ passgate = "0.1"
 ```rust
 use std::sync::Arc;
 use axum::{Extension, Json, Router, middleware, routing::post};
-use passgate::{AuthConfig, EmailTemplate, Factor, MailerConfig, PassGate, SqliteStore};
+use passgate::{AuthConfig, EmailCode, Factor, Mailer, PassGate, SqliteStore};
 use passgate::axum::{Authenticated, require_step_up, require_user};
 
 #[tokio::main]
@@ -77,11 +74,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     cfg.require_email_verification = true;
 
     let store = Arc::new(SqliteStore::open("auth.db")?);
-    let mailer_cfg: MailerConfig = serde_json::from_str(r#"{
-        "type": "sendmail",
-        "from": "My App <no-reply@example.com>"
-    }"#)?;
-    let mailer = Arc::new(mailer_cfg.build(EmailTemplate::new("My App", None))?);
+    let mailer = Arc::new(MyMailer); // yours: writes and sends each code's email
     let auth = Arc::new(PassGate::new(cfg, store, mailer)?);
 
     let sensitive_app_routes = Router::new()
@@ -101,7 +94,20 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 async fn add_ssh_key(Extension(authed): Extension<Authenticated>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true, "user": authed.user.account_label() }))
 }
+
+struct MyMailer;
+
+#[async_trait::async_trait]
+impl Mailer for MyMailer {
+    async fn send_code(&self, msg: EmailCode) -> passgate::Result<()> {
+        // Word it for msg.purpose in msg.locale, then send it with your SMTP client,
+        // email API or queue.
+        todo!("send {} to {}", msg.code, msg.to)
+    }
+}
 ```
+
+`cargo run --example demo` starts a server whose mailer prints each email in the terminal.
 
 ### Your own routes
 
@@ -157,17 +163,15 @@ The Go implementation mirrors the Rust crate's security model, composable factor
 
 - `github.com/jgermade/passgate/go` (`package passgate`) — core `Service`, `Config`, `Factor`, `Store` interface + `MemoryStore`, `Mailer` interface + `LogMailer`/`MemoryMailer`, password hashing, TOTP, DBSC, WebAuthn passkeys, step-up, and `net/http` handlers & middleware.
 - `github.com/jgermade/passgate/go/sqlite` (`package sqlite`) — pure-Go SQLite `Store` backed by `modernc.org/sqlite` with automatic migrations and WAL mode.
-- `github.com/jgermade/passgate/go/mailer` (`package mailer`) — built-in `Sendmail` (Postfix), `SMTP` (`starttls`/`tls`/`none`), and `Mailgun` (US/EU) mailers plus `mailer.Config.Build()`.
 
 ### Installation
 
 ```bash
 go get github.com/jgermade/passgate/go
 go get github.com/jgermade/passgate/go/sqlite
-go get github.com/jgermade/passgate/go/mailer
 ```
 
-### Quickstart with `net/http` + SQLite + Mailer
+### Quickstart with `net/http` + SQLite
 
 ```go
 package main
@@ -179,7 +183,6 @@ import (
 	"net/http"
 
 	passgate "github.com/jgermade/passgate/go"
-	"github.com/jgermade/passgate/go/mailer"
 	"github.com/jgermade/passgate/go/sqlite"
 )
 
@@ -199,16 +202,8 @@ func main() {
 	}
 	defer store.Close()
 
-	m, err := (mailer.Config{
-		Provider: mailer.ProviderSendmail,
-		AppName:  "My App",
-		From:     "My App <no-reply@example.com>",
-	}).Build()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	svc, err := passgate.New(cfg, store, m)
+	// myMailer is yours: a passgate.Mailer that writes and sends each code's email.
+	svc, err := passgate.New(cfg, store, myMailer{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -229,6 +224,8 @@ func main() {
 	log.Fatal(http.ListenAndServe("127.0.0.1:3000", mux))
 }
 ```
+
+`go run ./go/examples/demo` starts a server whose mailer prints each email in the terminal.
 
 ### Any router in Go
 
@@ -326,9 +323,9 @@ In Go a zero field takes its default.
 (`purpose`: sign-in, second factor, verifying a new account's address, confirming a changed
 address), which account it is for when there is one (`user_id` / `UserID`), and the language
 the request asked in (`locale`: the JSON body's `"locale"`, else the first tag of
-`Accept-Language`; the service methods take it as an argument). The built-in templates word
-each purpose in English; a `Mailer` of your own can translate. To change mail settings while
-the service runs, give it a `SwappableMailer` and `set` / `Set` another mailer on it.
+`Accept-Language`; the service methods take it as an argument). Your `Mailer` words and
+translates each email. To change mailers while the service runs, give passgate a
+`SwappableMailer` and `set` / `Set` another mailer on it.
 
 ## HTTP Endpoints
 
@@ -421,8 +418,6 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings
 cargo test --all-features
 cargo test --no-default-features
-cargo test --no-default-features --features smtp
-cargo test --no-default-features --features mailgun
 cargo package
 
 # Go

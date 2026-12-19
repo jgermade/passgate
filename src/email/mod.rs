@@ -1,12 +1,4 @@
-#[cfg(feature = "mailgun")]
-pub mod mailgun;
-#[cfg(feature = "smtp")]
-pub mod smtp;
-
 use std::collections::HashMap;
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,8 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::crypto::random_token;
-use crate::error::{AuthError, Result};
+use crate::error::Result;
 
 /// What a code sent by email is for, so a [`Mailer`] can word each kind of email.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -82,102 +73,12 @@ impl EmailCode {
     }
 }
 
-/// Rendered OTP email content (subject, plain text, and HTML bodies).
-#[derive(Debug, Clone)]
-pub struct RenderedEmail {
-    pub subject: String,
-    pub text: String,
-    pub html: String,
-}
-
-/// Customizable renderer for OTP sign-in emails.
-#[derive(Debug, Clone)]
-pub struct EmailTemplate {
-    /// Application display name (e.g. `"My App"`).
-    pub app_name: String,
-    /// Optional site URL included as context in the email body.
-    pub site_url: Option<String>,
-}
-
-impl EmailTemplate {
-    /// Create a template with `app_name` and optional `site_url`.
-    pub fn new(app_name: impl Into<String>, site_url: Option<String>) -> Self {
-        Self {
-            app_name: app_name.into(),
-            site_url,
-        }
-    }
-
-    /// Render an [`EmailCode`] into subject, plain text, and HTML bodies.
-    pub fn render(&self, msg: &EmailCode) -> RenderedEmail {
-        let mins = (msg.ttl.as_secs() / 60).max(1);
-        let (kind, action) = match msg.purpose {
-            CodePurpose::SignIn | CodePurpose::SecondFactor => ("sign-in", "sign in"),
-            CodePurpose::VerifyEmail => ("verification", "verify your email address"),
-            CodePurpose::ChangeEmail => ("verification", "confirm your new email address"),
-        };
-        let subject = format!("{} is your {} {kind} code", msg.code, self.app_name);
-        let site_line = self
-            .site_url
-            .as_deref()
-            .map(|u| format!(" at {u}"))
-            .unwrap_or_default();
-        let text = format!(
-            "Your {} {kind} code is: {}\n\nEnter this code to {action}{}.\nThis code expires in {} minutes.\n\nIf you did not request this code, you can safely ignore this email.\n",
-            self.app_name, msg.code, site_line, mins
-        );
-
-        let app_html = html_escape(&self.app_name);
-        let code_html = html_escape(&msg.code);
-        let site_html = self
-            .site_url
-            .as_deref()
-            .map(|u| format!(" at <strong>{}</strong>", html_escape(u)))
-            .unwrap_or_default();
-        let html = format!(
-            "<!doctype html><html><body style=\"font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#111\">\
-             <h2 style=\"margin:0 0 12px\">Your {app_html} {kind} code</h2>\
-             <p>Enter this code to {action}{site_html}:</p>\
-             <p style=\"font-size:28px;font-weight:700;letter-spacing:4px;margin:16px 0\">{code_html}</p>\
-             <p style=\"color:#555;font-size:14px\">This code expires in {mins} minutes. If you did not ask for it, you can safely ignore this email.</p>\
-             </body></html>"
-        );
-        RenderedEmail {
-            subject,
-            text,
-            html,
-        }
-    }
-}
-
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-pub(crate) fn ensure_no_header_injection(field: &str, value: &str) -> Result<()> {
-    if value.contains('\r') || value.contains('\n') || value.contains('\0') {
-        return Err(AuthError::InvalidInput(format!(
-            "invalid characters in email {field}"
-        )));
-    }
-    Ok(())
-}
-
-/// Outbound email delivery trait for OTP sign-in codes.
+/// Delivers the one-time codes passgate sends by email. passgate neither writes nor sends
+/// emails itself: the application implements this, wording each email for its
+/// [`CodePurpose`] and [`EmailCode::locale`] and sending it however it sends mail.
 ///
-/// Built-in implementations include [`LogMailer`], [`MemoryMailer`], [`SendmailMailer`],
-/// [`smtp::SmtpMailer`] (feature `smtp`), and [`mailgun::MailgunMailer`] (feature `mailgun`).
+/// Included: [`LogMailer`] (development), [`MemoryMailer`] (tests) and [`SwappableMailer`]
+/// (to change mailers while running). `examples/demo.rs` has a small mailer of its own.
 #[async_trait]
 pub trait Mailer: Send + Sync {
     async fn send_code(&self, msg: EmailCode) -> Result<()>;
@@ -229,153 +130,27 @@ impl Mailer for SwappableMailer {
     }
 }
 
-/// Unified, serde-friendly configuration for constructing a [`Mailer`] from YAML/TOML/JSON.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum MailerConfig {
-    /// Local development only: writes OTP codes to stderr instead of sending emails.
-    Log,
-    /// Local Postfix / Sendmail binary (defaults to `/usr/sbin/sendmail`).
-    Sendmail {
-        from: String,
-        #[serde(default)]
-        path: Option<PathBuf>,
-    },
-    /// SMTP relay (Postfix, STARTTLS, implicit TLS, or plain localhost relay).
-    #[cfg(feature = "smtp")]
-    Smtp(smtp::SmtpConfig),
-    /// Mailgun HTTP API (US or EU region).
-    #[cfg(feature = "mailgun")]
-    Mailgun(mailgun::MailgunConfig),
-}
-
-impl MailerConfig {
-    /// Validate and build a boxed [`Mailer`] from this configuration.
-    pub fn build(&self, template: EmailTemplate) -> Result<Box<dyn Mailer>> {
-        match self {
-            Self::Log => Ok(Box::new(LogMailer::new(template))),
-            Self::Sendmail { from, path } => Ok(Box::new(SendmailMailer::new(
-                from.clone(),
-                path.clone()
-                    .unwrap_or_else(|| PathBuf::from("/usr/sbin/sendmail")),
-                template,
-            )?)),
-            #[cfg(feature = "smtp")]
-            Self::Smtp(cfg) => Ok(Box::new(smtp::SmtpMailer::new(cfg.clone(), template)?)),
-            #[cfg(feature = "mailgun")]
-            Self::Mailgun(cfg) => Ok(Box::new(mailgun::MailgunMailer::new(
-                cfg.clone(),
-                template,
-            )?)),
-        }
-    }
-}
-
-/// Development [`Mailer`] that prints OTP codes to stderr (never use in production).
-#[derive(Debug, Clone)]
-pub struct LogMailer {
-    template: EmailTemplate,
-}
+/// Development [`Mailer`] that prints each code to stderr instead of sending it (never use
+/// in production).
+#[derive(Debug, Clone, Default)]
+pub struct LogMailer;
 
 impl LogMailer {
-    pub fn new(template: EmailTemplate) -> Self {
-        Self { template }
+    pub fn new() -> Self {
+        Self
     }
 }
 
 #[async_trait]
 impl Mailer for LogMailer {
     async fn send_code(&self, msg: EmailCode) -> Result<()> {
-        let rendered = self.template.render(&msg);
         eprintln!(
-            "[passgate:log-mailer] to={} subject={:?} code={}",
-            msg.to, rendered.subject, msg.code
+            "[passgate:log-mailer] to={} purpose={} locale={} code={}",
+            msg.to,
+            msg.purpose.as_str(),
+            msg.locale.as_deref().unwrap_or("-"),
+            msg.code
         );
-        Ok(())
-    }
-}
-
-/// Local Sendmail / Postfix submission mailer invoking `/usr/sbin/sendmail -t -i`
-/// (or a custom binary path) without requiring an open SMTP port or password.
-#[derive(Debug, Clone)]
-pub struct SendmailMailer {
-    from: String,
-    path: PathBuf,
-    template: EmailTemplate,
-}
-
-impl SendmailMailer {
-    /// Create a [`SendmailMailer`] with sender header `from` and binary `path`.
-    pub fn new(from: String, path: PathBuf, template: EmailTemplate) -> Result<Self> {
-        let from = from.trim().to_string();
-        if from.is_empty() {
-            return Err(AuthError::InvalidConfig(
-                "sendmail from address is required".into(),
-            ));
-        }
-        ensure_no_header_injection("from", &from)?;
-        Ok(Self {
-            from,
-            path,
-            template,
-        })
-    }
-
-    /// Format an RFC 5322 `multipart/alternative` message for sendmail stdin.
-    pub fn format_message(&self, msg: &EmailCode) -> Result<String> {
-        ensure_no_header_injection("to", &msg.to)?;
-        let rendered = self.template.render(msg);
-        ensure_no_header_injection("subject", &rendered.subject)?;
-        let boundary = format!("passgate-{}", random_token(12));
-        Ok(format!(
-            "From: {}\r\n\
-             To: {}\r\n\
-             Subject: {}\r\n\
-             MIME-Version: 1.0\r\n\
-             Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\
-             \r\n\
-             --{boundary}\r\n\
-             Content-Type: text/plain; charset=utf-8\r\n\
-             \r\n\
-             {}\r\n\
-             --{boundary}\r\n\
-             Content-Type: text/html; charset=utf-8\r\n\
-             \r\n\
-             {}\r\n\
-             --{boundary}--\r\n",
-            self.from, msg.to, rendered.subject, rendered.text, rendered.html
-        ))
-    }
-}
-
-#[async_trait]
-impl Mailer for SendmailMailer {
-    async fn send_code(&self, msg: EmailCode) -> Result<()> {
-        let raw = self.format_message(&msg)?;
-        let mut child = Command::new(&self.path)
-            .args(["-t", "-i"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| AuthError::Mailer(format!("spawn {}: {e}", self.path.display())))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(raw.as_bytes())
-                .map_err(|e| AuthError::Mailer(format!("write sendmail stdin: {e}")))?;
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| AuthError::Mailer(format!("wait sendmail: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AuthError::Mailer(format!(
-                "sendmail exited with {}: {}",
-                output.status,
-                stderr.trim()
-            )));
-        }
         Ok(())
     }
 }
