@@ -58,9 +58,9 @@ pub struct AuthConfig {
     pub cookie_base_name: String,
     /// Short-lived session cookie TTL (`5m` to `10m`; default `10m`).
     pub session_cookie_ttl: Duration,
-    /// Inactivity timeout (`>= session_cookie_ttl`; default `1h`).
+    /// Inactivity timeout (`>= session_cookie_ttl`; default `24h`).
     pub session_idle_ttl: Duration,
-    /// Absolute maximum session lifetime from sign-in (`>= session_idle_ttl`; default `12h`).
+    /// Absolute maximum session lifetime from sign-in (`>= session_idle_ttl`; default `7d`).
     pub session_max_ttl: Duration,
     /// Email OTP code TTL (`1m` to `1h`; default `10m`).
     pub email_code_ttl: Duration,
@@ -135,8 +135,8 @@ impl AuthConfig {
             secret,
             cookie_base_name: "passgate".to_string(),
             session_cookie_ttl: Duration::from_secs(10 * 60),
-            session_idle_ttl: Duration::from_secs(60 * 60),
-            session_max_ttl: Duration::from_secs(12 * 60 * 60),
+            session_idle_ttl: Duration::from_secs(24 * 60 * 60),
+            session_max_ttl: Duration::from_secs(7 * 24 * 60 * 60),
             email_code_ttl: Duration::from_secs(10 * 60),
             dbsc_challenge_ttl: Duration::from_secs(2 * 60),
             step_up_ttl: Duration::from_secs(2 * 60),

@@ -34,7 +34,7 @@ Defaults remain `[EmailOtp, Passkey]` primary with no 2FA and `[Passkey]` step-u
   - `POST /auth/dbsc/refresh` issues single-use, expiring (`2m`) challenges (`403` + `Secure-Session-Challenge`), rejects embedded `jwk` on refresh, and rotates the short-lived cookie only upon valid signature verification.
   - Re-sent cached challenges with a valid cryptographic signature receive `403` + a fresh challenge (revoking after > 3 consecutive stale retries); cryptographic failures immediately revoke the session and delete its stored public key (`401 Unauthorized` + `{"continue": false}` per W3C DBSC §8.8).
   - **30-second DBSC rotation grace window** across asynchronous bind/refresh rotations (cleared immediately on explicit logout or privilege rotation).
-- **Session lifecycle:** short-lived cookie (`5m`–`10m`, default `10m`) with `HttpOnly`, `Secure` (HTTPS), `SameSite=Lax`, `Path=/`, `Max-Age`, and `__Host-` prefix over HTTPS; inactivity timeout (`1h`); hard absolute ceiling (`12h`); active non-DBSC sessions slide forward within the idle and 12 h absolute ceilings while DBSC-bound sessions never slide on normal traffic; session ID, cookie token, and CSRF rotate on re-login, passkey/TOTP enrollment, password change, and step-up.
+- **Session lifecycle:** short-lived cookie (`5m`–`10m`, default `10m`) with `HttpOnly`, `Secure` (HTTPS), `SameSite=Lax`, `Path=/`, `Max-Age`, and `__Host-` prefix over HTTPS; inactivity timeout (`24h`); hard absolute ceiling (`7d`); active non-DBSC sessions slide forward within the idle and 7 d absolute ceilings while DBSC-bound sessions never slide on normal traffic; session ID, cookie token, and CSRF rotate on re-login, passkey/TOTP enrollment, password change, and step-up.
 - **Built-in email providers (Rust & Go):** `log`, `sendmail` (local Postfix `/usr/sbin/sendmail -i -t`), `smtp` (`starttls`, implicit `tls`, or plain localhost `none`), and `mailgun` (US & EU regions).
 
 ---
@@ -231,7 +231,7 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` (Go) ex
 - **Session fixation & CSRF:** only SHA-256 hashes of tokens are stored; cookies use `__Host-`, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, and `Max-Age`; state changes check both `Origin` and constant-time `X-CSRF-Token`; session IDs rotate on re-login, passkey/TOTP enrollment, password change, and step-up.
 
 **What `passgate` does not protect against:**
-- **Browser support for DBSC:** currently implemented in Chromium-based browsers (Chrome/Edge with TPM or Secure Enclave). Firefox and Safari fall back to short cookies that slide during active use within the idle (`1h`) and absolute (`12h`) ceilings, without hardware key binding.
+- **Browser support for DBSC:** currently implemented in Chromium-based browsers (Chrome/Edge with TPM or Secure Enclave). Firefox and Safari fall back to short cookies that slide during active use within the idle (`24h`) and absolute (`7d`) ceilings, without hardware key binding.
 - **Standalone TOTP-only login scale:** TOTP without email/username is designed for single-user or small-team apps; as user count grows, occasional 6-digit collisions within the same 30 s window are rejected safely (requiring the user to wait for the next 30 s code).
 - **Active malware on the same device/browser:** DBSC stops cookie export to another machine, not malware running live inside the user's browser.
 

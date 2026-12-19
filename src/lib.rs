@@ -6,7 +6,7 @@
 //! - **TOTP (RFC 6238)** (AES-256-GCM encrypted secrets at rest, anti-replay per 30 s step, single-use recovery codes, usable as standalone passwordless login without email/username, as 2FA, or for step-up).
 //! - **WebAuthn Passkeys** (resident keys, discoverable login, `UserVerificationPolicy::Required`, exact origin validation, signature counter checks, usable as primary, 2FA, or step-up).
 //! - **Device Bound Session Credentials (DBSC)** (`Secure-Session-Registration`, `Secure-Session-Challenge`, `Secure-Session-Response`, `ES256` & `RS256` JWK verification, single-use expiring challenges, immediate session + public key revocation on verification failure, 30 s rotation grace window, graceful sliding short-cookie fallback for non-DBSC browsers).
-//! - **Short-lived session cookies** (5–10 min, `__Host-` prefix over HTTPS, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, `Max-Age`) with **inactivity** (`1h`) and **absolute** (`12h`) ceilings, plus **session ID rotation** on re-login and privilege elevation.
+//! - **Short-lived session cookies** (5–10 min, `__Host-` prefix over HTTPS, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, `Max-Age`) with **inactivity** (`24h`) and **absolute** (`7d`) ceilings, plus **session ID rotation** on re-login and privilege elevation.
 //! - **Step-up verification** (recent, single-use passkey or TOTP confirmation) for sensitive operations.
 //!
 //! ## Feature flags

@@ -447,7 +447,11 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 	ctx := context.Background()
 	clk := newTestClock()
 	store := passgate.NewMemoryStore()
-	svc, err := passgate.New(testConfig("https://app.example.com"), store, passgate.NewMemoryMailer(), passgate.WithClock(clk.Now))
+	cfg := testConfig("https://app.example.com")
+	if cfg.SessionIdleTTL != 24*time.Hour || cfg.SessionMaxTTL != 7*24*time.Hour {
+		t.Fatalf("unexpected default TTLs: idle=%v max=%v", cfg.SessionIdleTTL, cfg.SessionMaxTTL)
+	}
+	svc, err := passgate.New(cfg, store, passgate.NewMemoryMailer(), passgate.WithClock(clk.Now))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,9 +467,9 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 		t.Fatalf("idle non-DBSC survived 10m: %v", err)
 	}
 
-	// Active non-DBSC session slides past 10m while active, but hard-expires at 12h.
+	// Active non-DBSC session slides past 10m while active, but hard-expires at 7d.
 	active, _ := svc.StartSession(ctx, u, "")
-	for step := 1; step <= 119; step++ {
+	for step := 1; step <= 1679; step++ {
 		clk.Advance(6 * time.Minute)
 		sess, _, err := svc.AuthenticateCookie(ctx, active.CookieToken)
 		if err != nil || !sess.CookieExtended {
@@ -474,7 +478,7 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 	}
 	clk.Advance(7 * time.Minute)
 	if _, _, err := svc.AuthenticateCookie(ctx, active.CookieToken); !errors.Is(err, passgate.ErrUnauthenticated) {
-		t.Fatalf("active non-DBSC survived 12h absolute cap: %v", err)
+		t.Fatalf("active non-DBSC survived 7d absolute cap: %v", err)
 	}
 
 	// Wrong key immediately revokes DBSC session and deletes stored key.

@@ -455,13 +455,12 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
     let clock = Arc::new(MockClock::now());
     let store = Arc::new(MemoryStore::new());
     let mailer = Arc::new(MemoryMailer::new());
-    let auth = PassGate::new(
-        test_config("https://app.example.com"),
-        store.clone(),
-        mailer,
-    )
-    .unwrap()
-    .with_clock(clock.clone());
+    let cfg = test_config("https://app.example.com");
+    assert_eq!(cfg.session_idle_ttl, Duration::from_secs(24 * 60 * 60));
+    assert_eq!(cfg.session_max_ttl, Duration::from_secs(7 * 24 * 60 * 60));
+    let auth = PassGate::new(cfg, store.clone(), mailer)
+        .unwrap()
+        .with_clock(clock.clone());
     let user = store
         .ensure_user("alice@example.com", clock.now_unix())
         .await
@@ -474,9 +473,9 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
     assert!(auth.authenticate_cookie(&plain.cookie_token).await.is_err());
 
     // 1b) Active non-DBSC session slides on activity past 10m, but still
-    // hard-expires at the 12h absolute ceiling.
+    // hard-expires at the 7d absolute ceiling.
     let active_plain = auth.start_session(&user, None).await.unwrap();
-    for step in 1..=119 {
+    for step in 1..=1679 {
         clock.advance(Duration::from_secs(6 * 60));
         let (sess, _) = auth
             .authenticate_cookie(&active_plain.cookie_token)
@@ -565,7 +564,7 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
             .is_err()
     );
 
-    // 4) Hard 12h absolute ceiling stops DBSC refresh even while active.
+    // 4) Hard 7d absolute ceiling stops DBSC refresh even while active (within 24h idle).
     let s3 = auth.start_session(&user, None).await.unwrap();
     let reg_ch3 = extract_reg_challenge(s3.dbsc_registration_header.as_deref().unwrap());
     let (_, _, inst3) = auth
@@ -576,13 +575,13 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
         .await
         .unwrap();
     let dbsc_id3 = inst3.session_identifier.unwrap();
-    for _ in 0..23 {
-        clock.advance(Duration::from_secs(30 * 60));
+    for _ in 0..13 {
+        clock.advance(Duration::from_secs(12 * 60 * 60));
         let ch = match auth.dbsc_refresh(&dbsc_id3, None).await.unwrap() {
             DbscRefreshOutcome::Challenge { header_value } => {
                 extract_refresh_challenge(&header_value)
             }
-            other => panic!("expected challenge within 12h, got {other:?}"),
+            other => panic!("expected challenge within 7d, got {other:?}"),
         };
         let res = auth
             .dbsc_refresh(
@@ -593,7 +592,7 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
             .unwrap();
         assert!(matches!(res, DbscRefreshOutcome::Refreshed { .. }));
     }
-    clock.advance(Duration::from_secs(31 * 60));
+    clock.advance(Duration::from_secs(13 * 60 * 60));
     let past_max = auth.dbsc_refresh(&dbsc_id3, None).await.unwrap();
     assert!(matches!(past_max, DbscRefreshOutcome::Terminated { .. }));
 }

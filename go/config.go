@@ -53,9 +53,9 @@ type Config struct {
 
 	// SessionCookieTTL is the short-lived cookie lifetime (5m to 10m; default 10m).
 	SessionCookieTTL time.Duration
-	// SessionIdleTTL is the inactivity timeout (>= SessionCookieTTL; default 1h).
+	// SessionIdleTTL is the inactivity timeout (>= SessionCookieTTL; default 24h).
 	SessionIdleTTL time.Duration
-	// SessionMaxTTL is the absolute session lifetime from sign-in (>= SessionIdleTTL; default 12h).
+	// SessionMaxTTL is the absolute session lifetime from sign-in (>= SessionIdleTTL; default 7d).
 	SessionMaxTTL time.Duration
 
 	// EmailCodeTTL is how long an email OTP code remains valid (1m to 1h; default 10m).
@@ -130,8 +130,8 @@ func DefaultConfig(publicURL, rpName string, secret []byte) Config {
 		Secret:                   append([]byte(nil), secret...),
 		CookieBaseName:           "passgate",
 		SessionCookieTTL:         10 * time.Minute,
-		SessionIdleTTL:           time.Hour,
-		SessionMaxTTL:            12 * time.Hour,
+		SessionIdleTTL:           24 * time.Hour,
+		SessionMaxTTL:            7 * 24 * time.Hour,
 		EmailCodeTTL:             10 * time.Minute,
 		DBSCChallengeTTL:         2 * time.Minute,
 		StepUpTTL:                2 * time.Minute,
@@ -155,10 +155,10 @@ func (c *Config) applyDefaults() {
 		c.SessionCookieTTL = 10 * time.Minute
 	}
 	if c.SessionIdleTTL == 0 {
-		c.SessionIdleTTL = time.Hour
+		c.SessionIdleTTL = 24 * time.Hour
 	}
 	if c.SessionMaxTTL == 0 {
-		c.SessionMaxTTL = 12 * time.Hour
+		c.SessionMaxTTL = 7 * 24 * time.Hour
 	}
 	if c.EmailCodeTTL == 0 {
 		c.EmailCodeTTL = 10 * time.Minute
