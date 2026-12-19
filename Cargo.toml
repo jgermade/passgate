@@ -43,7 +43,9 @@ http = { version = "1", optional = true }
 tower = { version = "0.5", optional = true }
 
 # Optional SQLite store backend
-rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+# A range, so a host that pins a newer rusqlite in the same build resolves one `libsqlite3-sys`
+# (it links `sqlite3`, and Cargo allows a single crate that does).
+rusqlite = { version = ">=0.37, <0.41", features = ["bundled"], optional = true }
 
 # Optional SMTP mailer (Postfix, STARTTLS, implicit TLS, or plain local relay)
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls-tls"], optional = true }

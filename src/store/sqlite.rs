@@ -122,9 +122,11 @@ impl SqliteStore {
         )
         .map_err(map_err)?;
 
-        let version: usize = conn
+        // Read as `i64`: rusqlite 0.38 and later no longer read a `usize`.
+        let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(map_err)?;
+        let version = usize::try_from(version).unwrap_or(0);
         if version < MIGRATIONS.len() {
             conn.execute_batch("PRAGMA foreign_keys = OFF;")
                 .map_err(map_err)?;

@@ -47,6 +47,13 @@ jobs:
           cargo test --no-default-features
           cargo test --no-default-features --features smtp
           cargo test --no-default-features --features mailgun
+      - name: Tests with the oldest and newest rusqlite in range
+        # Cargo.toml allows a range so a host's own rusqlite can be the one built.
+        run: |
+          cargo update -p rusqlite --precise 0.37.0
+          cargo test --features sqlite
+          cargo update -p rusqlite
+          cargo test --features sqlite
       - name: Build & package crate
         run: |
           set -euo pipefail
