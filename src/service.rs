@@ -14,7 +14,9 @@ use crate::dbsc::{
     format_challenge_header, format_registration_header, unquote_sf_string, verify_refresh_proof,
     verify_registration_proof,
 };
-use crate::email::{CodeCheck, CodeStore, EmailCode, EmailFlow, Mailer, validate_email};
+use crate::email::{
+    CodeCheck, CodePurpose, CodeStore, EmailCode, EmailFlow, Mailer, validate_email,
+};
 use crate::error::{AuthError, Result};
 use crate::passkeys::{CeremonyCookie, PasskeyEngine};
 use crate::password::{hash_password, validate_password, verify_dummy_password, verify_password};
@@ -352,6 +354,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         &self,
         raw_identifier: &str,
         client_ip: &str,
+        locale: Option<&str>,
     ) -> Result<(String, String)> {
         if !self.cfg.allows_primary(Factor::EmailOtp) {
             return Err(AuthError::NotFound);
@@ -418,6 +421,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                     to: target_email.clone(),
                     code,
                     ttl: self.cfg.email_code_ttl,
+                    purpose: CodePurpose::SignIn,
+                    locale: locale.map(str::to_string),
+                    user_id: existing_user.as_ref().map(|u| u.id),
                 })
                 .await?;
         }
@@ -551,6 +557,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         raw_username: Option<&str>,
         password: &str,
         client_ip: &str,
+        locale: Option<&str>,
         previous_session_token: Option<&str>,
     ) -> Result<PasswordSignupOutcome> {
         if !self.cfg.allow_password_signup {
@@ -637,6 +644,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                     to: target.clone(),
                     code,
                     ttl: self.cfg.email_code_ttl,
+                    purpose: CodePurpose::VerifyEmail,
+                    locale: locale.map(str::to_string),
+                    user_id: Some(user.id),
                 })
                 .await?;
             let verify_cookie =
@@ -860,6 +870,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         &self,
         mfa_cookie: &str,
         client_ip: &str,
+        locale: Option<&str>,
     ) -> Result<(String, String)> {
         let flow = self.verify_mfa_flow(mfa_cookie, Factor::EmailOtp)?;
         let user = self.store.user_by_id(flow.user_id).await?;
@@ -883,6 +894,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 to: user.email.clone(),
                 code,
                 ttl: self.cfg.email_code_ttl,
+                purpose: CodePurpose::SecondFactor,
+                locale: locale.map(str::to_string),
+                user_id: Some(user.id),
             })
             .await?;
         let signed = self

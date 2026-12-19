@@ -303,6 +303,14 @@ below serve the same.
 
 In Go a zero field takes its default.
 
+**Emails in your words and language.** Each code a `Mailer` receives says what it is for
+(`purpose`: sign-in, second factor, verifying a new account's address, confirming a changed
+address), which account it is for when there is one (`user_id` / `UserID`), and the language
+the request asked in (`locale`: the JSON body's `"locale"`, else the first tag of
+`Accept-Language`; the service methods take it as an argument). The built-in templates word
+each purpose in English; a `Mailer` of your own can translate. To change mail settings while
+the service runs, give it a `SwappableMailer` and `set` / `Set` another mailer on it.
+
 ## HTTP Endpoints
 
 Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Routes()` (Go) expose the exact same contract at these default paths (mount the handlers elsewhere as above):

@@ -35,8 +35,8 @@ pub use clock::{Clock, MockClock, SystemClock};
 pub use config::{AuthConfig, CookieNames, Factor, Limit, RateLimits};
 pub use dbsc::DbscInstructions;
 pub use email::{
-    EmailCode, EmailTemplate, LogMailer, Mailer, MailerConfig, MemoryMailer, RenderedEmail,
-    SendmailMailer,
+    CodePurpose, EmailCode, EmailTemplate, LogMailer, Mailer, MailerConfig, MemoryMailer,
+    RenderedEmail, SendmailMailer, SwappableMailer,
 };
 pub use error::{AuthError, Result};
 pub use service::{

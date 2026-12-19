@@ -604,6 +604,27 @@ where
     next.run(req).await
 }
 
+/// The language a request asks in: the body's `locale` when it says, else the first tag of
+/// `Accept-Language` (a BCP 47 tag of letters, digits and hyphens, at most 35 characters).
+fn locale_of(body: Option<&str>, headers: &HeaderMap) -> Option<String> {
+    let header = headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.split(';').next().unwrap_or_default());
+    [body, header]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|tag| {
+            !tag.is_empty()
+                && *tag != "*"
+                && tag.len() <= 35
+                && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        .map(str::to_string)
+}
+
 fn client_ip_from_headers(headers: &HeaderMap) -> &str {
     headers
         .get("x-forwarded-for")
@@ -686,6 +707,8 @@ pub struct EmailLoginReq {
     identifier: String,
     #[serde(default)]
     username: String,
+    #[serde(default)]
+    locale: Option<String>,
 }
 
 impl EmailLoginReq {
@@ -707,7 +730,11 @@ pub async fn handle_email_login<S: AuthStore, M: Mailer>(
     Json(req): Json<EmailLoginReq>,
 ) -> Response {
     let client_ip = client_ip_from_headers(&headers);
-    match auth.start_email_login(req.identifier(), client_ip).await {
+    let locale = locale_of(req.locale.as_deref(), &headers);
+    match auth
+        .start_email_login(req.identifier(), client_ip, locale.as_deref())
+        .await
+    {
         Ok((email, flow_cookie)) => {
             let names = auth.config().cookie_names();
             let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
@@ -853,6 +880,8 @@ pub struct PasswordRegisterReq {
     #[serde(default)]
     username: Option<String>,
     password: String,
+    #[serde(default)]
+    locale: Option<String>,
 }
 
 /// Password sign-up, sending the ownership code when email verification is on. Behind [`require_same_origin`].
@@ -870,6 +899,7 @@ pub async fn handle_password_register<S: AuthStore, M: Mailer>(
             req.username.as_deref(),
             &req.password,
             client_ip,
+            locale_of(req.locale.as_deref(), &headers).as_deref(),
             prev_session.as_deref(),
         )
         .await
@@ -974,7 +1004,11 @@ pub async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
         return map_error(AuthError::Unauthenticated);
     };
     let client_ip = client_ip_from_headers(&headers);
-    match auth.start_mfa_email(&mfa_cookie, client_ip).await {
+    let locale = locale_of(None, &headers);
+    match auth
+        .start_mfa_email(&mfa_cookie, client_ip, locale.as_deref())
+        .await
+    {
         Ok((email, mfa_email_cookie)) => {
             let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
             resp.headers_mut().append(

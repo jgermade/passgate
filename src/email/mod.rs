@@ -18,12 +18,67 @@ use subtle::ConstantTimeEq;
 use crate::crypto::random_token;
 use crate::error::{AuthError, Result};
 
-/// Sign-in OTP email payload passed to a [`Mailer`] implementation.
+/// What a code sent by email is for, so a [`Mailer`] can word each kind of email.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodePurpose {
+    /// Signing in by email code.
+    SignIn,
+    /// A second factor after the first.
+    SecondFactor,
+    /// Proving a new account's address (password sign-up).
+    VerifyEmail,
+    /// Proving the address an account is changing to.
+    ChangeEmail,
+}
+
+impl CodePurpose {
+    /// `"sign_in"`, `"second_factor"`, `"verify_email"` or `"change_email"`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SignIn => "sign_in",
+            Self::SecondFactor => "second_factor",
+            Self::VerifyEmail => "verify_email",
+            Self::ChangeEmail => "change_email",
+        }
+    }
+}
+
+/// A code to send by email, passed to a [`Mailer`] implementation: to whom, what for, and in
+/// which language the person asked for it (so each application words and translates its own
+/// emails).
 #[derive(Debug, Clone)]
 pub struct EmailCode {
     pub to: String,
     pub code: String,
     pub ttl: Duration,
+    /// What the code is for.
+    pub purpose: CodePurpose,
+    /// The language the request asked in (a BCP 47 tag such as `"es"` or `"pt-BR"`), when it
+    /// said: the request body's `locale`, or else its `Accept-Language`.
+    pub locale: Option<String>,
+    /// The account the code is for, when there is one already (not for a new address signing
+    /// in), to look up the person's own preferences.
+    pub user_id: Option<i64>,
+}
+
+impl EmailCode {
+    /// A code for `to`, with no locale or account.
+    pub fn new(
+        to: impl Into<String>,
+        code: impl Into<String>,
+        ttl: Duration,
+        purpose: CodePurpose,
+    ) -> Self {
+        Self {
+            to: to.into(),
+            code: code.into(),
+            ttl,
+            purpose,
+            locale: None,
+            user_id: None,
+        }
+    }
 }
 
 /// Rendered OTP email content (subject, plain text, and HTML bodies).
@@ -55,14 +110,19 @@ impl EmailTemplate {
     /// Render an [`EmailCode`] into subject, plain text, and HTML bodies.
     pub fn render(&self, msg: &EmailCode) -> RenderedEmail {
         let mins = (msg.ttl.as_secs() / 60).max(1);
-        let subject = format!("{} is your {} sign-in code", msg.code, self.app_name);
+        let (kind, action) = match msg.purpose {
+            CodePurpose::SignIn | CodePurpose::SecondFactor => ("sign-in", "sign in"),
+            CodePurpose::VerifyEmail => ("verification", "verify your email address"),
+            CodePurpose::ChangeEmail => ("verification", "confirm your new email address"),
+        };
+        let subject = format!("{} is your {} {kind} code", msg.code, self.app_name);
         let site_line = self
             .site_url
             .as_deref()
             .map(|u| format!(" at {u}"))
             .unwrap_or_default();
         let text = format!(
-            "Your {} sign-in code is: {}\n\nEnter this code to sign in{}.\nThis code expires in {} minutes.\n\nIf you did not request this code, you can safely ignore this email.\n",
+            "Your {} {kind} code is: {}\n\nEnter this code to {action}{}.\nThis code expires in {} minutes.\n\nIf you did not request this code, you can safely ignore this email.\n",
             self.app_name, msg.code, site_line, mins
         );
 
@@ -75,10 +135,10 @@ impl EmailTemplate {
             .unwrap_or_default();
         let html = format!(
             "<!doctype html><html><body style=\"font-family:system-ui,-apple-system,sans-serif;line-height:1.5;color:#111\">\
-             <h2 style=\"margin:0 0 12px\">Your {app_html} sign-in code</h2>\
-             <p>Enter this code to sign in{site_html}:</p>\
+             <h2 style=\"margin:0 0 12px\">Your {app_html} {kind} code</h2>\
+             <p>Enter this code to {action}{site_html}:</p>\
              <p style=\"font-size:28px;font-weight:700;letter-spacing:4px;margin:16px 0\">{code_html}</p>\
-             <p style=\"color:#555;font-size:14px\">This code expires in {mins} minutes. If you did not try to sign in, you can safely ignore this email.</p>\
+             <p style=\"color:#555;font-size:14px\">This code expires in {mins} minutes. If you did not ask for it, you can safely ignore this email.</p>\
              </body></html>"
         );
         RenderedEmail {
@@ -133,6 +193,38 @@ impl Mailer for Box<dyn Mailer> {
 impl Mailer for Arc<dyn Mailer> {
     async fn send_code(&self, msg: EmailCode) -> Result<()> {
         (**self).send_code(msg).await
+    }
+}
+
+/// A [`Mailer`] that can be replaced while the service runs (an application whose mail
+/// settings change from its own settings page): every code goes to the mailer set last.
+pub struct SwappableMailer {
+    current: std::sync::RwLock<Arc<dyn Mailer>>,
+}
+
+impl SwappableMailer {
+    /// Start with `mailer`.
+    pub fn new(mailer: Arc<dyn Mailer>) -> Self {
+        Self {
+            current: std::sync::RwLock::new(mailer),
+        }
+    }
+
+    /// Send every code from now on with `mailer`.
+    pub fn set(&self, mailer: Arc<dyn Mailer>) {
+        *self.current.write().expect("mailer lock poisoned") = mailer;
+    }
+
+    /// The mailer codes go to now.
+    pub fn get(&self) -> Arc<dyn Mailer> {
+        self.current.read().expect("mailer lock poisoned").clone()
+    }
+}
+
+#[async_trait]
+impl Mailer for SwappableMailer {
+    async fn send_code(&self, msg: EmailCode) -> Result<()> {
+        self.get().send_code(msg).await
     }
 }
 

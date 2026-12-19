@@ -307,7 +307,7 @@ func TestEmailOTPLoginAndAntiEnumeration(t *testing.T) {
 	}
 
 	// Disallowed email returns identical shape without sending an email.
-	email, flowDenied, err := svc.StartEmailLogin(ctx, "intruder@evil.org", "1.2.3.4")
+	email, flowDenied, err := svc.StartEmailLogin(ctx, "intruder@evil.org", "1.2.3.4", "")
 	if err != nil || email != "intruder@evil.org" {
 		t.Fatalf("disallowed start = %q, %v", email, err)
 	}
@@ -319,7 +319,7 @@ func TestEmailOTPLoginAndAntiEnumeration(t *testing.T) {
 	}
 
 	// Allowed address receives a 6-digit OTP; wrong code fails; right code works once.
-	_, flow, err := svc.StartEmailLogin(ctx, "Alice@Example.com", "1.2.3.4")
+	_, flow, err := svc.StartEmailLogin(ctx, "Alice@Example.com", "1.2.3.4", "")
 	if err != nil {
 		t.Fatal(err)
 	}

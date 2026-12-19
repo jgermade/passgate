@@ -19,14 +19,14 @@ func TestRateLimitsFromConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := svc.StartEmailLogin(ctx, "a@example.com", "1.1.1.1"); err != nil {
+	if _, _, err := svc.StartEmailLogin(ctx, "a@example.com", "1.1.1.1", ""); err != nil {
 		t.Fatal(err)
 	}
-	_, flow, err := svc.StartEmailLogin(ctx, "a@example.com", "2.2.2.2")
+	_, flow, err := svc.StartEmailLogin(ctx, "a@example.com", "2.2.2.2", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := svc.StartEmailLogin(ctx, "a@example.com", "3.3.3.3"); !errors.Is(err, passgate.ErrRateLimited) {
+	if _, _, err := svc.StartEmailLogin(ctx, "a@example.com", "3.3.3.3", ""); !errors.Is(err, passgate.ErrRateLimited) {
 		t.Fatalf("third code for the address: %v", err)
 	}
 	code, _ := mailer.Last()
@@ -58,7 +58,7 @@ func TestOnlyAccountsTheApplicationCreated(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	email, flow, err := svc.StartEmailLogin(ctx, "stranger@example.com", "1.1.1.1")
+	email, flow, err := svc.StartEmailLogin(ctx, "stranger@example.com", "1.1.1.1", "")
 	if err != nil || email != "stranger@example.com" {
 		t.Fatalf("unknown address: %q %v", email, err)
 	}
@@ -76,7 +76,7 @@ func TestOnlyAccountsTheApplicationCreated(t *testing.T) {
 	if err != nil || user.Email != "invited@example.com" || user.EmailVerifiedAt == 0 {
 		t.Fatalf("create: %+v %v", user, err)
 	}
-	_, flow, err = svc.StartEmailLogin(ctx, "invited@example.com", "1.1.1.1")
+	_, flow, err = svc.StartEmailLogin(ctx, "invited@example.com", "1.1.1.1", "")
 	if err != nil {
 		t.Fatal(err)
 	}

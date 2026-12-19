@@ -144,7 +144,7 @@ func (s *Service) PasskeysEnabled() bool { return s.webauthn != nil }
 // username when AllowUsernameIdentifier is enabled, resolving its email).
 // Disallowed or disabled accounts receive no email, but return the same
 // response shape to prevent enumeration.
-func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP string) (string, string, error) {
+func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, locale string) (string, string, error) {
 	if !s.cfg.AllowsPrimary(FactorEmailOTP) {
 		return "", "", ErrNotFound
 	}
@@ -203,7 +203,7 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP s
 	if maySignIn {
 		code := sixDigits()
 		s.codes.add(flow.ID, code, now, s.cfg.EmailCodeTTL)
-		if err := s.mailer.SendCode(ctx, EmailCode{To: targetEmail, Code: code, TTL: s.cfg.EmailCodeTTL}); err != nil {
+		if err := s.mailer.SendCode(ctx, EmailCode{To: targetEmail, Code: code, TTL: s.cfg.EmailCodeTTL, Purpose: PurposeSignIn, Locale: locale, UserID: userIDOf(existingUser)}); err != nil {
 			return "", "", err
 		}
 	}
@@ -797,4 +797,11 @@ func (s *Service) rotateSession(ctx context.Context, sess *Session, now time.Tim
 	s.stepUp.revokeSession(sess.ID)
 	s.dbsc.revoke("reg", sess.ID)
 	return newToken, rotated, nil
+}
+
+func userIDOf(u *User) int64 {
+	if u == nil {
+		return 0
+	}
+	return u.ID
 }

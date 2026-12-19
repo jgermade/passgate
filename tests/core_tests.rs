@@ -270,7 +270,7 @@ async fn email_otp_login_and_anti_enumeration() {
 
     // Disallowed address produces identical response without sending email.
     let (email, flow_denied) = auth
-        .start_email_login("intruder@evil.org", "1.2.3.4")
+        .start_email_login("intruder@evil.org", "1.2.3.4", None)
         .await
         .unwrap();
     assert_eq!(email, "intruder@evil.org");
@@ -282,7 +282,7 @@ async fn email_otp_login_and_anti_enumeration() {
 
     // Allowed address gets a 6-digit OTP; wrong code rejected; right code works once.
     let (_, flow) = auth
-        .start_email_login("Alice@Example.com", "1.2.3.4")
+        .start_email_login("Alice@Example.com", "1.2.3.4", None)
         .await
         .unwrap();
     let code = mailer.last().expect("email sent").code;
@@ -752,15 +752,16 @@ async fn rate_limits_come_from_the_config() {
     let auth = PassGate::new(cfg, Arc::new(MemoryStore::new()), mailer.clone()).unwrap();
 
     // Two codes per address, then refused.
-    auth.start_email_login("a@example.com", "1.1.1.1")
+    auth.start_email_login("a@example.com", "1.1.1.1", None)
         .await
         .unwrap();
     let (_, flow) = auth
-        .start_email_login("a@example.com", "2.2.2.2")
+        .start_email_login("a@example.com", "2.2.2.2", None)
         .await
         .unwrap();
     assert!(matches!(
-        auth.start_email_login("a@example.com", "3.3.3.3").await,
+        auth.start_email_login("a@example.com", "3.3.3.3", None)
+            .await,
         Err(AuthError::RateLimited)
     ));
     // Two wrong guesses burn the code.
@@ -793,7 +794,7 @@ async fn only_accounts_the_application_created_sign_in() {
 
     // An unknown address is answered as a known one, but gets no code and no account.
     let (email, flow) = auth
-        .start_email_login("stranger@example.com", "1.1.1.1")
+        .start_email_login("stranger@example.com", "1.1.1.1", None)
         .await
         .unwrap();
     assert_eq!(email, "stranger@example.com");
@@ -816,7 +817,7 @@ async fn only_accounts_the_application_created_sign_in() {
     assert_eq!(user.email, "invited@example.com");
     assert!(user.email_verified());
     let (_, flow) = auth
-        .start_email_login("invited@example.com", "1.1.1.1")
+        .start_email_login("invited@example.com", "1.1.1.1", None)
         .await
         .unwrap();
     let code = mailer.last().expect("code sent").code;

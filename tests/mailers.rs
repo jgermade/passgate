@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use passgate::{
-    AuthConfig, EmailCode, EmailTemplate, Mailer, MailerConfig, MemoryStore, PassGate,
+    AuthConfig, CodePurpose, EmailCode, EmailTemplate, Mailer, MailerConfig, MemoryStore, PassGate,
     SendmailMailer,
 };
 
@@ -12,11 +12,12 @@ fn email_template_renders_and_escapes_html() {
         "App <Prod> & Co",
         Some("https://app.example.com/?a=1&b=2".into()),
     );
-    let rendered = tpl.render(&EmailCode {
-        to: "alice@example.com".into(),
-        code: "482910".into(),
-        ttl: Duration::from_secs(600),
-    });
+    let rendered = tpl.render(&EmailCode::new(
+        "alice@example.com",
+        "482910",
+        Duration::from_secs(600),
+        CodePurpose::SignIn,
+    ));
     assert!(rendered.subject.contains("482910"));
     assert!(rendered.text.contains("482910"));
     assert!(rendered.text.contains("10 minutes"));
@@ -66,11 +67,12 @@ async fn sendmail_mailer_pipes_rfc5322_message_and_blocks_header_injection() {
     // Header injection in `to` is rejected at send time.
     assert!(
         mailer
-            .send_code(EmailCode {
-                to: "alice@example.com\nBcc: evil@attacker.com".into(),
-                code: "123456".into(),
-                ttl: Duration::from_secs(600),
-            })
+            .send_code(EmailCode::new(
+                "alice@example.com\nBcc: evil@attacker.com",
+                "123456",
+                Duration::from_secs(600),
+                CodePurpose::SignIn
+            ))
             .await
             .is_err()
     );
@@ -78,7 +80,7 @@ async fn sendmail_mailer_pipes_rfc5322_message_and_blocks_header_injection() {
     // Valid send works through PassGate with Box<dyn Mailer>.
     let auth_cfg = AuthConfig::new("https://app.example.com", "PassGate", vec![0x11; 32]).unwrap();
     let auth = PassGate::new(auth_cfg, Arc::new(MemoryStore::new()), Arc::new(mailer)).unwrap();
-    auth.start_email_login("alice@example.com", "127.0.0.1")
+    auth.start_email_login("alice@example.com", "127.0.0.1", None)
         .await
         .unwrap();
 
@@ -97,11 +99,12 @@ async fn log_mailer_builds_from_config() {
     let cfg: MailerConfig = serde_json::from_str(r#"{"type":"log"}"#).unwrap();
     let mailer = cfg.build(EmailTemplate::new("DevApp", None)).unwrap();
     mailer
-        .send_code(EmailCode {
-            to: "dev@example.com".into(),
-            code: "654321".into(),
-            ttl: Duration::from_secs(300),
-        })
+        .send_code(EmailCode::new(
+            "dev@example.com",
+            "654321",
+            Duration::from_secs(300),
+            CodePurpose::SignIn,
+        ))
         .await
         .unwrap();
 }
@@ -224,11 +227,12 @@ async fn smtp_mailer_sends_to_local_postfix_relay_and_defaults_ports() {
         ))
         .unwrap();
     mailer
-        .send_code(EmailCode {
-            to: "alice@example.com".into(),
-            code: "739201".into(),
-            ttl: Duration::from_secs(600),
-        })
+        .send_code(EmailCode::new(
+            "alice@example.com",
+            "739201",
+            Duration::from_secs(600),
+            CodePurpose::SignIn,
+        ))
         .await
         .unwrap();
     drop(mailer);
@@ -319,22 +323,24 @@ async fn mailgun_mailer_supports_us_eu_and_sends_authenticated_form_request() {
 
     // First call succeeds (200 OK).
     mailer
-        .send_code(EmailCode {
-            to: "alice@example.com".into(),
-            code: "901827".into(),
-            ttl: Duration::from_secs(600),
-        })
+        .send_code(EmailCode::new(
+            "alice@example.com",
+            "901827",
+            Duration::from_secs(600),
+            CodePurpose::SignIn,
+        ))
         .await
         .unwrap();
 
     // Second call fails (401 Unauthorized -> AuthError::Mailer).
     assert!(
         mailer
-            .send_code(EmailCode {
-                to: "alice@example.com".into(),
-                code: "901827".into(),
-                ttl: Duration::from_secs(600),
-            })
+            .send_code(EmailCode::new(
+                "alice@example.com",
+                "901827",
+                Duration::from_secs(600),
+                CodePurpose::SignIn
+            ))
             .await
             .is_err()
     );
@@ -351,4 +357,56 @@ async fn mailgun_mailer_supports_us_eu_and_sends_authenticated_form_request() {
     );
     assert!(first.contains("to=alice%40example.com"));
     assert!(first.contains("901827"));
+}
+
+#[test]
+fn each_purpose_is_worded_its_own_way() {
+    let tpl = EmailTemplate::new("App", None);
+    let code = |purpose| {
+        tpl.render(&EmailCode::new(
+            "a@example.com",
+            "123456",
+            Duration::from_secs(600),
+            purpose,
+        ))
+    };
+    assert!(code(CodePurpose::SignIn).subject.contains("sign-in code"));
+    assert!(
+        code(CodePurpose::VerifyEmail)
+            .text
+            .contains("verify your email address")
+    );
+    assert!(
+        code(CodePurpose::ChangeEmail)
+            .text
+            .contains("confirm your new email address")
+    );
+}
+
+#[tokio::test]
+async fn codes_carry_their_purpose_and_locale_and_the_mailer_swaps() {
+    use passgate::{MemoryMailer, SwappableMailer};
+    let first = Arc::new(MemoryMailer::new());
+    let second = Arc::new(MemoryMailer::new());
+    let mailer = Arc::new(SwappableMailer::new(first.clone()));
+    let cfg = AuthConfig::new("https://app.example.com", "PassGate", vec![0x11; 32]).unwrap();
+    let auth = PassGate::new(cfg, Arc::new(MemoryStore::new()), mailer.clone()).unwrap();
+
+    auth.start_email_login("alice@example.com", "127.0.0.1", Some("es"))
+        .await
+        .unwrap();
+    let sent = first.last().expect("sent by the first mailer");
+    assert_eq!(sent.purpose, CodePurpose::SignIn);
+    assert_eq!(sent.locale.as_deref(), Some("es"));
+    assert_eq!(sent.user_id, None);
+
+    mailer.set(second.clone());
+    auth.start_email_login("bob@example.com", "127.0.0.2", None)
+        .await
+        .unwrap();
+    assert_eq!(first.all().len(), 1);
+    assert_eq!(
+        second.last().expect("sent by the second").to,
+        "bob@example.com"
+    );
 }

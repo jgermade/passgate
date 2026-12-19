@@ -35,6 +35,7 @@ async fn password_signup_email_verification_and_username_login() {
             Some("alice"),
             "short",
             "1.2.3.4",
+            None,
             None
         )
         .await,
@@ -48,6 +49,7 @@ async fn password_signup_email_verification_and_username_login() {
             Some("Alice_01"),
             "correct-horse-battery-staple",
             "1.2.3.4",
+            None,
             None,
         )
         .await
@@ -130,6 +132,7 @@ async fn password_signup_email_verification_and_username_login() {
             "another-strong-password-42",
             "1.2.3.4",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -142,7 +145,10 @@ async fn password_signup_email_verification_and_username_login() {
     }
 
     // Email OTP login using username resolves the user's email and sends OTP there.
-    let (target_email, flow_cookie) = auth.start_email_login("alice_01", "9.9.9.9").await.unwrap();
+    let (target_email, flow_cookie) = auth
+        .start_email_login("alice_01", "9.9.9.9", None)
+        .await
+        .unwrap();
     assert_eq!(target_email, "alice@example.com");
     let code = mailer.all().last().unwrap().code.clone();
     let otp_session = auth
@@ -176,6 +182,7 @@ async fn password_plus_totp_2fa_recovery_and_totp_step_up() {
             None,
             "super-secure-passphrase-1",
             "1.1.1.1",
+            None,
             None,
         )
         .await
@@ -353,7 +360,10 @@ async fn standalone_totp_without_user_plus_email_2fa_and_collision_rejection() {
     };
 
     // Finish 2FA via Email OTP.
-    let (email, mfa_email_cookie) = auth.start_mfa_email(&mfa_cookie, "2.2.2.2").await.unwrap();
+    let (email, mfa_email_cookie) = auth
+        .start_mfa_email(&mfa_cookie, "2.2.2.2", None)
+        .await
+        .unwrap();
     assert_eq!(email, "dave@example.com");
     let email_code = mailer.all().last().unwrap().code.clone();
     let authed = auth

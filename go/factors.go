@@ -202,7 +202,7 @@ func (s *Service) CreateUser(ctx context.Context, rawEmail, rawUsername string, 
 // RegisterPassword creates a new account with email and/or username + Argon2id password.
 // When email is provided and Config.RequireEmailVerification is true, an OTP is emailed
 // to verify ownership and VerificationRequired is returned.
-func (s *Service) RegisterPassword(ctx context.Context, rawEmail, rawUsername, password, clientIP, prevSessionToken string) (*PasswordSignupOutcome, error) {
+func (s *Service) RegisterPassword(ctx context.Context, rawEmail, rawUsername, password, clientIP, locale, prevSessionToken string) (*PasswordSignupOutcome, error) {
 	if !s.cfg.AllowPasswordSignup {
 		return nil, ErrNotFound
 	}
@@ -265,7 +265,7 @@ func (s *Service) RegisterPassword(ctx context.Context, rawEmail, rawUsername, p
 		}
 		code := sixDigits()
 		s.codes.add(flow.FlowID, code, now, s.cfg.EmailCodeTTL)
-		if err := s.mailer.SendCode(ctx, EmailCode{To: email, Code: code, TTL: s.cfg.EmailCodeTTL}); err != nil {
+		if err := s.mailer.SendCode(ctx, EmailCode{To: email, Code: code, TTL: s.cfg.EmailCodeTTL, Purpose: PurposeVerifyEmail, Locale: locale, UserID: user.ID}); err != nil {
 			return nil, err
 		}
 		verifyCookie := s.signer.sign("email-verify", flow, now, s.cfg.EmailCodeTTL)
@@ -485,7 +485,7 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 }
 
 // StartMFAEmail sends a 6-digit OTP to the pending 2FA user's email address.
-func (s *Service) StartMFAEmail(ctx context.Context, mfaCookie, clientIP string) (string, string, error) {
+func (s *Service) StartMFAEmail(ctx context.Context, mfaCookie, clientIP, locale string) (string, string, error) {
 	flow, err := s.verifyMFAFlow(mfaCookie, FactorEmailOTP)
 	if err != nil {
 		return "", "", err
@@ -508,7 +508,7 @@ func (s *Service) StartMFAEmail(ctx context.Context, mfaCookie, clientIP string)
 	}
 	code := sixDigits()
 	s.codes.add(ef.FlowID, code, now, s.cfg.EmailCodeTTL)
-	if err := s.mailer.SendCode(ctx, EmailCode{To: user.Email, Code: code, TTL: s.cfg.EmailCodeTTL}); err != nil {
+	if err := s.mailer.SendCode(ctx, EmailCode{To: user.Email, Code: code, TTL: s.cfg.EmailCodeTTL, Purpose: PurposeSecondFactor, Locale: locale, UserID: user.ID}); err != nil {
 		return "", "", err
 	}
 	signed := s.signer.sign("mfa-email", ef, now, s.cfg.EmailCodeTTL)

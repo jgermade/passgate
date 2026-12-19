@@ -410,6 +410,7 @@ func (s *Service) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 		Email      string `json:"email"`
 		Identifier string `json:"identifier"`
 		Username   string `json:"username"`
+		Locale     string `json:"locale"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
@@ -422,7 +423,7 @@ func (s *Service) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 	if ident == "" {
 		ident = strings.TrimSpace(req.Username)
 	}
-	email, flowCookie, err := s.StartEmailLogin(r.Context(), ident, clientIP(r))
+	email, flowCookie, err := s.StartEmailLogin(r.Context(), ident, clientIP(r), localeOf(req.Locale, r))
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -521,6 +522,7 @@ func (s *Service) handlePasswordRegister(w http.ResponseWriter, r *http.Request)
 		Email    string `json:"email"`
 		Username string `json:"username"`
 		Password string `json:"password"`
+		Locale   string `json:"locale"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
@@ -530,7 +532,7 @@ func (s *Service) handlePasswordRegister(w http.ResponseWriter, r *http.Request)
 	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
-	out, err := s.RegisterPassword(r.Context(), req.Email, req.Username, req.Password, clientIP(r), prevTok)
+	out, err := s.RegisterPassword(r.Context(), req.Email, req.Username, req.Password, clientIP(r), localeOf(req.Locale, r), prevTok)
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -610,7 +612,7 @@ func (s *Service) handleMFAEmailStart(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, ErrUnauthenticated)
 		return
 	}
-	email, flowCookie, err := s.StartMFAEmail(r.Context(), mc.Value, clientIP(r))
+	email, flowCookie, err := s.StartMFAEmail(r.Context(), mc.Value, clientIP(r), localeOf("", r))
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -971,4 +973,36 @@ func (s *Service) handleDBSCRefresh(w http.ResponseWriter, r *http.Request) {
 		s.clearCookie(w, names.Session)
 		writeJSON(w, http.StatusUnauthorized, outcome.Instructions)
 	}
+}
+
+// localeOf is the language a request asked in: the body's "locale" when it gave
+// one, else the first tag of Accept-Language. Only a well-formed tag (letters,
+// digits and hyphens, at most 35 characters) is passed on to the Mailer.
+func localeOf(fromBody string, r *http.Request) string {
+	if tag := strings.TrimSpace(fromBody); tag != "" {
+		if validLocale(tag) {
+			return tag
+		}
+		return ""
+	}
+	header := r.Header.Get("Accept-Language")
+	first, _, _ := strings.Cut(header, ",")
+	tag, _, _ := strings.Cut(first, ";")
+	tag = strings.TrimSpace(tag)
+	if tag == "*" || !validLocale(tag) {
+		return ""
+	}
+	return tag
+}
+
+func validLocale(tag string) bool {
+	if tag == "" || len(tag) > 35 {
+		return false
+	}
+	for _, c := range tag {
+		if !(c == '-' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
 }
