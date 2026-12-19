@@ -208,48 +208,148 @@ func (s *Service) RequireStepUp(next http.Handler) http.Handler {
 	})
 }
 
-// Handler returns a ready-to-mount net/http handler exposing all composable auth
-// endpoints (Email+OTP, Password, TOTP, WebAuthn passkeys, 2FA, step-up, and DBSC).
-func (s *Service) Handler() http.Handler {
-	mux := http.NewServeMux()
+// Handlers are passgate's HTTP endpoints, each a plain http.Handler with its
+// guards already in place (same-origin, the signed-in user and CSRF, step-up),
+// to mount on whatever router the application uses, at the paths it wants:
+//
+//	h := svc.Handlers()
+//	r.Post("/auth/login/email", h.EmailLogin.ServeHTTP) // chi
+//	g.POST("/auth/login/email", gin.WrapH(h.EmailLogin)) // gin
+//
+// Routes lists them with passgate's default paths, and Handler mounts those on
+// a net/http mux. Two paths are not free: DBSCRegister and DBSCRefresh must be
+// served at Config's DBSCRegisterPath and DBSCRefreshPath (the browser is told
+// those), and DeletePasskey reads the passkey's ID from the path value "id"
+// where the router sets it (net/http's patterns, chi), otherwise from the
+// path's last segment.
+type Handlers struct {
+	// Same-origin, no session: sign-in, sign-up, email verification.
+	EmailLogin, EmailCancel, CodeLogin, PasswordLogin, TOTPLogin          http.Handler
+	PasskeyLoginOptions, PasskeyLogin                                     http.Handler
+	PasswordRegister, VerifyEmail                                         http.Handler
+	MFATOTP, MFAEmailStart, MFAEmailFinish, MFAPasskeyOptions, MFAPasskey http.Handler
+
+	// The signed-in user (CSRF on state-changing methods).
+	Logout, Account, PasskeyRegisterOptions, TOTPSetup, TOTPConfirm http.Handler
+	StepUpOptions, StepUp, StepUpTOTP                               http.Handler
+
+	// The signed-in user and a recent step-up.
+	PasskeyRegister, DeletePasskey, SetPassword, DeleteTOTP http.Handler
+
+	// Device Bound Session Credentials, called by the browser itself.
+	DBSCRegister, DBSCRefresh http.Handler
+}
+
+// Handlers returns passgate's endpoints, guarded, for any router (see Handlers).
+func (s *Service) Handlers() Handlers {
 	sameOrigin := func(fn http.HandlerFunc) http.Handler { return s.RequireSameOrigin(fn) }
 	user := func(fn http.HandlerFunc) http.Handler { return s.RequireUser(fn) }
 	sensitive := func(fn http.HandlerFunc) http.Handler { return s.RequireUser(s.RequireStepUp(fn)) }
+	return Handlers{
+		EmailLogin:          sameOrigin(s.handleEmailLogin),
+		EmailCancel:         sameOrigin(s.handleEmailCancel),
+		CodeLogin:           sameOrigin(s.handleCodeLogin),
+		PasswordLogin:       sameOrigin(s.handlePasswordLogin),
+		TOTPLogin:           sameOrigin(s.handleTOTPLogin),
+		PasskeyLoginOptions: sameOrigin(s.handlePasskeyLoginOptions),
+		PasskeyLogin:        sameOrigin(s.handlePasskeyLogin),
+		PasswordRegister:    sameOrigin(s.handlePasswordRegister),
+		VerifyEmail:         sameOrigin(s.handleVerifyEmail),
+		MFATOTP:             sameOrigin(s.handleMFATOTP),
+		MFAEmailStart:       sameOrigin(s.handleMFAEmailStart),
+		MFAEmailFinish:      sameOrigin(s.handleMFAEmailFinish),
+		MFAPasskeyOptions:   sameOrigin(s.handleMFAPasskeyOptions),
+		MFAPasskey:          sameOrigin(s.handleMFAPasskeyFinish),
 
-	mux.Handle("POST /api/login/email", sameOrigin(s.handleEmailLogin))
-	mux.Handle("DELETE /api/login/email", sameOrigin(s.handleEmailCancel))
-	mux.Handle("POST /api/login/code", sameOrigin(s.handleCodeLogin))
-	mux.Handle("POST /api/login/password", sameOrigin(s.handlePasswordLogin))
-	mux.Handle("POST /api/login/totp", sameOrigin(s.handleTOTPLogin))
-	mux.Handle("POST /api/login/passkey/options", sameOrigin(s.handlePasskeyLoginOptions))
-	mux.Handle("POST /api/login/passkey", sameOrigin(s.handlePasskeyLogin))
+		Logout:                 user(s.handleLogout),
+		Account:                user(s.handleAccount),
+		PasskeyRegisterOptions: user(s.handlePasskeyRegisterOptions),
+		TOTPSetup:              user(s.handleTOTPSetup),
+		TOTPConfirm:            user(s.handleTOTPConfirm),
+		StepUpOptions:          user(s.handleStepUpOptions),
+		StepUp:                 user(s.handleStepUp),
+		StepUpTOTP:             user(s.handleStepUpTOTP),
 
-	mux.Handle("POST /api/login/2fa/totp", sameOrigin(s.handleMFATOTP))
-	mux.Handle("POST /api/login/2fa/email", sameOrigin(s.handleMFAEmailStart))
-	mux.Handle("POST /api/login/2fa/email/verify", sameOrigin(s.handleMFAEmailFinish))
-	mux.Handle("POST /api/login/2fa/passkey/options", sameOrigin(s.handleMFAPasskeyOptions))
-	mux.Handle("POST /api/login/2fa/passkey", sameOrigin(s.handleMFAPasskeyFinish))
+		PasskeyRegister: sensitive(s.handlePasskeyRegister),
+		DeletePasskey:   sensitive(s.handleDeletePasskey),
+		SetPassword:     sensitive(s.handleSetPassword),
+		DeleteTOTP:      sensitive(s.handleDeleteTOTP),
 
-	mux.Handle("POST /api/register/password", sameOrigin(s.handlePasswordRegister))
-	mux.Handle("POST /api/verify-email", sameOrigin(s.handleVerifyEmail))
+		DBSCRegister: http.HandlerFunc(s.handleDBSCRegister),
+		DBSCRefresh:  http.HandlerFunc(s.handleDBSCRefresh),
+	}
+}
 
-	mux.Handle("POST /api/logout", user(s.handleLogout))
-	mux.Handle("GET /api/account", user(s.handleAccount))
-	mux.Handle("POST /api/account/passkeys/options", user(s.handlePasskeyRegisterOptions))
-	mux.Handle("POST /api/account/passkeys", sensitive(s.handlePasskeyRegister))
-	mux.Handle("DELETE /api/account/passkeys/{id}", sensitive(s.handleDeletePasskey))
-	mux.Handle("POST /api/account/password", sensitive(s.handleSetPassword))
-	mux.Handle("POST /api/account/totp/setup", user(s.handleTOTPSetup))
-	mux.Handle("POST /api/account/totp/confirm", user(s.handleTOTPConfirm))
-	mux.Handle("DELETE /api/account/totp", sensitive(s.handleDeleteTOTP))
+// Route is one endpoint at passgate's default path: Method and Path (with
+// "{id}" for a path parameter) and its guarded Handler.
+type Route struct {
+	Method  string
+	Path    string
+	Handler http.Handler
+}
 
-	mux.Handle("POST /api/auth/step-up/options", user(s.handleStepUpOptions))
-	mux.Handle("POST /api/auth/step-up", user(s.handleStepUp))
-	mux.Handle("POST /api/auth/step-up/totp", user(s.handleStepUpTOTP))
+// Routes lists every endpoint at passgate's default paths (the README's
+// "HTTP Endpoints"), to register on any router in a loop:
+//
+//	for _, rt := range svc.Routes() {
+//		r.Method(rt.Method, rt.Path, rt.Handler) // chi
+//	}
+func (s *Service) Routes() []Route {
+	h := s.Handlers()
+	return []Route{
+		{http.MethodPost, "/api/login/email", h.EmailLogin},
+		{http.MethodDelete, "/api/login/email", h.EmailCancel},
+		{http.MethodPost, "/api/login/code", h.CodeLogin},
+		{http.MethodPost, "/api/login/password", h.PasswordLogin},
+		{http.MethodPost, "/api/login/totp", h.TOTPLogin},
+		{http.MethodPost, "/api/login/passkey/options", h.PasskeyLoginOptions},
+		{http.MethodPost, "/api/login/passkey", h.PasskeyLogin},
 
-	mux.HandleFunc("POST "+s.cfg.DBSCRegisterPath, s.handleDBSCRegister)
-	mux.HandleFunc("POST "+s.cfg.DBSCRefreshPath, s.handleDBSCRefresh)
+		{http.MethodPost, "/api/login/2fa/totp", h.MFATOTP},
+		{http.MethodPost, "/api/login/2fa/email", h.MFAEmailStart},
+		{http.MethodPost, "/api/login/2fa/email/verify", h.MFAEmailFinish},
+		{http.MethodPost, "/api/login/2fa/passkey/options", h.MFAPasskeyOptions},
+		{http.MethodPost, "/api/login/2fa/passkey", h.MFAPasskey},
+
+		{http.MethodPost, "/api/register/password", h.PasswordRegister},
+		{http.MethodPost, "/api/verify-email", h.VerifyEmail},
+
+		{http.MethodPost, "/api/logout", h.Logout},
+		{http.MethodGet, "/api/account", h.Account},
+		{http.MethodPost, "/api/account/passkeys/options", h.PasskeyRegisterOptions},
+		{http.MethodPost, "/api/account/passkeys", h.PasskeyRegister},
+		{http.MethodDelete, "/api/account/passkeys/{id}", h.DeletePasskey},
+		{http.MethodPost, "/api/account/password", h.SetPassword},
+		{http.MethodPost, "/api/account/totp/setup", h.TOTPSetup},
+		{http.MethodPost, "/api/account/totp/confirm", h.TOTPConfirm},
+		{http.MethodDelete, "/api/account/totp", h.DeleteTOTP},
+
+		{http.MethodPost, "/api/auth/step-up/options", h.StepUpOptions},
+		{http.MethodPost, "/api/auth/step-up", h.StepUp},
+		{http.MethodPost, "/api/auth/step-up/totp", h.StepUpTOTP},
+
+		{http.MethodPost, s.cfg.DBSCRegisterPath, h.DBSCRegister},
+		{http.MethodPost, s.cfg.DBSCRefreshPath, h.DBSCRefresh},
+	}
+}
+
+// Handler is a shortcut: every Route mounted on a net/http mux, ready to serve.
+func (s *Service) Handler() http.Handler {
+	mux := http.NewServeMux()
+	for _, rt := range s.Routes() {
+		mux.Handle(rt.Method+" "+rt.Path, rt.Handler)
+	}
 	return mux
+}
+
+// pathID is a path parameter: the router's path value where it sets one
+// (net/http patterns, chi), else the path's last segment.
+func pathID(r *http.Request, name string) string {
+	if v := r.PathValue(name); v != "" {
+		return v
+	}
+	path := strings.TrimSuffix(r.URL.Path, "/")
+	return path[strings.LastIndex(path, "/")+1:]
 }
 
 func (s *Service) writeStartedSession(w http.ResponseWriter, started *StartedSession) {
@@ -758,7 +858,7 @@ func (s *Service) handlePasskeyRegister(w http.ResponseWriter, r *http.Request) 
 
 func (s *Service) handleDeletePasskey(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, err := strconv.ParseInt(pathID(r, "id"), 10, 64)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid passkey ID.")
 		return

@@ -731,3 +731,112 @@ async fn bearer_transport_off_by_default() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+/// The public handlers on routes of the application's own, with its own prefix: guards where
+/// the handlers' documentation puts them, the flow as through `router`.
+#[tokio::test]
+async fn handlers_on_routes_of_your_own() {
+    use axum::routing::get;
+    use passgate::axum::{
+        handle_account, handle_code_login, handle_email_login, require_same_origin,
+    };
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let mailer = Arc::new(MemoryMailer::new());
+    let cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x77; 32]).unwrap();
+    let auth = Arc::new(PassGate::new(cfg, store, mailer.clone()).unwrap());
+
+    let sign_in = Router::new()
+        .route("/sign-in/email", post(handle_email_login))
+        .route("/sign-in/code", post(handle_code_login))
+        .route_layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_same_origin,
+        ));
+    let account = Router::new()
+        .route("/me", get(handle_account))
+        .route_layer(middleware::from_fn_with_state(auth.clone(), require_user));
+    let app = Router::new().nest(
+        "/auth",
+        Router::new().merge(sign_in).merge(account).with_state(auth),
+    );
+
+    let send = |method: &str, uri: &str, origin: &str, cookies: String, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(ORIGIN, origin)
+            .header(COOKIE, cookies)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let mut jar = CookieJar::default();
+    let email = r#"{"email":"alice@example.com"}"#.to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(send(
+            "POST",
+            "/auth/sign-in/email",
+            "https://evil.example",
+            String::new(),
+            email.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = app
+        .clone()
+        .oneshot(send(
+            "GET",
+            "/auth/me",
+            ORIGIN_URL,
+            String::new(),
+            String::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = app
+        .clone()
+        .oneshot(send(
+            "POST",
+            "/auth/sign-in/email",
+            ORIGIN_URL,
+            String::new(),
+            email,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    jar.absorb(resp.headers());
+    let code = mailer.last().expect("otp sent").code;
+    let resp = app
+        .clone()
+        .oneshot(send(
+            "POST",
+            "/auth/sign-in/code",
+            ORIGIN_URL,
+            jar.header_value(),
+            format!(r#"{{"code":"{code}"}}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    jar.absorb(resp.headers());
+    let resp = app
+        .clone()
+        .oneshot(send(
+            "GET",
+            "/auth/me",
+            ORIGIN_URL,
+            jar.header_value(),
+            String::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read_json(resp).await["user"]["email"], "alice@example.com");
+}

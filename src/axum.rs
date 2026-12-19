@@ -1,3 +1,33 @@
+//! Axum endpoints for [`PassGate`].
+//!
+//! [`router`] mounts them all at passgate's default paths (the README's "HTTP Endpoints"), the
+//! shortcut. For paths, prefixes or middleware of the application's own, the handlers
+//! (`handle_*`) and the guards ([`require_same_origin`], [`require_user`], [`require_step_up`],
+//! [`bearer_transport`]) are public: each handler's documentation names the guards it must sit
+//! behind (a handler needing the signed-in user answers 500 without [`require_user`], never
+//! serving anyone). The DBSC handlers must be served at
+//! [`crate::AuthConfig::dbsc_register_path`] and [`crate::AuthConfig::dbsc_refresh_path`]: the
+//! browser is told those paths.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use axum::{middleware, routing::{get, post}, Router};
+//! use passgate::axum::*;
+//! use passgate::{AuthStore, Mailer, PassGate};
+//!
+//! fn auth_routes<S: AuthStore + 'static, M: Mailer + 'static>(auth: Arc<PassGate<S, M>>) -> Router {
+//!     let sign_in = Router::new()
+//!         .route("/sign-in/email", post(handle_email_login::<S, M>))
+//!         .route("/sign-in/code", post(handle_code_login::<S, M>))
+//!         .route_layer(middleware::from_fn_with_state(auth.clone(), require_same_origin::<S, M>));
+//!     let account = Router::new()
+//!         .route("/me", get(handle_account::<S, M>))
+//!         .route("/sign-out", post(handle_logout::<S, M>))
+//!         .route_layer(middleware::from_fn_with_state(auth.clone(), require_user::<S, M>));
+//!     Router::new().merge(sign_in).merge(account).with_state(auth)
+//! }
+//! ```
+
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
@@ -183,7 +213,9 @@ fn wants_bearer<S: AuthStore, M: Mailer>(auth: &PassGate<S, M>, headers: &Header
 }
 
 /// Build an Axum [`Router`] exposing all composable auth endpoints (Email+OTP,
-/// Password, TOTP, WebAuthn passkeys, 2FA, step-up, and DBSC).
+/// Password, TOTP, WebAuthn passkeys, 2FA, step-up, and DBSC) at passgate's default paths,
+/// guarded, with [`bearer_transport`]: a shortcut over the public handlers (see the module's
+/// documentation to mount them on routes of your own).
 pub fn router<S, M>(auth: Arc<PassGate<S, M>>) -> Router
 where
     S: AuthStore + 'static,
@@ -582,7 +614,8 @@ fn login_outcome_response<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct EmailLoginReq {
+/// Body of [`handle_email_login`]: `email`, `username` or `identifier`.
+pub struct EmailLoginReq {
     #[serde(default)]
     email: String,
     #[serde(default)]
@@ -603,7 +636,8 @@ impl EmailLoginReq {
     }
 }
 
-async fn handle_email_login<S: AuthStore, M: Mailer>(
+/// Start an email (or username) + OTP sign-in: sends the code, sets the flow cookie. Behind [`require_same_origin`].
+pub async fn handle_email_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<EmailLoginReq>,
@@ -628,7 +662,8 @@ async fn handle_email_login<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_email_cancel<S: AuthStore, M: Mailer>(
+/// Cancel a pending email OTP sign-in. Behind [`require_same_origin`].
+pub async fn handle_email_cancel<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
 ) -> Response {
     let names = auth.config().cookie_names();
@@ -641,11 +676,13 @@ async fn handle_email_cancel<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct CodeLoginReq {
+/// Body carrying a six-digit `code`.
+pub struct CodeLoginReq {
     code: String,
 }
 
-async fn handle_code_login<S: AuthStore, M: Mailer>(
+/// Verify the emailed code: starts a session or asks for a second factor. Behind [`require_same_origin`].
+pub async fn handle_code_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -680,7 +717,8 @@ async fn handle_code_login<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct PasswordLoginReq {
+/// Body of [`handle_password_login`]: `email`, `username` or `identifier`, and `password`.
+pub struct PasswordLoginReq {
     #[serde(default)]
     identifier: String,
     #[serde(default)]
@@ -702,7 +740,8 @@ impl PasswordLoginReq {
     }
 }
 
-async fn handle_password_login<S: AuthStore, M: Mailer>(
+/// Sign in with email or username and password. Behind [`require_same_origin`].
+pub async fn handle_password_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<PasswordLoginReq>,
@@ -724,7 +763,8 @@ async fn handle_password_login<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_totp_login<S: AuthStore, M: Mailer>(
+/// Standalone TOTP sign-in. Behind [`require_same_origin`].
+pub async fn handle_totp_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -742,7 +782,8 @@ async fn handle_totp_login<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct PasswordRegisterReq {
+/// Body of [`handle_password_register`]: `email` and/or `username`, and `password`.
+pub struct PasswordRegisterReq {
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
@@ -750,7 +791,8 @@ struct PasswordRegisterReq {
     password: String,
 }
 
-async fn handle_password_register<S: AuthStore, M: Mailer>(
+/// Password sign-up, sending the ownership code when email verification is on. Behind [`require_same_origin`].
+pub async fn handle_password_register<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<PasswordRegisterReq>,
@@ -795,7 +837,8 @@ async fn handle_password_register<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_verify_email<S: AuthStore, M: Mailer>(
+/// Verify a sign-up's ownership code and sign in. Behind [`require_same_origin`].
+pub async fn handle_verify_email<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -829,7 +872,8 @@ async fn handle_verify_email<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
+/// Second factor: a TOTP or recovery code. Behind [`require_same_origin`].
+pub async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -856,7 +900,8 @@ async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
+/// Second factor: send a code to the pending user's email. Behind [`require_same_origin`].
+pub async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {
@@ -883,7 +928,8 @@ async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_email_finish<S: AuthStore, M: Mailer>(
+/// Second factor: verify the emailed code. Behind [`require_same_origin`].
+pub async fn handle_mfa_email_finish<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -929,7 +975,8 @@ async fn handle_mfa_email_finish<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_passkey_options<S: AuthStore, M: Mailer>(
+/// Second factor: start a passkey ceremony. Behind [`require_same_origin`].
+pub async fn handle_mfa_passkey_options<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {
@@ -955,7 +1002,8 @@ async fn handle_mfa_passkey_options<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_passkey_finish<S: AuthStore, M: Mailer>(
+/// Second factor: verify the passkey. Behind [`require_same_origin`].
+pub async fn handle_mfa_passkey_finish<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(cred): Json<PublicKeyCredential>,
@@ -994,7 +1042,8 @@ async fn handle_mfa_passkey_finish<S: AuthStore, M: Mailer>(
     resp
 }
 
-async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
+/// Start a discoverable passkey sign-in. Behind [`require_same_origin`].
+pub async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
 ) -> Response {
     match auth.begin_passkey_login() {
@@ -1016,7 +1065,8 @@ async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_passkey_login<S: AuthStore, M: Mailer>(
+/// Verify a passkey sign-in. Behind [`require_same_origin`].
+pub async fn handle_passkey_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(cred): Json<PublicKeyCredential>,
@@ -1040,7 +1090,8 @@ async fn handle_passkey_login<S: AuthStore, M: Mailer>(
     resp
 }
 
-async fn handle_logout<S: AuthStore, M: Mailer>(
+/// Revoke the session. Behind [`require_user`].
+pub async fn handle_logout<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -1073,7 +1124,8 @@ impl From<PasskeyRecord> for PasskeyView {
     }
 }
 
-async fn handle_account<S: AuthStore, M: Mailer>(
+/// The signed-in user, CSRF token, passkeys and step-up methods. Behind [`require_user`].
+pub async fn handle_account<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -1099,13 +1151,15 @@ async fn handle_account<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct SetPasswordReq {
+/// Body of [`handle_set_password`].
+pub struct SetPasswordReq {
     #[serde(default)]
     current_password: Option<String>,
     new_password: String,
 }
 
-async fn handle_set_password<S: AuthStore, M: Mailer>(
+/// Set or change the password. Behind [`require_user`] and [`require_step_up`].
+pub async fn handle_set_password<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Json(req): Json<SetPasswordReq>,
@@ -1140,7 +1194,8 @@ async fn handle_set_password<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_totp_setup<S: AuthStore, M: Mailer>(
+/// Generate a TOTP secret to enrol. Behind [`require_user`].
+pub async fn handle_totp_setup<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -1150,7 +1205,8 @@ async fn handle_totp_setup<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_totp_confirm<S: AuthStore, M: Mailer>(
+/// Confirm TOTP enrolment, returning recovery codes. Behind [`require_user`].
+pub async fn handle_totp_confirm<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Json(req): Json<CodeLoginReq>,
@@ -1189,7 +1245,8 @@ async fn handle_totp_confirm<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_delete_totp<S: AuthStore, M: Mailer>(
+/// Disable TOTP. Behind [`require_user`] and [`require_step_up`].
+pub async fn handle_delete_totp<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -1199,7 +1256,8 @@ async fn handle_delete_totp<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
+/// Step up with a TOTP code. Behind [`require_user`].
+pub async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Json(req): Json<CodeLoginReq>,
@@ -1237,7 +1295,8 @@ async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_passkey_register_options<S: AuthStore, M: Mailer>(
+/// Start registering a passkey. Behind [`require_user`].
+pub async fn handle_passkey_register_options<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -1261,12 +1320,14 @@ async fn handle_passkey_register_options<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct PasskeyNameQuery {
+/// Query of [`handle_passkey_register`]: the passkey's optional `name`.
+pub struct PasskeyNameQuery {
     #[serde(default)]
     name: String,
 }
 
-async fn handle_passkey_register<S: AuthStore, M: Mailer>(
+/// Save a passkey. Behind [`require_user`] and [`require_step_up`].
+pub async fn handle_passkey_register<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Query(q): Query<PasskeyNameQuery>,
@@ -1309,7 +1370,8 @@ async fn handle_passkey_register<S: AuthStore, M: Mailer>(
     resp
 }
 
-async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
+/// Delete a passkey (its ID the route's one path parameter). Behind [`require_user`] and [`require_step_up`].
+pub async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Path(id): Path<i64>,
@@ -1320,7 +1382,8 @@ async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_step_up_options<S: AuthStore, M: Mailer>(
+/// Start a passkey step-up. Behind [`require_user`].
+pub async fn handle_step_up_options<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -1343,7 +1406,8 @@ async fn handle_step_up_options<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_step_up<S: AuthStore, M: Mailer>(
+/// Verify a passkey step-up. Behind [`require_user`].
+pub async fn handle_step_up<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     headers: HeaderMap,
@@ -1390,7 +1454,8 @@ async fn handle_step_up<S: AuthStore, M: Mailer>(
     resp
 }
 
-async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
+/// DBSC registration, called by the browser at [`crate::AuthConfig::dbsc_register_path`].
+pub async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {
@@ -1433,7 +1498,8 @@ async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_dbsc_refresh<S: AuthStore, M: Mailer>(
+/// DBSC refresh, called by the browser at [`crate::AuthConfig::dbsc_refresh_path`].
+pub async fn handle_dbsc_refresh<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {

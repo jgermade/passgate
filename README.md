@@ -103,6 +103,27 @@ async fn add_ssh_key(Extension(authed): Extension<Authenticated>) -> Json<serde_
 }
 ```
 
+### Your own routes
+
+`passgate::axum::router` is a shortcut. The handlers (`passgate::axum::handle_*`) and the guards
+(`require_same_origin`, `require_user`, `require_step_up`, `bearer_transport`) are public, so the
+endpoints can sit at any path, under any prefix, beside the application's own middleware. Each
+handler's documentation names the guards it needs:
+
+```rust
+let sign_in = Router::new()
+    .route("/sign-in/email", post(handle_email_login))
+    .route("/sign-in/code", post(handle_code_login))
+    .route_layer(middleware::from_fn_with_state(auth.clone(), require_same_origin));
+let account = Router::new()
+    .route("/me", get(handle_account))
+    .route_layer(middleware::from_fn_with_state(auth.clone(), require_user));
+let app = Router::new().nest("/auth", sign_in.merge(account).with_state(auth));
+```
+
+Outside Axum, `PassGate`'s methods (`start_email_login`, `authenticate_cookie`, and so on) are
+the same flows without HTTP.
+
 ### Storage: in your own database, or with your own users
 
 The store is three traits: `UserStore`, `CredentialStore` (TOTP and passkeys) and
@@ -209,6 +230,33 @@ func main() {
 }
 ```
 
+### Any router in Go
+
+`svc.Handler()` is a shortcut over a `net/http` mux. passgate leaves the router to you:
+`svc.Handlers()` gives every endpoint as a plain `http.Handler`, its guards (same-origin, the
+signed-in user and CSRF, step-up) already in place, to mount at any path. `svc.Routes()` lists
+them with the default paths, to register in a loop:
+
+```go
+h := svc.Handlers()
+r := chi.NewRouter()
+r.Post("/auth/sign-in/email", h.EmailLogin.ServeHTTP)
+r.Get("/auth/me", h.Account.ServeHTTP)
+
+// or every endpoint at the default paths
+for _, rt := range svc.Routes() {
+	r.Method(rt.Method, rt.Path, rt.Handler)
+}
+
+// gin
+g.POST("/auth/sign-in/email", gin.WrapH(h.EmailLogin))
+```
+
+Two things are fixed: `DBSCRegister` and `DBSCRefresh` must be served at `Config.DBSCRegisterPath`
+and `Config.DBSCRefreshPath` (the browser is told those paths), and `DeletePasskey` reads the
+passkey's ID from the router's path value `id` (`net/http` patterns, chi), or else from the
+path's last segment.
+
 ### Storage in Go
 
 The same split holds in Go: `UserStore`, `CredentialStore` and `SessionStore` interfaces,
@@ -228,7 +276,7 @@ Migrations are recorded in `{prefix}migrations`, and a database from before (ver
 
 ## HTTP Endpoints
 
-Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` (Go) expose the exact same contract:
+Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Routes()` (Go) expose the exact same contract at these default paths (mount the handlers elsewhere as above):
 
 | Method & Path | Auth | Purpose |
 | --- | --- | --- |
