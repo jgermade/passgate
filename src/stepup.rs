@@ -1,29 +1,22 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::crypto::random_token;
+use crate::ephemeral::EphemeralStore;
+use crate::error::Result;
 
 /// HTTP request header carrying the single-use passkey step-up token.
 pub const STEP_UP_HEADER: &str = "X-Step-Up-Token";
 
-struct StepUpGrant {
-    session_id: String,
-    user_id: i64,
-    expires_unix: i64,
-}
-
-/// Short-lived, single-use passkey step-up token store bound to a rotated session and user.
+/// Short-lived, single-use step-up tokens, each bound to a rotated session and its user, kept in
+/// the [`EphemeralStore`] (one per session: a session rotates on each step-up).
 pub struct StepUpStore {
-    grants: Mutex<HashMap<String, StepUpGrant>>,
     ttl_secs: AtomicU64,
 }
 
 impl StepUpStore {
     pub fn new(ttl: Duration) -> Self {
         Self {
-            grants: Mutex::new(HashMap::new()),
             ttl_secs: AtomicU64::new(ttl.as_secs()),
         }
     }
@@ -34,40 +27,67 @@ impl StepUpStore {
     }
 
     /// Issue a fresh single-use step-up token bound to `(session_id, user_id)`.
-    pub fn issue(&self, session_id: &str, user_id: i64, now_unix: i64) -> String {
-        let mut grants = self.grants.lock().expect("step-up lock poisoned");
-        if grants.len() > 1024 {
-            grants.retain(|_, g| now_unix < g.expires_unix);
-        }
+    pub async fn issue(
+        &self,
+        eph: &dyn EphemeralStore,
+        session_id: &str,
+        user_id: i64,
+        now_unix: i64,
+    ) -> Result<String> {
         let token = random_token(32);
-        grants.insert(
-            token.clone(),
-            StepUpGrant {
-                session_id: session_id.to_string(),
-                user_id,
-                expires_unix: now_unix + self.ttl_secs.load(Ordering::Relaxed) as i64,
-            },
-        );
-        token
+        let expires_unix = now_unix + self.ttl_secs.load(Ordering::Relaxed) as i64;
+        let grant = format!("{user_id}:{session_id}").into_bytes();
+        eph.put(&grant_key(&token), grant, now_unix, expires_unix)
+            .await?;
+        eph.put(
+            &session_key(session_id),
+            token.clone().into_bytes(),
+            now_unix,
+            expires_unix,
+        )
+        .await?;
+        Ok(token)
     }
 
     /// Verify and immediately consume `token`. Returns `true` only once, for the
     /// matching session and user, before expiration.
-    pub fn consume(&self, token: &str, session_id: &str, user_id: i64, now_unix: i64) -> bool {
+    pub async fn consume(
+        &self,
+        eph: &dyn EphemeralStore,
+        token: &str,
+        session_id: &str,
+        user_id: i64,
+        now_unix: i64,
+    ) -> Result<bool> {
         let token = token.trim();
         if token.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let mut grants = self.grants.lock().expect("step-up lock poisoned");
-        let Some(g) = grants.remove(token) else {
-            return false;
+        let Some(grant) = eph.take(&grant_key(token), now_unix).await? else {
+            return Ok(false);
         };
-        g.session_id == session_id && g.user_id == user_id && now_unix < g.expires_unix
+        let ok = grant == format!("{user_id}:{session_id}").into_bytes();
+        if ok {
+            eph.clear(&session_key(session_id)).await?;
+        }
+        Ok(ok)
     }
 
-    /// Drop any unused step-up grants associated with `session_id`.
-    pub fn revoke_session(&self, session_id: &str) {
-        let mut grants = self.grants.lock().expect("step-up lock poisoned");
-        grants.retain(|_, g| g.session_id != session_id);
+    /// Drop any unused step-up grant of `session_id`.
+    pub async fn revoke_session(&self, eph: &dyn EphemeralStore, session_id: &str) -> Result<()> {
+        // Taken with no expiry check that matters: anything there is dropped.
+        if let Some(token) = eph.take(&session_key(session_id), i64::MIN).await? {
+            eph.clear(&grant_key(&String::from_utf8_lossy(&token)))
+                .await?;
+        }
+        Ok(())
     }
+}
+
+fn grant_key(token: &str) -> String {
+    format!("stepup:{token}")
+}
+
+fn session_key(session_id: &str) -> String {
+    format!("stepup-of:{session_id}")
 }

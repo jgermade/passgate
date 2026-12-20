@@ -7,6 +7,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 use uuid::Uuid;
 
 use crate::crypto::{hash_token, random_token};
+use crate::ephemeral::EphemeralStore;
 use crate::error::{AuthError, Result};
 use crate::store::{
     ApiKeyRecord, CredentialStore, DBSC_ROTATION_GRACE_SECS, NewApiKey, PasskeyRecord, Session,
@@ -194,6 +195,20 @@ const MIGRATIONS: &[&str] = &[
         expires_at   INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX PFX_api_keys_user ON PFX_api_keys (user_id);
+    "#,
+    // Short-lived state shared by every instance (`EphemeralStore`): values taken once, and hits.
+    r#"
+    CREATE TABLE PFX_ephemeral (
+        key        TEXT PRIMARY KEY,
+        value      BLOB NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX PFX_ephemeral_expiry ON PFX_ephemeral (expires_at);
+    CREATE TABLE PFX_ephemeral_hits (
+        key TEXT NOT NULL,
+        at  INTEGER NOT NULL
+    );
+    CREATE INDEX PFX_ephemeral_hits_key ON PFX_ephemeral_hits (key, at);
     "#,
 ];
 
@@ -1249,6 +1264,133 @@ impl SessionStore for SqliteStore {
         conn.execute(
             &self.q("UPDATE PFX_sessions SET client_ip = NULLIF(?1, ''), user_agent = NULLIF(?2, '') WHERE id = ?3"),
             params![client_ip, user_agent, session_id],
+        )
+        .map_err(map_err)?;
+        Ok(())
+    }
+}
+
+/// How long hits are kept at most, whatever window asks for them: a day.
+const HITS_KEPT_SECS: i64 = 86_400;
+
+impl SqliteStore {
+    /// Now and then (one write in 256), drop what has expired.
+    fn sweep_ephemeral(&self, conn: &Connection, now_unix: i64) -> Result<()> {
+        if rand::random::<u8>() != 0 {
+            return Ok(());
+        }
+        conn.execute(
+            &self.q("DELETE FROM PFX_ephemeral WHERE expires_at <= ?1"),
+            params![now_unix],
+        )
+        .map_err(map_err)?;
+        conn.execute(
+            &self.q("DELETE FROM PFX_ephemeral_hits WHERE at <= ?1"),
+            params![now_unix - HITS_KEPT_SECS],
+        )
+        .map_err(map_err)?;
+        Ok(())
+    }
+}
+
+/// Short-lived state in the same database, so every instance using it shares it.
+#[async_trait]
+impl EphemeralStore for SqliteStore {
+    async fn put(&self, key: &str, value: Vec<u8>, now_unix: i64, expires_unix: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        self.sweep_ephemeral(&conn, now_unix)?;
+        conn.execute(
+            &self.q(
+                "INSERT INTO PFX_ephemeral (key, value, expires_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
+            ),
+            params![key, value, expires_unix],
+        )
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn put_new(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        now_unix: i64,
+        expires_unix: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        self.sweep_ephemeral(&conn, now_unix)?;
+        let n = conn
+            .execute(
+                &self.q(
+                    "INSERT INTO PFX_ephemeral (key, value, expires_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at
+                     WHERE PFX_ephemeral.expires_at <= ?4",
+                ),
+                params![key, value, expires_unix, now_unix],
+            )
+            .map_err(map_err)?;
+        Ok(n == 1)
+    }
+
+    async fn take(&self, key: &str, now_unix: i64) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row: Option<(Vec<u8>, i64)> = conn
+            .query_row(
+                &self.q("DELETE FROM PFX_ephemeral WHERE key = ?1 RETURNING value, expires_at"),
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(map_err)?;
+        Ok(row
+            .filter(|(_, expires_at)| now_unix < *expires_at)
+            .map(|(value, _)| value))
+    }
+
+    async fn hits(&self, key: &str, now_unix: i64, window_secs: i64) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let n: i64 = conn
+            .query_row(
+                &self.q("SELECT COUNT(*) FROM PFX_ephemeral_hits WHERE key = ?1 AND at > ?2"),
+                params![key, now_unix - window_secs],
+                |row| row.get(0),
+            )
+            .map_err(map_err)?;
+        Ok(n as usize)
+    }
+
+    async fn hit(&self, key: &str, now_unix: i64, window_secs: i64, max: usize) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        self.sweep_ephemeral(&conn, now_unix)?;
+        let cutoff = now_unix - window_secs;
+        conn.execute(
+            &self.q("DELETE FROM PFX_ephemeral_hits WHERE key = ?1 AND at <= ?2"),
+            params![key, cutoff.min(now_unix - HITS_KEPT_SECS)],
+        )
+        .map_err(map_err)?;
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
+        let n = conn
+            .execute(
+                &self.q(
+                    "INSERT INTO PFX_ephemeral_hits (key, at)
+                     SELECT ?1, ?2 WHERE (SELECT COUNT(*) FROM PFX_ephemeral_hits WHERE key = ?1 AND at > ?3) < ?4",
+                ),
+                params![key, now_unix, cutoff, max],
+            )
+            .map_err(map_err)?;
+        Ok(n == 1)
+    }
+
+    async fn clear(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            &self.q("DELETE FROM PFX_ephemeral WHERE key = ?1"),
+            params![key],
+        )
+        .map_err(map_err)?;
+        conn.execute(
+            &self.q("DELETE FROM PFX_ephemeral_hits WHERE key = ?1"),
+            params![key],
         )
         .map_err(map_err)?;
         Ok(())

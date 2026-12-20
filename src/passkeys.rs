@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +10,7 @@ use webauthn_rs::prelude::{
 
 use crate::config::AuthConfig;
 use crate::crypto::random_token;
+use crate::ephemeral::EphemeralStore;
 use crate::error::{AuthError, Result};
 
 /// Signed cookie binding a WebAuthn ceremony to the browser that started it.
@@ -23,6 +22,7 @@ pub struct CeremonyCookie {
     pub user_id: Option<i64>,
 }
 
+#[derive(Serialize, Deserialize)]
 enum CeremonyState {
     Register {
         user_id: i64,
@@ -44,7 +44,6 @@ enum CeremonyState {
 /// and user-verified passkey step-up with single-use ceremonies.
 pub struct PasskeyEngine {
     webauthn: Webauthn,
-    ceremonies: Mutex<HashMap<String, CeremonyState>>,
     ttl: Duration,
 }
 
@@ -59,28 +58,45 @@ impl PasskeyEngine {
             .map_err(|e| AuthError::InvalidConfig(format!("webauthn: {e}")))?;
         Ok(Self {
             webauthn,
-            ceremonies: Mutex::new(HashMap::new()),
             ttl: cfg.passkey_ceremony_ttl,
         })
     }
 
-    fn insert(&self, state: CeremonyState, now_unix: i64) -> String {
-        let mut map = self.ceremonies.lock().expect("ceremony lock poisoned");
-        if map.len() > 1024 {
-            map.retain(|_, s| match s {
-                CeremonyState::Register { expires_unix, .. }
-                | CeremonyState::DiscoverableLogin { expires_unix, .. }
-                | CeremonyState::StepUp { expires_unix, .. } => now_unix < *expires_unix,
-            });
-        }
+    async fn insert(
+        &self,
+        eph: &dyn EphemeralStore,
+        state: CeremonyState,
+        now_unix: i64,
+    ) -> Result<String> {
         let id = random_token(24);
-        map.insert(id.clone(), state);
-        id
+        let raw = serde_json::to_vec(&state)
+            .map_err(|e| AuthError::WebAuthn(format!("ceremony state: {e}")))?;
+        eph.put(
+            &ceremony_key(&id),
+            raw,
+            now_unix,
+            now_unix + self.ttl.as_secs() as i64,
+        )
+        .await?;
+        Ok(id)
+    }
+
+    async fn take(
+        &self,
+        eph: &dyn EphemeralStore,
+        id: &str,
+        now_unix: i64,
+    ) -> Result<Option<CeremonyState>> {
+        Ok(eph
+            .take(&ceremony_key(id), now_unix)
+            .await?
+            .and_then(|raw| serde_json::from_slice(&raw).ok()))
     }
 
     /// Start a resident-key, user-verified passkey registration ceremony.
-    pub fn begin_register(
+    pub async fn begin_register(
         &self,
+        eph: &dyn EphemeralStore,
         user_id: i64,
         webauthn_id: Uuid,
         email: &str,
@@ -96,14 +112,17 @@ impl PasskeyEngine {
             .webauthn
             .start_passkey_registration(webauthn_id, email, email, exclude)
             .map_err(|e| AuthError::WebAuthn(e.to_string()))?;
-        let id = self.insert(
-            CeremonyState::Register {
-                user_id,
-                state: reg_state,
-                expires_unix: now_unix + self.ttl.as_secs() as i64,
-            },
-            now_unix,
-        );
+        let id = self
+            .insert(
+                eph,
+                CeremonyState::Register {
+                    user_id,
+                    state: reg_state,
+                    expires_unix: now_unix + self.ttl.as_secs() as i64,
+                },
+                now_unix,
+            )
+            .await?;
         Ok((
             ccr,
             CeremonyCookie {
@@ -114,18 +133,15 @@ impl PasskeyEngine {
     }
 
     /// Finish registration and return the verified [`Passkey`] (single-use ceremony).
-    pub fn finish_register(
+    pub async fn finish_register(
         &self,
+        eph: &dyn EphemeralStore,
         cookie: &CeremonyCookie,
         user_id: i64,
         reg: &RegisterPublicKeyCredential,
         now_unix: i64,
     ) -> Result<Passkey> {
-        let entry = self
-            .ceremonies
-            .lock()
-            .expect("ceremony lock poisoned")
-            .remove(&cookie.id);
+        let entry = self.take(eph, &cookie.id, now_unix).await?;
         let Some(CeremonyState::Register {
             user_id: expected_uid,
             state,
@@ -143,18 +159,25 @@ impl PasskeyEngine {
     }
 
     /// Start a discoverable (usernameless) passkey login ceremony with `UserVerificationPolicy::Required`.
-    pub fn begin_login(&self, now_unix: i64) -> Result<(RequestChallengeResponse, CeremonyCookie)> {
+    pub async fn begin_login(
+        &self,
+        eph: &dyn EphemeralStore,
+        now_unix: i64,
+    ) -> Result<(RequestChallengeResponse, CeremonyCookie)> {
         let (rcr, auth_state) = self
             .webauthn
             .start_discoverable_authentication()
             .map_err(|e| AuthError::WebAuthn(e.to_string()))?;
-        let id = self.insert(
-            CeremonyState::DiscoverableLogin {
-                state: auth_state,
-                expires_unix: now_unix + self.ttl.as_secs() as i64,
-            },
-            now_unix,
-        );
+        let id = self
+            .insert(
+                eph,
+                CeremonyState::DiscoverableLogin {
+                    state: auth_state,
+                    expires_unix: now_unix + self.ttl.as_secs() as i64,
+                },
+                now_unix,
+            )
+            .await?;
         Ok((rcr, CeremonyCookie { id, user_id: None }))
     }
 
@@ -168,18 +191,15 @@ impl PasskeyEngine {
     }
 
     /// Finish discoverable login against the user's passkeys (enforcing UV & clone counter checks).
-    pub fn finish_login(
+    pub async fn finish_login(
         &self,
+        eph: &dyn EphemeralStore,
         cookie: &CeremonyCookie,
         auth: &PublicKeyCredential,
         user_passkeys: &mut [Passkey],
         now_unix: i64,
     ) -> Result<(Vec<u8>, String)> {
-        let entry = self
-            .ceremonies
-            .lock()
-            .expect("ceremony lock poisoned")
-            .remove(&cookie.id);
+        let entry = self.take(eph, &cookie.id, now_unix).await?;
         let Some(CeremonyState::DiscoverableLogin {
             state,
             expires_unix,
@@ -206,8 +226,9 @@ impl PasskeyEngine {
     }
 
     /// Start a passkey step-up ceremony scoped to the signed-in user's credentials with UV required.
-    pub fn begin_step_up(
+    pub async fn begin_step_up(
         &self,
+        eph: &dyn EphemeralStore,
         user_id: i64,
         user_passkeys: &[Passkey],
         now_unix: i64,
@@ -221,14 +242,17 @@ impl PasskeyEngine {
             .webauthn
             .start_passkey_authentication(user_passkeys)
             .map_err(|e| AuthError::WebAuthn(e.to_string()))?;
-        let id = self.insert(
-            CeremonyState::StepUp {
-                user_id,
-                state: auth_state,
-                expires_unix: now_unix + self.ttl.as_secs() as i64,
-            },
-            now_unix,
-        );
+        let id = self
+            .insert(
+                eph,
+                CeremonyState::StepUp {
+                    user_id,
+                    state: auth_state,
+                    expires_unix: now_unix + self.ttl.as_secs() as i64,
+                },
+                now_unix,
+            )
+            .await?;
         Ok((
             rcr,
             CeremonyCookie {
@@ -239,19 +263,16 @@ impl PasskeyEngine {
     }
 
     /// Finish a step-up assertion, strictly enforcing user verification and clone counter checks.
-    pub fn finish_step_up(
+    pub async fn finish_step_up(
         &self,
+        eph: &dyn EphemeralStore,
         cookie: &CeremonyCookie,
         user_id: i64,
         auth: &PublicKeyCredential,
         user_passkeys: &mut [Passkey],
         now_unix: i64,
     ) -> Result<(Vec<u8>, String)> {
-        let entry = self
-            .ceremonies
-            .lock()
-            .expect("ceremony lock poisoned")
-            .remove(&cookie.id);
+        let entry = self.take(eph, &cookie.id, now_unix).await?;
         let Some(CeremonyState::StepUp {
             user_id: expected_uid,
             state,
@@ -295,4 +316,8 @@ fn update_matched_passkey(
         }
     }
     Err(AuthError::WebAuthn("unknown passkey credential".into()))
+}
+
+fn ceremony_key(id: &str) -> String {
+    format!("ceremony:{id}")
 }

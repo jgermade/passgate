@@ -53,6 +53,8 @@ async fn prefixed_tables_beside_the_application_s() {
             "auth_migrations",
             "auth_passkeys",
             "auth_api_keys",
+            "auth_ephemeral",
+            "auth_ephemeral_hits",
             "auth_passwords",
             "auth_sessions",
             "auth_user_totp",
@@ -71,7 +73,7 @@ async fn prefixed_tables_beside_the_application_s() {
         let applied: i64 = guard
             .query_row("SELECT COUNT(*) FROM auth_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(applied, 8);
+        assert_eq!(applied, 9);
         guard
             .execute("INSERT INTO songs (title) VALUES ('Fiction')", [])
             .unwrap();
@@ -102,7 +104,7 @@ async fn a_passgate_0_2_database_moves_its_users_credentials_over() {
         let conn = Connection::open(&dir).unwrap();
         conn.execute_batch(
             "DROP TABLE migrations; DROP TABLE passwords; DROP TABLE webauthn_handles;
-             DROP TABLE api_keys;
+             DROP TABLE api_keys; DROP TABLE ephemeral; DROP TABLE ephemeral_hits;
              CREATE TABLE users (
                  id INTEGER PRIMARY KEY, email TEXT NOT NULL DEFAULT '',
                  username TEXT NOT NULL DEFAULT '', webauthn_id BLOB NOT NULL UNIQUE,
@@ -131,7 +133,7 @@ async fn a_passgate_0_2_database_moves_its_users_credentials_over() {
     let applied: i64 = guard
         .query_row("SELECT COUNT(*) FROM migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(applied, 8);
+    assert_eq!(applied, 9);
     // The users are left for the application to take.
     let kept: i64 = guard
         .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))

@@ -694,7 +694,7 @@ async fn passkey_registration_login_step_up_and_rotation() {
     ));
 
     // Discoverable passkey login works on a new browser, and rejects wrong origins.
-    let (login_opts, login_cookie) = auth.begin_passkey_login().unwrap();
+    let (login_opts, login_cookie) = auth.begin_passkey_login().await.unwrap();
     let wrong_origin = soft.get(
         &serde_json::to_value(&login_opts).unwrap(),
         "https://evil.example.com",
@@ -706,7 +706,7 @@ async fn passkey_registration_login_step_up_and_rotation() {
             .is_err()
     );
 
-    let (login_opts2, login_cookie2) = auth.begin_passkey_login().unwrap();
+    let (login_opts2, login_cookie2) = auth.begin_passkey_login().await.unwrap();
     let ok_login = soft.get(&serde_json::to_value(&login_opts2).unwrap(), origin, 0x05);
     let logged_in = auth
         .finish_passkey_login(&login_cookie2, &ok_login, None)
@@ -957,7 +957,7 @@ async fn reconfigure_takes_effect_without_a_restart() {
         Err(AuthError::RateLimited)
     ));
     assert!(matches!(
-        auth.begin_passkey_login(),
+        auth.begin_passkey_login().await,
         Err(AuthError::NotFound)
     ));
 
@@ -976,7 +976,7 @@ async fn reconfigure_takes_effect_without_a_restart() {
     // Passkeys back on.
     auth.reconfigure(cfg).unwrap();
     assert!(auth.passkeys_enabled());
-    assert!(auth.begin_passkey_login().is_ok());
+    assert!(auth.begin_passkey_login().await.is_ok());
 }
 
 #[tokio::test]

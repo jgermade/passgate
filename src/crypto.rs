@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::Engine;
@@ -12,6 +10,7 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::ephemeral::EphemeralStore;
 use crate::error::{AuthError, Result};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -128,23 +127,27 @@ impl Signer {
     }
 }
 
-/// In-memory set of single-use nonces remembered until expiry.
-#[derive(Default)]
+/// Single-use nonces, remembered in the [`EphemeralStore`] until they expire.
 pub struct NonceSet {
-    seen: Mutex<HashMap<String, i64>>,
+    prefix: &'static str,
 }
 
 impl NonceSet {
+    /// Nonces kept under `prefix`.
+    pub const fn new(prefix: &'static str) -> Self {
+        Self { prefix }
+    }
+
     /// Mark `nonce` as used until `expires_unix`. Returns `true` only on first use.
-    pub fn use_once(&self, nonce: &str, now_unix: i64, expires_unix: i64) -> bool {
-        let mut seen = self.seen.lock().expect("nonce lock poisoned");
-        if seen.len() > 1024 {
-            seen.retain(|_, exp| *exp > now_unix);
-        }
-        if seen.contains_key(nonce) {
-            return false;
-        }
-        seen.insert(nonce.to_string(), expires_unix);
-        true
+    pub async fn use_once(
+        &self,
+        eph: &dyn EphemeralStore,
+        nonce: &str,
+        now_unix: i64,
+        expires_unix: i64,
+    ) -> Result<bool> {
+        let key = format!("{}{nonce}", self.prefix);
+        eph.put_new(&key, Vec::new(), now_unix, expires_unix.max(now_unix + 1))
+            .await
     }
 }

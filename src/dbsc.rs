@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -14,6 +12,7 @@ use sha2::Sha256;
 
 use crate::config::AuthConfig;
 use crate::crypto::random_token;
+use crate::ephemeral::EphemeralStore;
 use crate::error::{AuthError, Result};
 use crate::store::Session;
 
@@ -33,29 +32,26 @@ pub enum RefreshProofError {
     Terminal(AuthError),
 }
 
-/// Single-use, expiring in-memory DBSC challenge store.
+/// Single-use, expiring DBSC challenges, one per `(kind, target)`, kept in the
+/// [`EphemeralStore`] with the count of stale ones answered in a row.
 pub struct DbscStore {
-    inner: Mutex<DbscState>,
     ttl_secs: AtomicU64,
 }
 
-#[derive(Default)]
-struct DbscState {
-    challenges: HashMap<String, DbscChallenge>,
-    by_target: HashMap<String, String>,
-    stale_retries: HashMap<String, usize>,
+/// How long a run of stale challenges is remembered.
+const STALE_WINDOW_SECS: i64 = 3600;
+
+fn challenge_key(kind: &str, target: &str) -> String {
+    format!("dbsc:{kind}:{target}")
 }
 
-struct DbscChallenge {
-    kind: &'static str,
-    target: String,
-    expires_unix: i64,
+fn stale_key(dbsc_id: &str) -> String {
+    format!("dbsc-stale:{dbsc_id}")
 }
 
 impl DbscStore {
     pub fn new(ttl: Duration) -> Self {
         Self {
-            inner: Mutex::new(DbscState::default()),
             ttl_secs: AtomicU64::new(ttl.as_secs()),
         }
     }
@@ -66,84 +62,81 @@ impl DbscStore {
     }
 
     /// Issue a fresh single-use challenge for `(kind, target)`, replacing any unused previous one.
-    pub fn issue(&self, kind: &'static str, target: &str, now_unix: i64) -> String {
-        let mut st = self.inner.lock().expect("dbsc lock poisoned");
-        if st.challenges.len() > 1024 {
-            let expired: Vec<String> = st
-                .challenges
-                .iter()
-                .filter(|(_, ch)| now_unix >= ch.expires_unix)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for nonce in expired {
-                if let Some(ch) = st.challenges.remove(&nonce) {
-                    let key = format!("{}:{}", ch.kind, ch.target);
-                    if st.by_target.get(&key) == Some(&nonce) {
-                        st.by_target.remove(&key);
-                    }
-                }
-            }
-        }
-        let key = format!("{kind}:{target}");
-        if let Some(prev) = st.by_target.remove(&key) {
-            st.challenges.remove(&prev);
-        }
+    pub async fn issue(
+        &self,
+        eph: &dyn EphemeralStore,
+        kind: &'static str,
+        target: &str,
+        now_unix: i64,
+    ) -> Result<String> {
         let nonce = random_token(32);
-        st.challenges.insert(
-            nonce.clone(),
-            DbscChallenge {
-                kind,
-                target: target.to_string(),
-                expires_unix: now_unix + self.ttl_secs.load(Ordering::Relaxed) as i64,
-            },
-        );
-        st.by_target.insert(key, nonce.clone());
-        nonce
+        let expires_unix = now_unix + self.ttl_secs.load(Ordering::Relaxed) as i64;
+        let value = format!("{expires_unix}:{nonce}").into_bytes();
+        eph.put(&challenge_key(kind, target), value, now_unix, expires_unix)
+            .await?;
+        Ok(nonce)
     }
 
-    /// Verify and immediately burn `nonce` (single-use even on failure).
-    pub fn consume(&self, kind: &'static str, target: &str, nonce: &str, now_unix: i64) -> bool {
+    /// Verify and burn the challenge of `(kind, target)` if `nonce` is it; another nonce leaves
+    /// it as it is.
+    pub async fn consume(
+        &self,
+        eph: &dyn EphemeralStore,
+        kind: &'static str,
+        target: &str,
+        nonce: &str,
+        now_unix: i64,
+    ) -> Result<bool> {
         if nonce.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let mut st = self.inner.lock().expect("dbsc lock poisoned");
-        let Some(ch) = st.challenges.remove(nonce) else {
-            return false;
+        let key = challenge_key(kind, target);
+        let Some(raw) = eph.take(&key, now_unix).await? else {
+            return Ok(false);
         };
-        let key = format!("{}:{}", ch.kind, ch.target);
-        if st.by_target.get(&key).map(String::as_str) == Some(nonce) {
-            st.by_target.remove(&key);
+        let raw = String::from_utf8_lossy(&raw).into_owned();
+        let Some((expires_unix, held)) = raw
+            .split_once(':')
+            .and_then(|(exp, held)| Some((exp.parse::<i64>().ok()?, held)))
+        else {
+            return Ok(false);
+        };
+        if !crate::crypto::ct_eq(held, nonce) {
+            eph.put(&key, raw.clone().into_bytes(), now_unix, expires_unix)
+                .await?;
+            return Ok(false);
         }
-        if ch.kind == kind && ch.target == target && now_unix < ch.expires_unix {
-            if kind == "ref" {
-                st.stale_retries.remove(target);
-            }
-            return true;
+        if kind == "ref" {
+            eph.clear(&stale_key(target)).await?;
         }
-        false
+        Ok(true)
     }
 
-    /// Increment and return the consecutive stale-challenge counter for `dbsc_id`.
-    pub fn record_stale_challenge(&self, dbsc_id: &str) -> usize {
-        let mut st = self.inner.lock().expect("dbsc lock poisoned");
-        if st.stale_retries.len() > 2048 {
-            st.stale_retries.clear();
-        }
-        let count = st.stale_retries.entry(dbsc_id.to_string()).or_insert(0);
-        *count += 1;
-        *count
+    /// Count one more stale challenge answered for `dbsc_id`, and return how many in a row.
+    pub async fn record_stale_challenge(
+        &self,
+        eph: &dyn EphemeralStore,
+        dbsc_id: &str,
+        now_unix: i64,
+    ) -> Result<usize> {
+        let key = stale_key(dbsc_id);
+        eph.hit(&key, now_unix, STALE_WINDOW_SECS, usize::MAX)
+            .await?;
+        eph.hits(&key, now_unix, STALE_WINDOW_SECS).await
     }
 
     /// Drop any pending challenge for `(kind, target)`.
-    pub fn revoke(&self, kind: &'static str, target: &str) {
-        let mut st = self.inner.lock().expect("dbsc lock poisoned");
-        let key = format!("{kind}:{target}");
-        if let Some(nonce) = st.by_target.remove(&key) {
-            st.challenges.remove(&nonce);
-        }
+    pub async fn revoke(
+        &self,
+        eph: &dyn EphemeralStore,
+        kind: &'static str,
+        target: &str,
+    ) -> Result<()> {
+        eph.clear(&challenge_key(kind, target)).await?;
         if kind == "ref" {
-            st.stale_retries.remove(target);
+            eph.clear(&stale_key(target)).await?;
         }
+        Ok(())
     }
 }
 
@@ -382,8 +375,9 @@ pub struct VerifiedRegistration {
 /// Verify a DBSC registration JWT (`Secure-Session-Response`).
 /// Requires `typ: "dbsc+jwt"`, `alg` in `{ES256, RS256}`, embedded public `jwk`,
 /// valid self-signature, valid `iat` (if present), and a live single-use registration `jti`.
-pub fn verify_registration_proof(
+pub async fn verify_registration_proof(
     store: &DbscStore,
+    eph: &dyn EphemeralStore,
     raw_header: &str,
     session_id: &str,
     now_unix: i64,
@@ -395,12 +389,14 @@ pub fn verify_registration_proof(
         .ok_or_else(|| AuthError::DbscFailed("missing jwk in registration proof".into()))?;
     let parsed = parse_jwk(&hdr.alg, jwk_val)?;
     verify_signature(&parsed, signing_input.as_bytes(), &sig_bytes)?;
-    verify_claims(store, "reg", session_id, &payload_bytes, now_unix).map_err(|e| match e {
-        RefreshProofError::StaleChallenge => {
-            AuthError::DbscFailed("invalid or expired challenge".into())
-        }
-        RefreshProofError::Terminal(err) => err,
-    })?;
+    verify_claims(store, eph, "reg", session_id, &payload_bytes, now_unix)
+        .await
+        .map_err(|e| match e {
+            RefreshProofError::StaleChallenge => {
+                AuthError::DbscFailed("invalid or expired challenge".into())
+            }
+            RefreshProofError::Terminal(err) => err,
+        })?;
     let canonical_jwk = match parsed {
         ParsedPublicKey::Es256 { canonical_jwk, .. }
         | ParsedPublicKey::Rs256 { canonical_jwk, .. } => canonical_jwk,
@@ -415,8 +411,9 @@ pub fn verify_registration_proof(
 /// Rejects any embedded `jwk`, checks `alg`, signature, `iat`, and single-use refresh `jti`.
 /// Returns `Err(RefreshProofError::StaleChallenge)` ONLY after the cryptographic signature
 /// matched the stored key.
-pub fn verify_refresh_proof(
+pub async fn verify_refresh_proof(
     store: &DbscStore,
+    eph: &dyn EphemeralStore,
     raw_header: &str,
     dbsc_id: &str,
     stored_alg: &str,
@@ -441,7 +438,7 @@ pub fn verify_refresh_proof(
     let parsed = parse_jwk(&hdr.alg, &jwk_val).map_err(RefreshProofError::Terminal)?;
     verify_signature(&parsed, signing_input.as_bytes(), &sig_bytes)
         .map_err(RefreshProofError::Terminal)?;
-    verify_claims(store, "ref", dbsc_id, &payload_bytes, now_unix)
+    verify_claims(store, eph, "ref", dbsc_id, &payload_bytes, now_unix).await
 }
 
 fn parse_compact_jws(raw_header: &str) -> Result<(JwsHeader, String, Vec<u8>, Vec<u8>)> {
@@ -494,8 +491,9 @@ fn verify_signature(key: &ParsedPublicKey, signing_input: &[u8], sig_bytes: &[u8
     }
 }
 
-fn verify_claims(
+async fn verify_claims(
     store: &DbscStore,
+    eph: &dyn EphemeralStore,
     kind: &'static str,
     target: &str,
     payload_bytes: &[u8],
@@ -511,7 +509,11 @@ fn verify_claims(
             "iat out of range".into(),
         )));
     }
-    if !store.consume(kind, target, &claims.jti, now_unix) {
+    let fresh = store
+        .consume(eph, kind, target, &claims.jti, now_unix)
+        .await
+        .map_err(RefreshProofError::Terminal)?;
+    if !fresh {
         return Err(RefreshProofError::StaleChallenge);
     }
     Ok(())

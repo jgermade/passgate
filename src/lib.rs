@@ -24,6 +24,7 @@ pub mod config;
 pub mod crypto;
 pub mod dbsc;
 pub mod email;
+pub mod ephemeral;
 pub mod error;
 pub mod events;
 pub mod passkeys;
@@ -40,6 +41,7 @@ pub use clock::{Clock, MockClock, SystemClock};
 pub use config::{AuthConfig, CookieNames, Factor, Limit, RateLimits};
 pub use dbsc::DbscInstructions;
 pub use email::{CodePurpose, EmailCode, LogMailer, Mailer, MemoryMailer, SwappableMailer};
+pub use ephemeral::{EphemeralStore, MemoryEphemeral};
 pub use error::{AuthError, Result};
 pub use events::{AuthEvent, Credential, CredentialChange, EventHook, SessionEnd};
 pub use service::{

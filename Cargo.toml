@@ -32,7 +32,12 @@ subtle = "2.6"
 thiserror = "2"
 url = "2.5"
 uuid = { version = "1", features = ["v4", "serde"] }
-webauthn-rs = { version = "0.6", features = ["resident-key-support", "conditional-ui"] }
+webauthn-rs = { version = "0.6", features = [
+    "resident-key-support",
+    "conditional-ui",
+    # The ceremonies' state is kept in the EphemeralStore, on the server, never sent to a client.
+    "danger-allow-state-serialisation",
+] }
 
 # Optional Axum HTTP adapter
 axum = { version = "0.8", optional = true }

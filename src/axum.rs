@@ -1219,7 +1219,7 @@ pub async fn handle_mfa_passkey_finish<S: AuthStore, M: Mailer>(
 pub async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
 ) -> Response {
-    match auth.begin_passkey_login() {
+    match auth.begin_passkey_login().await {
         Ok((options, ceremony_cookie)) => {
             let names = auth.config().cookie_names();
             let mut resp = json_response(StatusCode::OK, &options);
