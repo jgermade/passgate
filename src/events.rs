@@ -44,9 +44,9 @@ pub enum AuthEvent {
         user_id: i64,
         credential: Credential,
         change: CredentialChange,
-        /// The passkey's ID, for [`Credential::Passkey`].
+        /// The passkey's or API key's ID, for [`Credential::Passkey`] and [`Credential::ApiKey`].
         #[serde(skip_serializing_if = "Option::is_none")]
-        passkey_id: Option<i64>,
+        credential_id: Option<i64>,
     },
     /// The user proved themselves again with `factor` (step-up) in the session `session_id`
     /// (the rotated one, which the step-up token is bound to).
@@ -98,6 +98,8 @@ pub enum Credential {
     Passkey,
     /// The account's email address (changed with a code to the new one).
     Email,
+    /// An API key ([`PassGate::create_api_key`](crate::PassGate::create_api_key)).
+    ApiKey,
 }
 
 /// What happened to it ([`AuthEvent::CredentialChanged`]).

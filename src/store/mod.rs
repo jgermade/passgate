@@ -106,6 +106,46 @@ pub struct PasskeyRecord {
     pub last_used_at: i64,
 }
 
+/// One of a user's API keys, as passgate keeps it: never the key itself, only its SHA-256.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiKeyRecord {
+    pub id: i64,
+    pub user_id: i64,
+    /// The name its user gave it ("backup script", "phone").
+    pub name: String,
+    /// The key's first characters (its prefix and a few more), to tell keys apart in a list.
+    pub hint: String,
+    /// What it may do, as the application names it (`"library:read"`); empty: whatever its user
+    /// may. [`ApiKeyRecord::allows`] checks one.
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+    /// When it was last used (`0`: never); noted at most once a minute.
+    pub last_used_at: i64,
+    /// When it stops working (`0`: never).
+    pub expires_at: i64,
+}
+
+/// A new API key for [`CredentialStore::add_api_key`]: what its record will hold, and the key's
+/// SHA-256 (never the key).
+#[derive(Debug, Clone, Copy)]
+pub struct NewApiKey<'a> {
+    pub user_id: i64,
+    pub name: &'a str,
+    pub hint: &'a str,
+    pub key_hash: &'a [u8; 32],
+    pub scopes: &'a [String],
+    pub created_at: i64,
+    /// `0`: never.
+    pub expires_at: i64,
+}
+
+impl ApiKeyRecord {
+    /// Whether the key may do `scope`: it lists it, or lists none (its user's full reach).
+    pub fn allows(&self, scope: &str) -> bool {
+        self.scopes.is_empty() || self.scopes.iter().any(|s| s == scope)
+    }
+}
+
 /// Duration for which the previous cookie token remains accepted after an
 /// asynchronous DBSC bind or proactive refresh so concurrent SPA requests
 /// do not trigger spurious 401s or clear the freshly issued cookie.
@@ -269,8 +309,23 @@ pub trait CredentialStore: Send + Sync {
     /// Delete one passkey belonging to `user_id`.
     async fn delete_passkey(&self, user_id: i64, passkey_id: i64) -> Result<()>;
 
+    /// Store a new API key: only its SHA-256 (`key_hash`, unique), never the key.
+    async fn add_api_key(&self, key: NewApiKey<'_>) -> Result<ApiKeyRecord>;
+
+    /// The API key whose SHA-256 is `key_hash` (expired ones too: `PassGate` checks).
+    async fn api_key_by_hash(&self, key_hash: &[u8; 32]) -> Result<ApiKeyRecord>;
+
+    /// The API keys of `user_id`, oldest first.
+    async fn api_keys_by_user(&self, user_id: i64) -> Result<Vec<ApiKeyRecord>>;
+
+    /// Note an API key's use at `now_unix`.
+    async fn touch_api_key(&self, id: i64, now_unix: i64) -> Result<()>;
+
+    /// Delete one of `user_id`'s API keys; another user's, or one gone, is `Err(NotFound)`.
+    async fn delete_api_key(&self, user_id: i64, id: i64) -> Result<()>;
+
     /// Delete every credential of `user_id`: password, TOTP enrollment, recovery codes,
-    /// WebAuthn handle and passkeys (the user is gone).
+    /// WebAuthn handle, passkeys and API keys (the user is gone).
     async fn delete_user_credentials(&self, user_id: i64) -> Result<()>;
 }
 
@@ -543,6 +598,26 @@ where
         self.credentials.delete_passkey(user_id, passkey_id).await
     }
 
+    async fn add_api_key(&self, key: NewApiKey<'_>) -> Result<ApiKeyRecord> {
+        self.credentials.add_api_key(key).await
+    }
+
+    async fn api_key_by_hash(&self, key_hash: &[u8; 32]) -> Result<ApiKeyRecord> {
+        self.credentials.api_key_by_hash(key_hash).await
+    }
+
+    async fn api_keys_by_user(&self, user_id: i64) -> Result<Vec<ApiKeyRecord>> {
+        self.credentials.api_keys_by_user(user_id).await
+    }
+
+    async fn touch_api_key(&self, id: i64, now_unix: i64) -> Result<()> {
+        self.credentials.touch_api_key(id, now_unix).await
+    }
+
+    async fn delete_api_key(&self, user_id: i64, id: i64) -> Result<()> {
+        self.credentials.delete_api_key(user_id, id).await
+    }
+
     async fn delete_user_credentials(&self, user_id: i64) -> Result<()> {
         self.credentials.delete_user_credentials(user_id).await
     }
@@ -692,6 +767,8 @@ struct MemState {
     webauthn_handles: HashMap<i64, Uuid>,
     totps: HashMap<i64, TotpRecord>,
     passkeys: HashMap<i64, PasskeyRecord>,
+    next_api_key_id: i64,
+    api_keys: HashMap<i64, ([u8; 32], ApiKeyRecord)>,
     sessions: HashMap<String, MemSessionEntry>,
 }
 
@@ -998,7 +1075,80 @@ impl CredentialStore for MemoryStore {
         st.passkeys.retain(|_, p| p.user_id != user_id);
         st.password_hashes.remove(&user_id);
         st.webauthn_handles.remove(&user_id);
+        st.api_keys.retain(|_, (_, k)| k.user_id != user_id);
         Ok(())
+    }
+
+    async fn add_api_key(&self, key: NewApiKey<'_>) -> Result<ApiKeyRecord> {
+        let NewApiKey {
+            user_id,
+            name,
+            hint,
+            key_hash,
+            scopes,
+            created_at,
+            expires_at,
+        } = key;
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if st.api_keys.values().any(|(h, _)| h == key_hash) {
+            return Err(AuthError::Conflict);
+        }
+        st.next_api_key_id += 1;
+        let rec = ApiKeyRecord {
+            id: st.next_api_key_id,
+            user_id,
+            name: name.to_string(),
+            hint: hint.to_string(),
+            scopes: scopes.to_vec(),
+            created_at,
+            last_used_at: 0,
+            expires_at,
+        };
+        st.api_keys.insert(rec.id, (*key_hash, rec.clone()));
+        Ok(rec)
+    }
+
+    async fn api_key_by_hash(&self, key_hash: &[u8; 32]) -> Result<ApiKeyRecord> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        st.api_keys
+            .values()
+            .find(|(h, _)| h == key_hash)
+            .map(|(_, k)| k.clone())
+            .ok_or(AuthError::NotFound)
+    }
+
+    async fn api_keys_by_user(&self, user_id: i64) -> Result<Vec<ApiKeyRecord>> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        let mut out: Vec<ApiKeyRecord> = st
+            .api_keys
+            .values()
+            .filter(|(_, k)| k.user_id == user_id)
+            .map(|(_, k)| k.clone())
+            .collect();
+        out.sort_by_key(|k| (k.created_at, k.id));
+        Ok(out)
+    }
+
+    async fn touch_api_key(&self, id: i64, now_unix: i64) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        match st.api_keys.get_mut(&id) {
+            Some((_, k)) => {
+                k.last_used_at = now_unix;
+                Ok(())
+            }
+            None => Err(AuthError::NotFound),
+        }
+    }
+
+    async fn delete_api_key(&self, user_id: i64, id: i64) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        match st.api_keys.get(&id) {
+            Some((_, k)) if k.user_id == user_id => {
+                st.api_keys.remove(&id);
+                Ok(())
+            }
+            _ => Err(AuthError::NotFound),
+        }
     }
 }
 

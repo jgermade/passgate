@@ -10,7 +10,7 @@ use webauthn_rs::prelude::{
 
 use crate::clock::{Clock, SystemClock};
 use crate::config::{AuthConfig, Factor};
-use crate::crypto::{NonceSet, Signer, random_token, six_digits};
+use crate::crypto::{NonceSet, Signer, hash_token, random_token, six_digits};
 use crate::dbsc::{
     DBSC_MAX_CHALLENGE_RETRIES, DbscInstructions, DbscStore, RefreshProofError,
     format_challenge_header, format_registration_header, unquote_sf_string, verify_refresh_proof,
@@ -24,11 +24,26 @@ use crate::events::{AuthEvent, Credential, CredentialChange, EventHook, SessionE
 use crate::passkeys::{CeremonyCookie, PasskeyEngine};
 use crate::password::{hash_password, validate_password, verify_dummy_password, verify_password};
 use crate::stepup::StepUpStore;
-use crate::store::{AuthStore, PasskeyRecord, Session, User, validate_username};
+use crate::store::{
+    ApiKeyRecord, AuthStore, NewApiKey, PasskeyRecord, Session, User, validate_username,
+};
 use crate::totp::{
     AttemptLimiter, TOTP_RECOVERY_CODE_COUNT, base32_encode, decrypt_secret, encrypt_secret,
     generate_recovery_codes, generate_secret, hash_recovery_code, otpauth_uri, verify_totp_code,
 };
+
+/// The most API keys one user may keep.
+pub const MAX_API_KEYS_PER_USER: usize = 50;
+/// The most scopes one API key may list.
+pub const MAX_API_KEY_SCOPES: usize = 32;
+
+/// A scope's name: 1 to 64 of `a-z`, `0-9`, `.`, `_`, `:` and `-`.
+fn valid_scope(scope: &str) -> bool {
+    (1..=64).contains(&scope.len())
+        && scope
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".:_-".contains(&b))
+}
 
 /// Optional access policy hook deciding whether an email address is allowed to sign in.
 pub type EmailPolicy = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -280,13 +295,13 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         user_id: i64,
         credential: Credential,
         change: CredentialChange,
-        passkey_id: Option<i64>,
+        credential_id: Option<i64>,
     ) {
         self.emit(AuthEvent::CredentialChanged {
             user_id,
             credential,
             change,
-            passkey_id,
+            credential_id,
         });
     }
 
@@ -1532,6 +1547,123 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     pub async fn forget_user(&self, user_id: i64) -> Result<()> {
         self.store.delete_user_sessions(user_id).await?;
         self.store.delete_user_credentials(user_id).await
+    }
+
+    // --- API keys ---
+
+    /// Make an API key for `user` (with [`AuthConfig::api_keys`]): a long-lived secret for a
+    /// script or another app, named `name`, limited to `scopes` (the application's names; none:
+    /// whatever the user may), ending after `ttl` (none: never). Returns the key, shown this
+    /// once (only its SHA-256 is kept), and its record. Serve it behind step-up (the bundled
+    /// endpoint is): a key outlives every session.
+    pub async fn create_api_key(
+        &self,
+        user: &User,
+        name: &str,
+        scopes: &[String],
+        ttl: Option<Duration>,
+    ) -> Result<(String, ApiKeyRecord)> {
+        let cfg = self.cfg();
+        if !cfg.api_keys {
+            return Err(AuthError::NotFound);
+        }
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(AuthError::InvalidInput(
+                "name the key (up to 64 characters)".into(),
+            ));
+        }
+        if scopes.len() > MAX_API_KEY_SCOPES || !scopes.iter().all(|s| valid_scope(s)) {
+            return Err(AuthError::InvalidInput(format!(
+                "up to {MAX_API_KEY_SCOPES} scopes, each 1 to 64 of a-z, 0-9 and . _ : -"
+            )));
+        }
+        let mut scopes = scopes.to_vec();
+        scopes.sort();
+        scopes.dedup();
+        if self.store.api_keys_by_user(user.id).await?.len() >= MAX_API_KEYS_PER_USER {
+            return Err(AuthError::InvalidInput(format!(
+                "a user may keep up to {MAX_API_KEYS_PER_USER} API keys"
+            )));
+        }
+        let now = self.now_unix();
+        let expires_at = ttl.map_or(0, |t| now + t.as_secs().max(1) as i64);
+        let key = format!("{}{}", cfg.api_key_prefix, random_token(32));
+        let hint: String = key.chars().take(cfg.api_key_prefix.len() + 6).collect();
+        let rec = self
+            .store
+            .add_api_key(NewApiKey {
+                user_id: user.id,
+                name,
+                hint: &hint,
+                key_hash: &hash_token(&key),
+                scopes: &scopes,
+                created_at: now,
+                expires_at,
+            })
+            .await?;
+        self.credential_changed(
+            user.id,
+            Credential::ApiKey,
+            CredentialChange::Added,
+            Some(rec.id),
+        );
+        Ok((key, rec))
+    }
+
+    /// The user's API keys, oldest first (never the keys themselves).
+    pub async fn list_api_keys(&self, user: &User) -> Result<Vec<ApiKeyRecord>> {
+        self.store.api_keys_by_user(user.id).await
+    }
+
+    /// Revoke one of the user's API keys; another user's, or one gone, is
+    /// `Err(AuthError::NotFound)`.
+    pub async fn revoke_api_key(&self, user: &User, id: i64) -> Result<()> {
+        self.store.delete_api_key(user.id, id).await?;
+        self.credential_changed(
+            user.id,
+            Credential::ApiKey,
+            CredentialChange::Removed,
+            Some(id),
+        );
+        Ok(())
+    }
+
+    /// Who an API key acts for: its record (check [`ApiKeyRecord::allows`] for a scope) and
+    /// its user. `Err(AuthError::Unauthenticated)` for a key unknown, revoked or expired, or
+    /// whose user is disabled or not allowed, and with API keys off. Its use is noted (at most
+    /// once a minute).
+    pub async fn authenticate_api_key(&self, key: &str) -> Result<(ApiKeyRecord, User)> {
+        let cfg = self.cfg();
+        if !cfg.api_keys || !key.starts_with(&cfg.api_key_prefix) {
+            return Err(AuthError::Unauthenticated);
+        }
+        let rec = self
+            .store
+            .api_key_by_hash(&hash_token(key))
+            .await
+            .map_err(|e| match e {
+                AuthError::NotFound => AuthError::Unauthenticated,
+                other => other,
+            })?;
+        let now = self.now_unix();
+        if rec.expires_at != 0 && rec.expires_at <= now {
+            return Err(AuthError::Unauthenticated);
+        }
+        let user = self
+            .store
+            .user_by_id(rec.user_id)
+            .await
+            .map_err(|_| AuthError::Unauthenticated)?;
+        if user.disabled || !self.email_policy_allows(&user) {
+            return Err(AuthError::Unauthenticated);
+        }
+        let mut rec = rec;
+        if now - rec.last_used_at >= 60 {
+            self.store.touch_api_key(rec.id, now).await?;
+            rec.last_used_at = now;
+        }
+        Ok((rec, user))
     }
 
     // --- A user's sessions ---

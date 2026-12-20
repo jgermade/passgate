@@ -48,8 +48,9 @@ pub use service::{
 };
 pub use stepup::STEP_UP_HEADER;
 pub use store::{
-    AuthStore, CredentialStore, MemoryStore, PasskeyRecord, Session, SessionStore, Stores,
-    TotpRecord, User, UserStore, normalize_email, normalize_username, validate_username,
+    ApiKeyRecord, AuthStore, CredentialStore, MemoryStore, NewApiKey, PasskeyRecord, Session,
+    SessionStore, Stores, TotpRecord, User, UserStore, normalize_email, normalize_username,
+    validate_username,
 };
 
 #[cfg(feature = "sqlite")]

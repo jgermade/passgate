@@ -1115,3 +1115,153 @@ async fn step_up_by_email_code() {
         Err(AuthError::NotFound)
     ));
 }
+
+async fn api_keys_on<S: passgate::AuthStore + 'static>(store: Arc<S>) {
+    use passgate::{AuthEvent, Credential, CredentialChange};
+    use std::sync::Mutex;
+
+    let clock = Arc::new(MockClock::from_unix(1_700_000_000));
+    let mut cfg = test_config("https://app.example.com");
+    cfg.api_keys = true;
+    cfg.api_key_prefix = "jbk_".into();
+    let heard: Arc<Mutex<Vec<AuthEvent>>> = Arc::default();
+    let log = heard.clone();
+    let auth = PassGate::new(cfg, store.clone(), Arc::new(MemoryMailer::new()))
+        .unwrap()
+        .with_clock(clock.clone())
+        .on_event(move |e| log.lock().unwrap().push(e.clone()));
+    let ana = store
+        .create_user(Some("ana@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+    let bo = store
+        .create_user(Some("bo@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+
+    // Made, shown once: its prefix, a hint to tell it apart, its scopes in order, no expiry.
+    let scopes = vec!["library:write".to_string(), "library:read".to_string()];
+    let (key, rec) = auth
+        .create_api_key(&ana, " backup script ", &scopes, None)
+        .await
+        .unwrap();
+    assert!(key.starts_with("jbk_") && key.len() > 40, "{key}");
+    assert_eq!(rec.name, "backup script");
+    assert!(key.starts_with(&rec.hint) && rec.hint.len() == 10);
+    assert_eq!(rec.scopes, vec!["library:read", "library:write"]);
+    assert_eq!((rec.expires_at, rec.last_used_at), (0, 0));
+    assert_eq!(
+        heard.lock().unwrap().pop(),
+        Some(AuthEvent::CredentialChanged {
+            user_id: ana.id,
+            credential: Credential::ApiKey,
+            change: CredentialChange::Added,
+            credential_id: Some(rec.id),
+        })
+    );
+
+    // It acts for Ana, within its scopes; its use noted, at most once a minute.
+    let (found, user) = auth.authenticate_api_key(&key).await.unwrap();
+    assert_eq!((found.id, user.id), (rec.id, ana.id));
+    assert!(found.allows("library:read") && !found.allows("people:write"));
+    assert_eq!(found.last_used_at, clock.now_unix());
+    clock.advance(Duration::from_secs(30));
+    auth.authenticate_api_key(&key).await.unwrap();
+    assert_eq!(
+        auth.list_api_keys(&ana).await.unwrap()[0].last_used_at,
+        clock.now_unix() - 30
+    );
+    // A key never shows in a list; nor in its record.
+    assert!(!format!("{:?}", auth.list_api_keys(&ana).await.unwrap()).contains(&key));
+
+    // Wrong, foreign-prefixed or altered keys do not work.
+    for bad in [
+        "jbk_nope".to_string(),
+        key.replacen("jbk_", "pgk_", 1),
+        format!("{key}x"),
+    ] {
+        assert!(matches!(
+            auth.authenticate_api_key(&bad).await,
+            Err(AuthError::Unauthenticated)
+        ));
+    }
+
+    // One with no scopes reaches whatever its user may; one with a lifetime ends.
+    let (full, full_rec) = auth
+        .create_api_key(&ana, "phone", &[], Some(Duration::from_secs(3600)))
+        .await
+        .unwrap();
+    assert!(full_rec.allows("anything") && full_rec.expires_at == clock.now_unix() + 3600);
+    clock.advance(Duration::from_secs(3601));
+    assert!(matches!(
+        auth.authenticate_api_key(&full).await,
+        Err(AuthError::Unauthenticated)
+    ));
+
+    // Bad names and scopes are refused.
+    for (name, scopes) in [
+        ("", vec![]),
+        ("x", vec!["Library".to_string()]),
+        ("x", vec!["a b".to_string()]),
+    ] {
+        assert!(matches!(
+            auth.create_api_key(&ana, name, &scopes, None).await,
+            Err(AuthError::InvalidInput(_))
+        ));
+    }
+
+    // Bo cannot revoke Ana's key; Ana can, and it stops working.
+    assert!(matches!(
+        auth.revoke_api_key(&bo, rec.id).await,
+        Err(AuthError::NotFound)
+    ));
+    assert!(auth.list_api_keys(&bo).await.unwrap().is_empty());
+    auth.revoke_api_key(&ana, rec.id).await.unwrap();
+    assert!(matches!(
+        auth.authenticate_api_key(&key).await,
+        Err(AuthError::Unauthenticated)
+    ));
+    assert_eq!(auth.list_api_keys(&ana).await.unwrap().len(), 1);
+
+    // Forgetting a user takes their keys too.
+    let (bo_key, _) = auth.create_api_key(&bo, "cli", &[], None).await.unwrap();
+    auth.forget_user(bo.id).await.unwrap();
+    assert!(auth.authenticate_api_key(&bo_key).await.is_err());
+
+    // With API keys off, none is made or works.
+    let mut off = test_config("https://app.example.com");
+    off.api_key_prefix = "jbk_".into();
+    let plain = PassGate::new(off, store.clone(), Arc::new(MemoryMailer::new())).unwrap();
+    assert!(matches!(
+        plain.create_api_key(&ana, "x", &[], None).await,
+        Err(AuthError::NotFound)
+    ));
+    let (live, _) = auth.create_api_key(&ana, "live", &[], None).await.unwrap();
+    assert!(plain.authenticate_api_key(&live).await.is_err());
+}
+
+#[tokio::test]
+async fn api_keys_made_used_and_revoked() {
+    api_keys_on(Arc::new(MemoryStore::new())).await;
+    #[cfg(feature = "sqlite")]
+    {
+        let sqlite = passgate::SqliteStore::open_in_memory().unwrap();
+        api_keys_on(Arc::new(passgate::Stores::new(
+            MemoryStore::new(),
+            sqlite.clone(),
+            sqlite,
+        )))
+        .await;
+    }
+}
+
+#[test]
+fn api_key_prefix_is_checked() {
+    let mut cfg = test_config("https://app.example.com");
+    for bad in ["", "Bad_", "a-b", "seventeen_chars__"] {
+        cfg.api_key_prefix = bad.into();
+        assert!(cfg.validate().is_err(), "{bad}");
+    }
+    cfg.api_key_prefix = "jb_live_".into();
+    cfg.validate().unwrap();
+}

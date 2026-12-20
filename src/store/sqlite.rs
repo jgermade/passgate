@@ -9,7 +9,8 @@ use uuid::Uuid;
 use crate::crypto::{hash_token, random_token};
 use crate::error::{AuthError, Result};
 use crate::store::{
-    CredentialStore, DBSC_ROTATION_GRACE_SECS, PasskeyRecord, Session, SessionStore, TotpRecord,
+    ApiKeyRecord, CredentialStore, DBSC_ROTATION_GRACE_SECS, NewApiKey, PasskeyRecord, Session,
+    SessionStore, TotpRecord,
 };
 
 /// passgate's credentials and sessions in SQLite ([`CredentialStore`] and [`SessionStore`]),
@@ -178,6 +179,21 @@ const MIGRATIONS: &[&str] = &[
         handle  BLOB NOT NULL UNIQUE
     );
     INSERT INTO PFX_webauthn_handles (user_id, handle) SELECT id, webauthn_id FROM PFX_users;
+    "#,
+    // API keys: their SHA-256, never the key; scopes as a JSON array.
+    r#"
+    CREATE TABLE PFX_api_keys (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id      INTEGER NOT NULL,
+        name         TEXT NOT NULL,
+        hint         TEXT NOT NULL,
+        key_hash     BLOB NOT NULL UNIQUE,
+        scopes       TEXT NOT NULL DEFAULT '[]',
+        created_at   INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL DEFAULT 0,
+        expires_at   INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX PFX_api_keys_user ON PFX_api_keys (user_id);
     "#,
 ];
 
@@ -669,7 +685,12 @@ impl CredentialStore for SqliteStore {
             params![user_id],
         )
         .map_err(map_err)?;
-        for table in ["PFX_passkeys", "PFX_passwords", "PFX_webauthn_handles"] {
+        for table in [
+            "PFX_passkeys",
+            "PFX_passwords",
+            "PFX_webauthn_handles",
+            "PFX_api_keys",
+        ] {
             tx.execute(
                 &self.q(&format!("DELETE FROM {table} WHERE user_id = ?1")),
                 params![user_id],
@@ -678,6 +699,105 @@ impl CredentialStore for SqliteStore {
         }
         tx.commit().map_err(map_err)
     }
+
+    async fn add_api_key(&self, key: NewApiKey<'_>) -> Result<ApiKeyRecord> {
+        let NewApiKey {
+            user_id,
+            name,
+            hint,
+            key_hash,
+            scopes,
+            created_at,
+            expires_at,
+        } = key;
+        let scopes_json =
+            serde_json::to_string(scopes).map_err(|e| AuthError::Store(e.to_string()))?;
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let id: i64 = conn
+            .query_row(
+                &self.q("INSERT INTO PFX_api_keys (user_id, name, hint, key_hash, scopes, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id"),
+                params![user_id, name, hint, &key_hash[..], scopes_json, created_at, expires_at],
+                |r| r.get(0),
+            )
+            .map_err(map_err)?;
+        Ok(ApiKeyRecord {
+            id,
+            user_id,
+            name: name.to_string(),
+            hint: hint.to_string(),
+            scopes: scopes.to_vec(),
+            created_at,
+            last_used_at: 0,
+            expires_at,
+        })
+    }
+
+    async fn api_key_by_hash(&self, key_hash: &[u8; 32]) -> Result<ApiKeyRecord> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.query_row(
+            &self.q(&format!("{API_KEY_COLUMNS} WHERE key_hash = ?1")),
+            params![&key_hash[..]],
+            api_key_row,
+        )
+        .optional()
+        .map_err(map_err)?
+        .ok_or(AuthError::NotFound)
+    }
+
+    async fn api_keys_by_user(&self, user_id: i64) -> Result<Vec<ApiKeyRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare(&self.q(&format!(
+                "{API_KEY_COLUMNS} WHERE user_id = ?1 ORDER BY created_at, id"
+            )))
+            .map_err(map_err)?;
+        let rows = stmt
+            .query_map(params![user_id], api_key_row)
+            .map_err(map_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(map_err)
+    }
+
+    async fn touch_api_key(&self, id: i64, now_unix: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            &self.q("UPDATE PFX_api_keys SET last_used_at = ?2 WHERE id = ?1"),
+            params![id, now_unix],
+        )
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn delete_api_key(&self, user_id: i64, id: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let n = conn
+            .execute(
+                &self.q("DELETE FROM PFX_api_keys WHERE id = ?1 AND user_id = ?2"),
+                params![id, user_id],
+            )
+            .map_err(map_err)?;
+        if n == 0 {
+            return Err(AuthError::NotFound);
+        }
+        Ok(())
+    }
+}
+
+const API_KEY_COLUMNS: &str = "SELECT id, user_id, name, hint, scopes, created_at, last_used_at, expires_at FROM PFX_api_keys";
+
+fn api_key_row(r: &Row<'_>) -> rusqlite::Result<ApiKeyRecord> {
+    let scopes: String = r.get(4)?;
+    Ok(ApiKeyRecord {
+        id: r.get(0)?,
+        user_id: r.get(1)?,
+        name: r.get(2)?,
+        hint: r.get(3)?,
+        scopes: serde_json::from_str(&scopes).unwrap_or_default(),
+        created_at: r.get(5)?,
+        last_used_at: r.get(6)?,
+        expires_at: r.get(7)?,
+    })
 }
 
 #[async_trait]

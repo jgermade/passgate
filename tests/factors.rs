@@ -737,7 +737,7 @@ async fn the_application_hears_of_sign_ins_failures_sessions_and_credentials() {
         user_id: id,
         credential,
         change,
-        passkey_id: None,
+        credential_id: None,
     };
     assert_eq!(
         take(),

@@ -52,7 +52,7 @@ use crate::service::{
     DbscRefreshOutcome, LoginOutcome, PassGate, PasswordSignupOutcome, StartedSession,
 };
 use crate::stepup::STEP_UP_HEADER;
-use crate::store::{AuthStore, PasskeyRecord, Session, User};
+use crate::store::{ApiKeyRecord, AuthStore, PasskeyRecord, Session, User};
 
 const CSRF_HEADER: &str = "X-CSRF-Token";
 /// Request header asking a login for a bearer session (`bearer`) in place of cookies.
@@ -62,11 +62,22 @@ pub const TRANSPORT_HEADER: &str = "X-Session-Transport";
 /// client on the flow's next request.
 pub const FLOW_HEADER: &str = "X-PassGate-Flow";
 const CORP_HEADER: &str = "Cross-Origin-Resource-Policy";
+/// Request header carrying an API key ([`require_api_key`]); `Authorization: Bearer <key>` works
+/// too.
+pub const API_KEY_HEADER: &str = "X-API-Key";
 
 /// Authenticated session and user inserted into request extensions by [`require_user`].
 #[derive(Debug, Clone)]
 pub struct Authenticated {
     pub session: Session,
+    pub user: User,
+}
+
+/// The API key a request came with and the user it acts for, inserted into request extensions by
+/// [`require_api_key`]. Check a scope with `key.allows("…")`.
+#[derive(Debug, Clone)]
+pub struct ApiKeyAuthenticated {
+    pub key: ApiKeyRecord,
     pub user: User,
 }
 
@@ -273,6 +284,7 @@ where
         .route("/api/account/password", post(handle_set_password::<S, M>))
         .route("/api/account/email", post(handle_email_change::<S, M>))
         .route("/api/account/totp", delete(handle_delete_totp::<S, M>))
+        .route("/api/account/api-keys", post(handle_create_api_key::<S, M>))
         .layer(middleware::from_fn_with_state(
             auth.clone(),
             require_step_up::<S, M>,
@@ -299,6 +311,11 @@ where
             post(handle_email_change_verify::<S, M>),
         )
         .route("/api/account/sessions", get(handle_sessions::<S, M>))
+        .route("/api/account/api-keys", get(handle_api_keys::<S, M>))
+        .route(
+            "/api/account/api-keys/{id}",
+            delete(handle_revoke_api_key::<S, M>),
+        )
         .route(
             "/api/account/sessions/{id}",
             delete(handle_revoke_session::<S, M>),
@@ -617,6 +634,49 @@ where
         return map_error(err);
     }
     next.run(req).await
+}
+
+/// Middleware for the application's own routes that scripts and other apps call with an API key
+/// (`X-API-Key: <key>`, or `Authorization: Bearer <key>`): the key's record and its user go into
+/// the request's extensions as [`ApiKeyAuthenticated`]; with no key, or one that does not work,
+/// `401`. No cookie, CSRF token or step-up: a key is its own credential. Check its scopes in
+/// the handler.
+///
+/// ```ignore
+/// let api = Router::new()
+///     .route("/api/v1/songs", get(list_songs))
+///     .layer(middleware::from_fn_with_state(auth.clone(), passgate::axum::require_api_key));
+/// ```
+pub async fn require_api_key<S, M>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    mut req: Request,
+    next: Next,
+) -> Response
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    let key = req
+        .headers()
+        .get(API_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| bearer_token(req.headers()));
+    let Some(key) = key else {
+        return json_error(StatusCode::UNAUTHORIZED, "An API key is required.");
+    };
+    match auth.authenticate_api_key(key).await {
+        Ok((key, user)) => {
+            req.extensions_mut()
+                .insert(ApiKeyAuthenticated { key, user });
+            next.run(req).await
+        }
+        Err(AuthError::Unauthenticated) => {
+            json_error(StatusCode::UNAUTHORIZED, "That API key does not work.")
+        }
+        Err(err) => map_error(err),
+    }
 }
 
 /// The language a request asks in: the body's `locale` when it says, else the first tag of
@@ -1714,6 +1774,66 @@ pub async fn handle_revoke_other_sessions<S: AuthStore, M: Mailer>(
         .await
     {
         Ok(n) => json_response(StatusCode::OK, &serde_json::json!({ "revoked": n })),
+        Err(err) => map_error(err),
+    }
+}
+
+/// The signed-in user's API keys, oldest first: `{"api_keys": [...]}` ([`ApiKeyRecord`], never
+/// the keys). Behind [`require_user`].
+pub async fn handle_api_keys<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth.list_api_keys(&authed.user).await {
+        Ok(keys) => json_response(StatusCode::OK, &serde_json::json!({ "api_keys": keys })),
+        Err(err) => map_error(err),
+    }
+}
+
+/// Body of `POST /api/account/api-keys`.
+#[derive(Debug, Deserialize)]
+pub struct CreateApiKeyReq {
+    /// What it is for ("backup script").
+    pub name: String,
+    /// What it may do (the application's names); none: whatever the user may.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Days until it stops working; none: never.
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
+}
+
+/// Make an API key: `201 {"key", "api_key"}`, the key shown this once. Behind [`require_user`]
+/// and [`require_step_up`].
+pub async fn handle_create_api_key<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Json(req): Json<CreateApiKeyReq>,
+) -> Response {
+    let ttl = req
+        .expires_in_days
+        .map(|d| std::time::Duration::from_secs(u64::from(d.max(1)) * 86_400));
+    match auth
+        .create_api_key(&authed.user, &req.name, &req.scopes, ttl)
+        .await
+    {
+        Ok((key, rec)) => json_response(
+            StatusCode::CREATED,
+            &serde_json::json!({ "key": key, "api_key": rec }),
+        ),
+        Err(err) => map_error(err),
+    }
+}
+
+/// Revoke one of the signed-in user's API keys (its ID the route's one path parameter). Behind
+/// [`require_user`].
+pub async fn handle_revoke_api_key<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Path(id): Path<i64>,
+) -> Response {
+    match auth.revoke_api_key(&authed.user, id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => map_error(err),
     }
 }

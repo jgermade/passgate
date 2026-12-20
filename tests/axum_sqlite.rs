@@ -1208,3 +1208,208 @@ async fn step_up_by_email_over_http() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn api_keys_over_http() {
+    use axum::routing::get;
+    use passgate::axum::{ApiKeyAuthenticated, require_api_key};
+
+    let store = Arc::new(sqlite_with_users());
+    let mailer = Arc::new(MemoryMailer::new());
+    let mut cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x7a; 32]).unwrap();
+    cfg.api_keys = true;
+    let auth = Arc::new(PassGate::new(cfg, store.clone(), mailer.clone()).unwrap());
+
+    // The application's own route for scripts: it reads the key's user and checks a scope.
+    async fn songs(Extension(k): Extension<ApiKeyAuthenticated>) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if !k.key.allows("songs:read") {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Json(serde_json::json!({ "for": k.user.email, "key": k.key.name })).into_response()
+    }
+    let api = Router::new()
+        .route("/v1/songs", get(songs))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_api_key,
+        ));
+    let app = passgate::axum::router(auth.clone()).merge(api);
+    let mut jar = CookieJar::default();
+
+    async fn call(
+        app: &Router,
+        jar: &mut CookieJar,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: String,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(ORIGIN, ORIGIN_URL)
+            .header(COOKIE, jar.header_value())
+            .header("content-type", "application/json");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        jar.absorb(resp.headers());
+        let status = resp.status();
+        (status, read_json(resp).await)
+    }
+
+    call(
+        &app,
+        &mut jar,
+        "POST",
+        "/api/login/email",
+        &[],
+        r#"{"email":"ana@example.com"}"#.into(),
+    )
+    .await;
+    let code = mailer.last().unwrap().code;
+    let (status, body) = call(
+        &app,
+        &mut jar,
+        "POST",
+        "/api/login/code",
+        &[],
+        format!(r#"{{"code":"{code}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let csrf = body["csrf"].as_str().unwrap().to_string();
+    let with_csrf = [("X-CSRF-Token", csrf.as_str())];
+
+    // Two keys: one for reading songs, one for something else, with a lifetime.
+    let (status, body) = call(
+        &app,
+        &mut jar,
+        "POST",
+        "/api/account/api-keys",
+        &with_csrf,
+        r#"{"name":"backup","scopes":["songs:read"]}"#.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let key = body["key"].as_str().unwrap().to_string();
+    assert!(key.starts_with("pgk_"));
+    assert_eq!(body["api_key"]["scopes"], serde_json::json!(["songs:read"]));
+    let id = body["api_key"]["id"].as_i64().unwrap();
+    let (status, body) = call(
+        &app,
+        &mut jar,
+        "POST",
+        "/api/account/api-keys",
+        &with_csrf,
+        r#"{"name":"other","scopes":["people:read"],"expires_in_days":30}"#.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let other = body["key"].as_str().unwrap().to_string();
+    assert!(body["api_key"]["expires_at"].as_i64().unwrap() > 0);
+
+    // Listed without the keys.
+    let (status, body) = call(
+        &app,
+        &mut jar,
+        "GET",
+        "/api/account/api-keys",
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["api_keys"].as_array().unwrap().len(), 2);
+    assert!(!body.to_string().contains(&key));
+
+    // A script calls with no cookie: by X-API-Key or a bearer token.
+    let mut bare = CookieJar::default();
+    let (status, body) = call(
+        &app,
+        &mut bare,
+        "GET",
+        "/v1/songs",
+        &[("X-API-Key", &key)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({ "for": "ana@example.com", "key": "backup" })
+    );
+    let bearer = format!("Bearer {key}");
+    let (status, _) = call(
+        &app,
+        &mut bare,
+        "GET",
+        "/v1/songs",
+        &[("Authorization", &bearer)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Out of its scopes, the application says no; none, or a wrong one, is 401.
+    let (status, _) = call(
+        &app,
+        &mut bare,
+        "GET",
+        "/v1/songs",
+        &[("X-API-Key", &other)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&app, &mut bare, "GET", "/v1/songs", &[], String::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &app,
+        &mut bare,
+        "GET",
+        "/v1/songs",
+        &[("X-API-Key", "pgk_wrong")],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A key is no session: the account's routes do not take it.
+    let (status, _) = call(
+        &app,
+        &mut bare,
+        "GET",
+        "/api/account",
+        &[("X-API-Key", &key)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Revoked, it stops working.
+    let (status, _) = call(
+        &app,
+        &mut jar,
+        "DELETE",
+        &format!("/api/account/api-keys/{id}"),
+        &with_csrf,
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &app,
+        &mut bare,
+        "GET",
+        "/v1/songs",
+        &[("X-API-Key", &key)],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

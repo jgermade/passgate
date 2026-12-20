@@ -119,6 +119,12 @@ pub struct AuthConfig {
     /// [`crate::UserStore::create_user`], or password sign-up when allowed) sign in: an unknown
     /// address is answered as a known one (anti-enumeration) but gets no code.
     pub auto_create_users: bool,
+    /// Let users make API keys for their scripts and other apps (default `false`): long-lived,
+    /// named, revocable, optionally limited to scopes ([`crate::PassGate::create_api_key`]).
+    pub api_keys: bool,
+    /// What every API key starts with (default `"pgk_"`), so one is told at a glance and found
+    /// by secret scanners: 1 to 16 of `a-z`, `0-9` and `_`.
+    pub api_key_prefix: String,
     /// Attempt limits (defaults: 5 codes per address per 15 min, 20 per IP per hour, 5 guesses
     /// per code, 10 failed passwords and 5 failed TOTP codes per 15 min).
     pub rate_limits: RateLimits,
@@ -215,6 +221,8 @@ impl AuthConfig {
             dbsc_refresh_path: "/auth/dbsc/refresh".to_string(),
             bearer_sessions: false,
             auto_create_users: true,
+            api_keys: false,
+            api_key_prefix: "pgk_".to_string(),
             rate_limits: RateLimits::default(),
         };
         cfg.validate()?;
@@ -241,6 +249,17 @@ impl AuthConfig {
         if self.secret.len() < 32 {
             return Err(AuthError::InvalidConfig(
                 "secret must be at least 32 bytes".into(),
+            ));
+        }
+        if self.api_key_prefix.is_empty()
+            || self.api_key_prefix.len() > 16
+            || !self
+                .api_key_prefix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(AuthError::InvalidConfig(
+                "api_key_prefix must be 1 to 16 of a-z, 0-9 and _".into(),
             ));
         }
         if self.cookie_base_name.trim().is_empty() {
