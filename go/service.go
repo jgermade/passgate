@@ -72,6 +72,7 @@ type Service struct {
 	mailer          Mailer
 	now             func() time.Time
 	allowEmail      func(string) bool
+	hook            func(context.Context, Event)
 	log             *slog.Logger
 	signer          signer
 	nonces          *nonceSet
@@ -351,7 +352,7 @@ func (s *Service) ExchangeForBearer(ctx context.Context, token string) (*Started
 	if sess.Bearer {
 		return &StartedSession{CookieToken: token, Session: sess, User: user}, nil
 	}
-	if err := s.RevokeSession(ctx, sess); err != nil {
+	if err := s.dropSession(ctx, sess); err != nil {
 		return nil, err
 	}
 	return s.openSession(ctx, user, "", true)
@@ -372,7 +373,7 @@ func (s *Service) openSession(ctx context.Context, user *User, prevSessionToken 
 	now := s.now()
 	if prevSessionToken != "" {
 		if prevSess, err := s.store.SessionByToken(ctx, prevSessionToken, now); err == nil {
-			_ = s.RevokeSession(ctx, prevSess)
+			_ = s.dropSession(ctx, prevSess)
 		}
 	}
 	token, sess, err := s.store.CreateSession(
@@ -526,9 +527,15 @@ func (s *Service) ForgetUser(ctx context.Context, userID int64) error {
 	return s.store.DeleteUserCredentials(ctx, userID)
 }
 
-// RevokeSession deletes the session row (including any bound DBSC public key)
-// and forgets in-memory challenges and step-up grants tied to it.
+// RevokeSession (its user signing out of it) deletes the session row (including
+// any bound DBSC public key) and forgets in-memory challenges and step-up grants
+// tied to it.
 func (s *Service) RevokeSession(ctx context.Context, sess *Session) error {
+	return s.endSession(ctx, sess, SessionSignedOut)
+}
+
+// dropSession ends a session silently: one a new sign-in replaces.
+func (s *Service) dropSession(ctx context.Context, sess *Session) error {
 	if sess == nil {
 		return nil
 	}
@@ -551,12 +558,12 @@ func (s *Service) DBSCRegister(ctx context.Context, sessionCookie, proofHeader s
 	now := s.now()
 	alg, pubJWK, err := s.verifyDBSCProof(proofHeader, "reg", sess.ID, nil, "", now)
 	if err != nil {
-		_ = s.RevokeSession(ctx, sess)
+		_ = s.endSession(ctx, sess, SessionDeviceProofFailed)
 		return "", nil, TerminateDBSCInstructions(), fmt.Errorf("%w: %v", ErrDBSCFailed, err)
 	}
 	newToken, bound, err := s.store.BindSessionDBSC(ctx, sess.ID, alg, pubJWK, now, s.conf().SessionCookieTTL, s.conf().SessionIdleTTL)
 	if err != nil {
-		_ = s.RevokeSession(ctx, sess)
+		_ = s.endSession(ctx, sess, SessionDeviceProofFailed)
 		return "", nil, TerminateDBSCInstructions(), fmt.Errorf("%w: %v", ErrDBSCFailed, err)
 	}
 	return newToken, bound, ActiveDBSCInstructions(*s.conf(), bound), nil
@@ -582,7 +589,7 @@ func (s *Service) DBSCRefresh(ctx context.Context, rawDBSCID, proofHeader string
 	}
 	if err != nil {
 		if sess != nil {
-			_ = s.RevokeSession(ctx, sess)
+			_ = s.endSession(ctx, sess, SessionRevoked)
 		} else {
 			s.dbsc.revoke("ref", dbscID)
 		}
@@ -600,7 +607,7 @@ func (s *Service) DBSCRefresh(ctx context.Context, rawDBSCID, proofHeader string
 	if _, _, err := s.verifyDBSCProof(proofHeader, "ref", sess.DBSCID, sess.DBSCPublicKey, sess.DBSCAlg, now); err != nil {
 		if errors.Is(err, errDBSCChallenge) {
 			if s.dbsc.recordStaleChallenge(sess.DBSCID) > DBSCMaxChallengeRetries {
-				_ = s.RevokeSession(ctx, sess)
+				_ = s.endSession(ctx, sess, SessionDeviceProofFailed)
 				return DBSCRefreshOutcome{Kind: DBSCRefreshTerminated, Instructions: TerminateDBSCInstructions()}
 			}
 			ch := s.dbsc.issue("ref", sess.DBSCID, now)
@@ -609,13 +616,13 @@ func (s *Service) DBSCRefresh(ctx context.Context, rawDBSCID, proofHeader string
 				ChallengeHeader: FormatDBSCChallengeHeader(ch, sess.DBSCID),
 			}
 		}
-		_ = s.RevokeSession(ctx, sess)
+		_ = s.endSession(ctx, sess, SessionDeviceProofFailed)
 		return DBSCRefreshOutcome{Kind: DBSCRefreshTerminated, Instructions: TerminateDBSCInstructions()}
 	}
 
 	token, refreshed, err := s.store.RefreshSessionDBSC(ctx, sess.ID, now, s.conf().SessionCookieTTL, s.conf().SessionIdleTTL)
 	if err != nil {
-		_ = s.RevokeSession(ctx, sess)
+		_ = s.endSession(ctx, sess, SessionDeviceProofFailed)
 		return DBSCRefreshOutcome{Kind: DBSCRefreshTerminated, Instructions: TerminateDBSCInstructions()}
 	}
 	return DBSCRefreshOutcome{
@@ -764,6 +771,7 @@ func (s *Service) FinishPasskeyRegister(ctx context.Context, sess *Session, user
 	if err != nil {
 		return nil, "", nil, err
 	}
+	s.credentialChanged(ctx, user.ID, CredentialPasskey, CredentialAdded, rec.ID)
 	return rec, newToken, rotated, nil
 }
 
@@ -828,11 +836,13 @@ func (s *Service) FinishStepUp(ctx context.Context, sess *Session, user *User, c
 		return nil, err
 	}
 	grant := s.stepUp.issue(rotated.ID, user.ID, now)
-	return &StepUpResult{
+	res := &StepUpResult{
 		StepUpToken: grant,
 		CookieToken: newToken,
 		Session:     rotated,
-	}, nil
+	}
+	s.steppedUp(ctx, res, FactorPasskey)
+	return res, nil
 }
 
 // VerifyStepUp consumes a single-use step-up token when user has at least one
@@ -858,7 +868,11 @@ func (s *Service) ListPasskeys(ctx context.Context, user *User) ([]*PasskeyRecor
 
 // DeletePasskey removes one passkey owned by user.
 func (s *Service) DeletePasskey(ctx context.Context, user *User, passkeyID int64) error {
-	return s.store.DeletePasskey(ctx, user.ID, passkeyID)
+	if err := s.store.DeletePasskey(ctx, user.ID, passkeyID); err != nil {
+		return err
+	}
+	s.credentialChanged(ctx, user.ID, CredentialPasskey, CredentialRemoved, passkeyID)
+	return nil
 }
 
 func (s *Service) rotateSession(ctx context.Context, sess *Session, now time.Time) (string, *Session, error) {

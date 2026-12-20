@@ -341,6 +341,21 @@ a short-lived token with the service secret, bound to its purpose (an invitation
 URL); `verify_token` / `VerifyToken` check it. They live apart from passgate's own tokens, so
 neither can pass for the other. The contents are readable: put nothing secret in them.
 
+**Hearing what happens.** `PassGate::on_event(|event| …)` / `WithEventHook(func(ctx, event))`
+gives the application every event as it happens, once the change is stored:
+
+| Event | When |
+| --- | --- |
+| `signed_in` | A sign-in finished: the session, the factors used (primary, then second), bearer or not |
+| `sign_in_failed` | A wrong password or code for a known account (unknown ones tell of no one) |
+| `session_ended` | A session ended early: `signed_out`, `revoked` (from the list, "everywhere", or `revoke_all_sessions` when the application disables someone), `device_proof_failed` (DBSC) |
+| `credential_changed` | A password, TOTP, passkey or email address `added`, `changed` or `removed`; a recovery code `used` |
+| `stepped_up` | A step-up with a factor, in the rotated session |
+
+An audit log, a "new sign-in" email or an alert on repeated failures is yours to build on it.
+The hook runs inline and cannot fail the call: keep it quick and hand slow work to a task or a
+goroutine. As JSON each event has its kind under `"event"` (`AuthEvent` in Rust, `Event` in Go).
+
 **Attempt limits.** `AuthConfig::rate_limits` / `Config.RateLimits`:
 
 | Limit | Default |

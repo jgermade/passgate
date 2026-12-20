@@ -665,3 +665,192 @@ fn sqlite_with_users()
     let sqlite = passgate::SqliteStore::open_in_memory().unwrap();
     passgate::Stores::new(passgate::MemoryStore::new(), sqlite.clone(), sqlite)
 }
+
+#[tokio::test]
+async fn the_application_hears_of_sign_ins_failures_sessions_and_credentials() {
+    use passgate::{AuthEvent, Credential, CredentialChange, SessionEnd};
+    use std::sync::Mutex;
+
+    let clock = Arc::new(MockClock::from_unix(1_700_000_100));
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = base_config("https://app.example.com");
+    cfg.primary_factors = vec![Factor::Password];
+    cfg.second_factors = vec![Factor::Totp];
+    cfg.step_up_factors = vec![Factor::Totp];
+    cfg.allow_password_signup = true;
+    cfg.require_email_verification = false;
+
+    let heard: Arc<Mutex<Vec<AuthEvent>>> = Arc::default();
+    let log = heard.clone();
+    let auth = PassGate::new(cfg, store.clone(), Arc::new(MemoryMailer::default()))
+        .unwrap()
+        .with_clock(clock.clone())
+        .on_event(move |event| log.lock().unwrap().push(event.clone()));
+    let take = || std::mem::take(&mut *heard.lock().unwrap());
+
+    // A sign-up that signs in at once is a sign-in, with its password.
+    let started = match auth
+        .register_password(
+            Some("dee@example.com"),
+            None,
+            "a-long-enough-passphrase",
+            "1.1.1.1",
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    {
+        PasswordSignupOutcome::Login(LoginOutcome::Authenticated(s)) => s,
+        _ => panic!("expected a direct sign-in"),
+    };
+    let id = started.user.id;
+    assert_eq!(
+        take(),
+        vec![AuthEvent::SignedIn {
+            user_id: id,
+            session_id: started.session.id.clone(),
+            factors: vec![Factor::Password],
+            bearer: false,
+        }]
+    );
+
+    // TOTP added, then the password changed.
+    let setup = auth.begin_totp_setup(&started.user).await.unwrap();
+    let secret = base32_decode(&setup.secret).unwrap();
+    let code =
+        |clock: &MockClock| totp_at_step(&secret, clock.now_unix().div_euclid(TOTP_PERIOD_SECS));
+    let confirmed = auth
+        .confirm_totp_setup(&started.session, &started.user, &code(&clock))
+        .await
+        .unwrap();
+    let (_, sess) = auth
+        .set_password(
+            &confirmed.session,
+            &started.user,
+            Some("a-long-enough-passphrase"),
+            "another-long-passphrase",
+        )
+        .await
+        .unwrap();
+    let changed = |credential, change| AuthEvent::CredentialChanged {
+        user_id: id,
+        credential,
+        change,
+        passkey_id: None,
+    };
+    assert_eq!(
+        take(),
+        vec![
+            changed(Credential::Totp, CredentialChange::Added),
+            changed(Credential::Password, CredentialChange::Changed),
+        ]
+    );
+
+    // A wrong password tells of the failure; nobody's account tells of nothing.
+    assert!(
+        auth.login_password("dee@example.com", "wrong-passphrase-123", "1.1.1.1", None)
+            .await
+            .is_err()
+    );
+    assert!(
+        auth.login_password(
+            "nobody@example.com",
+            "wrong-passphrase-123",
+            "1.1.1.1",
+            None
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        take(),
+        vec![AuthEvent::SignInFailed {
+            user_id: id,
+            factor: Factor::Password
+        }]
+    );
+
+    // Password then a wrong TOTP code, then a recovery code: both factors named.
+    let LoginOutcome::MfaRequired { mfa_cookie, .. } = auth
+        .login_password(
+            "dee@example.com",
+            "another-long-passphrase",
+            "1.1.1.1",
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a second factor");
+    };
+    assert!(
+        auth.finish_mfa_totp(&mfa_cookie, "000000", "1.1.1.1", None)
+            .await
+            .is_err()
+    );
+    let second = auth
+        .finish_mfa_totp(&mfa_cookie, &confirmed.recovery_codes[0], "1.1.1.1", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        take(),
+        vec![
+            AuthEvent::SignInFailed {
+                user_id: id,
+                factor: Factor::Totp
+            },
+            changed(Credential::RecoveryCode, CredentialChange::Used),
+            AuthEvent::SignedIn {
+                user_id: id,
+                session_id: second.session.id.clone(),
+                factors: vec![Factor::Password, Factor::Totp],
+                bearer: false,
+            },
+        ]
+    );
+
+    // A step-up, on the rotated session.
+    clock.advance(Duration::from_secs(30));
+    let stepped = auth
+        .step_up_totp(&second.session, &second.user, &code(&clock))
+        .await
+        .unwrap();
+    assert_eq!(
+        take(),
+        vec![AuthEvent::SteppedUp {
+            user_id: id,
+            session_id: stepped.session.id.clone(),
+            factor: Factor::Totp
+        }]
+    );
+
+    // Signing out of one session, then every other revoked; TOTP removed.
+    auth.revoke_session(&stepped.session).await.unwrap();
+    assert_eq!(auth.revoke_all_sessions(id).await.unwrap(), 1);
+    auth.disable_totp(&second.user).await.unwrap();
+    auth.disable_totp(&second.user).await.unwrap(); // none left: nothing to tell
+    assert_eq!(
+        take(),
+        vec![
+            AuthEvent::SessionEnded {
+                user_id: id,
+                session_id: stepped.session.id.clone(),
+                reason: SessionEnd::SignedOut
+            },
+            AuthEvent::SessionEnded {
+                user_id: id,
+                session_id: sess.id.clone(),
+                reason: SessionEnd::Revoked
+            },
+            changed(Credential::Totp, CredentialChange::Removed),
+        ]
+    );
+
+    // As JSON, its kind under "event".
+    let json = serde_json::to_value(changed(Credential::Totp, CredentialChange::Removed)).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"event": "credential_changed", "user_id": id, "credential": "totp", "change": "removed"})
+    );
+}

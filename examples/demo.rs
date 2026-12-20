@@ -78,7 +78,15 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mailer = Arc::new(TerminalMailer {
         app_name: "Demo".into(),
     });
-    let auth = Arc::new(PassGate::new(cfg, Arc::new(MemoryStore::new()), mailer)?);
+    // Every sign-in, failure, ended session and changed credential, as JSON in the terminal.
+    let auth = Arc::new(
+        PassGate::new(cfg, Arc::new(MemoryStore::new()), mailer)?.on_event(|event| {
+            println!(
+                "event: {}",
+                serde_json::to_string(event).unwrap_or_default()
+            )
+        }),
+    );
 
     let app = passgate::axum::router(auth);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;

@@ -116,7 +116,7 @@ pub struct AuthConfig {
     pub bearer_sessions: bool,
     /// Create an account when an unknown email address confirms a sign-in code (default
     /// `true`). With `false` only accounts the application created (with
-    /// [`crate::PassGate::create_user`], or password sign-up when allowed) sign in: an unknown
+    /// [`crate::UserStore::create_user`], or password sign-up when allowed) sign in: an unknown
     /// address is answered as a known one (anti-enumeration) but gets no code.
     pub auto_create_users: bool,
     /// Attempt limits (defaults: 5 codes per address per 15 min, 20 per IP per hour, 5 guesses

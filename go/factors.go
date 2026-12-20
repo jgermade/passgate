@@ -118,7 +118,7 @@ func (s *Service) completePrimaryFactor(ctx context.Context, user *User, primary
 		return nil, fmt.Errorf("%w: account is not allowed", ErrForbidden)
 	}
 	if len(s.conf().SecondFactors) == 0 {
-		started, err := s.StartSession(ctx, user, prevSessionToken)
+		started, err := s.signIn(ctx, user, prevSessionToken, primary)
 		if err != nil {
 			return nil, err
 		}
@@ -132,7 +132,7 @@ func (s *Service) completePrimaryFactor(ctx context.Context, user *User, primary
 		if s.conf().RequireSecondFactor {
 			return nil, fmt.Errorf("%w: second factor required; enroll a second factor to sign in", ErrForbidden)
 		}
-		started, err := s.StartSession(ctx, user, prevSessionToken)
+		started, err := s.signIn(ctx, user, prevSessionToken, primary)
 		if err != nil {
 			return nil, err
 		}
@@ -271,6 +271,7 @@ func (s *Service) VerifyEmailOwnership(ctx context.Context, verifyCookie, rawCod
 	code := strings.Join(strings.Fields(rawCode), "")
 	switch s.codes.check(flow.FlowID, code, now) {
 	case codeWrong:
+		s.signInFailed(ctx, flow.UserID, FactorEmailOTP)
 		return nil, ErrInvalidCode
 	case codeExpired:
 		return nil, ErrCodeExpired
@@ -335,6 +336,7 @@ func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, cl
 	if !valid {
 		s.passwordLimiter.recordFailure(ipKey, nowUnix)
 		s.passwordLimiter.recordFailure(idKey, nowUnix)
+		s.signInFailed(ctx, user.ID, FactorPassword)
 		return nil, ErrUnauthenticated
 	}
 	if user.Disabled || !s.emailPolicyAllows(user) {
@@ -439,7 +441,7 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 		if err != nil {
 			return nil, err
 		}
-		return s.StartSession(ctx, user, prevSessionToken)
+		return s.signIn(ctx, user, prevSessionToken, flow.Primary, FactorTOTP)
 	}
 	recHash := HashRecoveryCode(rawCode)
 	consumed, err := s.store.ConsumeTOTPRecovery(ctx, flow.UserID, recHash)
@@ -451,13 +453,15 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 			return nil, err
 		}
 		s.totpLimiter.reset(key)
+		s.credentialChanged(ctx, flow.UserID, CredentialRecoveryCode, CredentialUsed, 0)
 		user, err := s.store.UserByID(ctx, flow.UserID)
 		if err != nil {
 			return nil, err
 		}
-		return s.StartSession(ctx, user, prevSessionToken)
+		return s.signIn(ctx, user, prevSessionToken, flow.Primary, FactorTOTP)
 	}
 	s.totpLimiter.recordFailure(key, nowUnix)
+	s.signInFailed(ctx, flow.UserID, FactorTOTP)
 	return nil, ErrInvalidCode
 }
 
@@ -509,6 +513,7 @@ func (s *Service) FinishMFAEmail(ctx context.Context, mfaCookie, mfaEmailCookie,
 	code := strings.Join(strings.Fields(rawCode), "")
 	switch s.codes.check(ef.FlowID, code, now) {
 	case codeWrong:
+		s.signInFailed(ctx, flow.UserID, FactorEmailOTP)
 		return nil, ErrInvalidCode
 	case codeExpired:
 		return nil, ErrCodeExpired
@@ -520,7 +525,7 @@ func (s *Service) FinishMFAEmail(ctx context.Context, mfaCookie, mfaEmailCookie,
 	if err != nil {
 		return nil, err
 	}
-	return s.StartSession(ctx, user, prevSessionToken)
+	return s.signIn(ctx, user, prevSessionToken, flow.Primary, FactorEmailOTP)
 }
 
 // BeginMFAPasskey starts a passkey 2FA ceremony for the user in mfaCookie.
@@ -591,7 +596,7 @@ func (s *Service) FinishMFAPasskey(ctx context.Context, mfaCookie, ceremonyCooki
 	if raw, err := json.Marshal(cred); err == nil {
 		_ = s.store.UpdatePasskey(ctx, cred.ID, raw, now)
 	}
-	return s.StartSession(ctx, user, prevSessionToken)
+	return s.signIn(ctx, user, prevSessionToken, flow.Primary, FactorPasskey)
 }
 
 // SetPassword sets or changes user's Argon2id password and rotates the session.
@@ -617,6 +622,11 @@ func (s *Service) SetPassword(ctx context.Context, sess *Session, user *User, cu
 	if err := s.store.SetPasswordHash(ctx, user.ID, hash); err != nil {
 		return "", nil, err
 	}
+	change := CredentialAdded
+	if existing != "" {
+		change = CredentialChanged
+	}
+	s.credentialChanged(ctx, user.ID, CredentialPassword, change, 0)
 	return s.rotateSession(ctx, sess, s.now())
 }
 
@@ -683,6 +693,7 @@ func (s *Service) FinishEmailChange(ctx context.Context, sess *Session, user *Us
 	if err != nil {
 		return "", nil, nil, err
 	}
+	s.credentialChanged(ctx, user.ID, CredentialEmail, CredentialChanged, 0)
 	token, rotated, err := s.rotateSession(ctx, sess, now)
 	if err != nil {
 		return "", nil, nil, err
@@ -739,6 +750,7 @@ func (s *Service) ConfirmTOTPSetup(ctx context.Context, sess *Session, user *Use
 	if err := s.store.ConfirmTOTP(ctx, user.ID, now.Unix(), step, hashes); err != nil {
 		return nil, err
 	}
+	s.credentialChanged(ctx, user.ID, CredentialTOTP, CredentialAdded, 0)
 	cookieTok, rotated, err := s.rotateSession(ctx, sess, now)
 	if err != nil {
 		return nil, err
@@ -752,7 +764,17 @@ func (s *Service) ConfirmTOTPSetup(ctx context.Context, sess *Session, user *Use
 
 // DisableTOTP removes user's TOTP enrollment and recovery codes.
 func (s *Service) DisableTOTP(ctx context.Context, user *User) error {
-	return s.store.DeleteTOTP(ctx, user.ID)
+	had, err := s.hasConfirmedTOTP(ctx, user.ID)
+	if err != nil {
+		return err
+	}
+	if err := s.store.DeleteTOTP(ctx, user.ID); err != nil {
+		return err
+	}
+	if had {
+		s.credentialChanged(ctx, user.ID, CredentialTOTP, CredentialRemoved, 0)
+	}
+	return nil
 }
 
 // StepUpTOTP completes step-up verification using a 6-digit TOTP code, rotating
@@ -792,11 +814,13 @@ func (s *Service) StepUpTOTP(ctx context.Context, sess *Session, user *User, raw
 		return nil, err
 	}
 	stepUpTok := s.stepUp.issue(rotated.ID, user.ID, now)
-	return &StepUpResult{
+	res := &StepUpResult{
 		StepUpToken: stepUpTok,
 		CookieToken: cookieTok,
 		Session:     rotated,
-	}, nil
+	}
+	s.steppedUp(ctx, res, FactorTOTP)
+	return res, nil
 }
 
 type stepUpEmailFlow struct {
@@ -854,11 +878,13 @@ func (s *Service) FinishStepUpEmail(ctx context.Context, sess *Session, user *Us
 	if err != nil {
 		return nil, err
 	}
-	return &StepUpResult{
+	res := &StepUpResult{
 		StepUpToken: s.stepUp.issue(rotated.ID, user.ID, now),
 		CookieToken: cookieTok,
 		Session:     rotated,
-	}, nil
+	}
+	s.steppedUp(ctx, res, FactorEmailOTP)
+	return res, nil
 }
 
 // AvailableStepUpFactors returns the step-up factors enrolled for user and

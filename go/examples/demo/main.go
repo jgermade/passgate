@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -66,7 +67,12 @@ func main() {
 	// A fixed secret is fine for a demo; load a stable 32+ byte one from the
 	// environment or disk in production.
 	cfg := passgate.DefaultConfig("http://localhost:3000", "Demo", bytes.Repeat([]byte{0x42}, 32))
-	svc, err := passgate.New(cfg, passgate.NewMemoryStore(), terminalMailer{appName: "Demo"})
+	// Every sign-in, failure, ended session and changed credential, as JSON in the terminal.
+	svc, err := passgate.New(cfg, passgate.NewMemoryStore(), terminalMailer{appName: "Demo"},
+		passgate.WithEventHook(func(_ context.Context, e passgate.Event) {
+			raw, _ := json.Marshal(e)
+			fmt.Println("event:", string(raw))
+		}))
 	if err != nil {
 		log.Fatal(err)
 	}

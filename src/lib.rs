@@ -25,6 +25,7 @@ pub mod crypto;
 pub mod dbsc;
 pub mod email;
 pub mod error;
+pub mod events;
 pub mod passkeys;
 pub mod password;
 pub mod service;
@@ -40,6 +41,7 @@ pub use config::{AuthConfig, CookieNames, Factor, Limit, RateLimits};
 pub use dbsc::DbscInstructions;
 pub use email::{CodePurpose, EmailCode, LogMailer, Mailer, MemoryMailer, SwappableMailer};
 pub use error::{AuthError, Result};
+pub use events::{AuthEvent, Credential, CredentialChange, EventHook, SessionEnd};
 pub use service::{
     DbscRefreshOutcome, EmailPolicy, LoginOutcome, PassGate, PasswordSignupOutcome, SessionInfo,
     StartedSession, StepUpResult, TotpConfirmResult, TotpSetup, UserCredentials,

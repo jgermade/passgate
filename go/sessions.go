@@ -60,7 +60,7 @@ func (s *Service) RevokeUserSession(ctx context.Context, user *User, sessionID s
 	if sess.UserID != user.ID {
 		return ErrNotFound
 	}
-	return s.RevokeSession(ctx, sess)
+	return s.endSession(ctx, sess, SessionRevoked)
 }
 
 // RevokeOtherSessions revokes every session of the user but keep ("sign out
@@ -75,7 +75,7 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, user *User, keep *Ses
 		if keep != nil && sess.ID == keep.ID {
 			continue
 		}
-		if err := s.RevokeSession(ctx, sess); err != nil {
+		if err := s.endSession(ctx, sess, SessionRevoked); err != nil {
 			return n, err
 		}
 		n++
@@ -86,16 +86,22 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, user *User, keep *Ses
 // RevokeAllSessions revokes every session of the user, the asking one included
 // ("sign out everywhere"); it returns how many there were.
 func (s *Service) RevokeAllSessions(ctx context.Context, userID int64) (int, error) {
-	if sessions, err := s.store.SessionsByUser(ctx, userID, s.now()); err == nil {
-		for _, sess := range sessions {
-			s.dbsc.revoke("reg", sess.ID)
-			if sess.DBSCID != "" {
-				s.dbsc.revoke("ref", sess.DBSCID)
-			}
-			s.stepUp.revokeSession(sess.ID)
+	sessions, _ := s.store.SessionsByUser(ctx, userID, s.now())
+	for _, sess := range sessions {
+		s.dbsc.revoke("reg", sess.ID)
+		if sess.DBSCID != "" {
+			s.dbsc.revoke("ref", sess.DBSCID)
 		}
+		s.stepUp.revokeSession(sess.ID)
 	}
-	return s.store.DeleteUserSessions(ctx, userID)
+	n, err := s.store.DeleteUserSessions(ctx, userID)
+	if err != nil {
+		return n, err
+	}
+	for _, sess := range sessions {
+		s.emit(ctx, Event{Kind: EventSessionEnded, UserID: userID, SessionID: sess.ID, Reason: SessionRevoked})
+	}
+	return n, nil
 }
 
 // NoteSessionClient notes where a session started (the HTTP layer's, as it

@@ -20,6 +20,7 @@ use crate::email::{
     CodeCheck, CodePurpose, CodeStore, EmailCode, EmailFlow, Mailer, validate_email,
 };
 use crate::error::{AuthError, Result};
+use crate::events::{AuthEvent, Credential, CredentialChange, EventHook, SessionEnd};
 use crate::passkeys::{CeremonyCookie, PasskeyEngine};
 use crate::password::{hash_password, validate_password, verify_dummy_password, verify_password};
 use crate::stepup::StepUpStore;
@@ -201,6 +202,7 @@ pub struct PassGate<S: AuthStore, M: Mailer> {
     step_up: StepUpStore,
     passkeys: RwLock<Option<Arc<PasskeyEngine>>>,
     allow_email: EmailPolicy,
+    hook: EventHook,
     mfa_nonces: NonceSet,
     password_limiter: AttemptLimiter,
     totp_limiter: AttemptLimiter,
@@ -230,6 +232,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             step_up,
             passkeys: RwLock::new(passkeys),
             allow_email: Arc::new(|_| true),
+            hook: Arc::new(|_| {}),
             mfa_nonces: NonceSet::default(),
             password_limiter: AttemptLimiter::new(
                 rate_limits.password_failures.max,
@@ -255,6 +258,65 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     {
         self.allow_email = Arc::new(policy);
         self
+    }
+
+    /// Tell the application what happens, as it happens: every [`AuthEvent`] (sign-ins, failed
+    /// attempts, sessions ended, credentials changed, step-ups) goes to `hook`, inline, once the
+    /// change is stored. Keep it quick (hand slow work to a task); it cannot fail the call.
+    pub fn on_event<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&AuthEvent) + Send + Sync + 'static,
+    {
+        self.hook = Arc::new(hook);
+        self
+    }
+
+    fn emit(&self, event: AuthEvent) {
+        (self.hook)(&event);
+    }
+
+    fn credential_changed(
+        &self,
+        user_id: i64,
+        credential: Credential,
+        change: CredentialChange,
+        passkey_id: Option<i64>,
+    ) {
+        self.emit(AuthEvent::CredentialChanged {
+            user_id,
+            credential,
+            change,
+            passkey_id,
+        });
+    }
+
+    fn sign_in_failed(&self, user_id: i64, factor: Factor) {
+        self.emit(AuthEvent::SignInFailed { user_id, factor });
+    }
+
+    fn stepped_up(&self, result: &StepUpResult, factor: Factor) {
+        self.emit(AuthEvent::SteppedUp {
+            user_id: result.session.user_id,
+            session_id: result.session.id.clone(),
+            factor,
+        });
+    }
+
+    /// Start the session a sign-in ends in, telling of it with the factors that made it.
+    async fn sign_in(
+        &self,
+        user: &User,
+        previous_session_token: Option<&str>,
+        factors: Vec<Factor>,
+    ) -> Result<StartedSession> {
+        let started = self.start_session(user, previous_session_token).await?;
+        self.emit(AuthEvent::SignedIn {
+            user_id: user.id,
+            session_id: started.session.id.clone(),
+            factors,
+            bearer: started.session.bearer,
+        });
+        Ok(started)
     }
 
     /// Sign `value` as a short-lived token of the application's own, for `purpose` (an
@@ -390,7 +452,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
         if self.cfg().second_factors.is_empty() {
-            let started = self.start_session(user, previous_session_token).await?;
+            let started = self
+                .sign_in(user, previous_session_token, vec![primary])
+                .await?;
             return Ok(LoginOutcome::Authenticated(Box::new(started)));
         }
         let methods = self.eligible_second_factors(user, primary).await?;
@@ -400,7 +464,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                     "second factor required; enroll a second factor to sign in".into(),
                 ));
             }
-            let started = self.start_session(user, previous_session_token).await?;
+            let started = self
+                .sign_in(user, previous_session_token, vec![primary])
+                .await?;
             return Ok(LoginOutcome::Authenticated(Box::new(started)));
         }
         let now = self.now_unix();
@@ -723,7 +789,10 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .map_err(|_| AuthError::CodeExpired)?;
         let code: String = raw_code.split_whitespace().collect();
         match self.codes.check(&flow.flow_id, &code, now) {
-            CodeCheck::Wrong => return Err(AuthError::InvalidCode),
+            CodeCheck::Wrong => {
+                self.sign_in_failed(flow.user_id, Factor::EmailOtp);
+                return Err(AuthError::InvalidCode);
+            }
             CodeCheck::Expired => return Err(AuthError::CodeExpired),
             CodeCheck::Ok => {}
         }
@@ -788,6 +857,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if !valid {
             self.password_limiter.record_failure(&ip_key, now);
             self.password_limiter.record_failure(&id_key, now);
+            self.sign_in_failed(user.id, Factor::Password);
             return Err(AuthError::Unauthenticated);
         }
         if user.disabled || !self.email_policy_allows(&user) {
@@ -891,7 +961,13 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             self.store.update_totp_step(flow.user_id, step).await?;
             self.totp_limiter.reset(&key);
             let user = self.store.user_by_id(flow.user_id).await?;
-            return self.start_session(&user, previous_session_token).await;
+            return self
+                .sign_in(
+                    &user,
+                    previous_session_token,
+                    vec![flow.primary, Factor::Totp],
+                )
+                .await;
         }
 
         // Fall back to single-use recovery code.
@@ -903,11 +979,24 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         {
             self.consume_mfa_nonce(&flow)?;
             self.totp_limiter.reset(&key);
+            self.credential_changed(
+                flow.user_id,
+                Credential::RecoveryCode,
+                CredentialChange::Used,
+                None,
+            );
             let user = self.store.user_by_id(flow.user_id).await?;
-            return self.start_session(&user, previous_session_token).await;
+            return self
+                .sign_in(
+                    &user,
+                    previous_session_token,
+                    vec![flow.primary, Factor::Totp],
+                )
+                .await;
         }
 
         self.totp_limiter.record_failure(&key, now);
+        self.sign_in_failed(flow.user_id, Factor::Totp);
         Err(AuthError::InvalidCode)
     }
 
@@ -970,13 +1059,21 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
         let code: String = raw_code.split_whitespace().collect();
         match self.codes.check(&ef.flow_id, &code, now) {
-            CodeCheck::Wrong => return Err(AuthError::InvalidCode),
+            CodeCheck::Wrong => {
+                self.sign_in_failed(flow.user_id, Factor::EmailOtp);
+                return Err(AuthError::InvalidCode);
+            }
             CodeCheck::Expired => return Err(AuthError::CodeExpired),
             CodeCheck::Ok => {}
         }
         self.consume_mfa_nonce(&flow)?;
         let user = self.store.mark_email_verified(flow.user_id, now).await?;
-        self.start_session(&user, previous_session_token).await
+        self.sign_in(
+            &user,
+            previous_session_token,
+            vec![flow.primary, Factor::EmailOtp],
+        )
+        .await
     }
 
     /// Begin Passkey 2FA ceremony for the user identified by `mfa_cookie`.
@@ -1018,7 +1115,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .update_passkey(&cred_id, &updated_json, now)
             .await?;
         let user = self.store.user_by_id(flow.user_id).await?;
-        self.start_session(&user, previous_session_token).await
+        self.sign_in(
+            &user,
+            previous_session_token,
+            vec![flow.primary, Factor::Passkey],
+        )
+        .await
     }
 
     // --- Account Password & TOTP Management ---
@@ -1036,14 +1138,21 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             return Err(AuthError::NotFound);
         }
         validate_password(new_password, self.cfg().min_password_len)?;
-        if let Some(existing_hash) = self.store.password_hash(user.id).await? {
+        let existing = self.store.password_hash(user.id).await?;
+        if let Some(ref existing_hash) = existing {
             let supplied = current_password.unwrap_or_default();
-            if !verify_password(supplied, &existing_hash) {
+            if !verify_password(supplied, existing_hash) {
                 return Err(AuthError::Forbidden("current password is incorrect".into()));
             }
         }
         let hash = hash_password(new_password)?;
         self.store.set_password_hash(user.id, &hash).await?;
+        let change = if existing.is_some() {
+            CredentialChange::Changed
+        } else {
+            CredentialChange::Added
+        };
+        self.credential_changed(user.id, Credential::Password, change, None);
         let now = self.now_unix();
         self.rotate_session_inner(sess, now).await
     }
@@ -1129,6 +1238,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             CodeCheck::Ok => {}
         }
         let updated = self.store.set_user_email(user.id, &flow.email, now).await?;
+        self.credential_changed(user.id, Credential::Email, CredentialChange::Changed, None);
         let (token, sess) = self.rotate_session_inner(sess, now).await?;
         Ok((token, sess, updated))
     }
@@ -1172,6 +1282,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         };
         let (recovery_codes, hashes) = generate_recovery_codes(TOTP_RECOVERY_CODE_COUNT);
         self.store.confirm_totp(user.id, now, step, &hashes).await?;
+        self.credential_changed(user.id, Credential::Totp, CredentialChange::Added, None);
         let (cookie_token, session) = self.rotate_session_inner(sess, now).await?;
         Ok(TotpConfirmResult {
             recovery_codes,
@@ -1182,7 +1293,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     /// Disable and delete `user`'s TOTP enrollment and recovery codes.
     pub async fn disable_totp(&self, user: &User) -> Result<()> {
-        self.store.delete_totp(user.id).await
+        let had = self.has_confirmed_totp(user.id).await?;
+        self.store.delete_totp(user.id).await?;
+        if had {
+            self.credential_changed(user.id, Credential::Totp, CredentialChange::Removed, None);
+        }
+        Ok(())
     }
 
     // --- Sessions & DBSC ---
@@ -1230,7 +1346,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 dbsc_registration_header: None,
             });
         }
-        self.revoke_session(&sess).await?;
+        self.drop_session(&sess).await?;
         self.open_session(&user, None, true).await
     }
 
@@ -1250,7 +1366,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if let Some(prev_tok) = previous_session_token
             && let Ok(prev_sess) = self.store.session_by_token(prev_tok, now).await
         {
-            self.revoke_session(&prev_sess).await?;
+            self.drop_session(&prev_sess).await?;
         }
         let (cookie_token, session) = self
             .store
@@ -1456,7 +1572,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if sess.user_id != user.id {
             return Err(AuthError::NotFound);
         }
-        self.revoke_session(&sess).await
+        self.end_session(&sess, SessionEnd::Revoked).await
     }
 
     /// Revoke every session of the user but `keep` ("sign out everywhere else"); how many.
@@ -1468,7 +1584,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .await?
         {
             if sess.id != keep.id {
-                self.revoke_session(&sess).await?;
+                self.end_session(&sess, SessionEnd::Revoked).await?;
                 n += 1;
             }
         }
@@ -1477,18 +1593,26 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     /// Revoke every session of the user, the asking one included ("sign out everywhere").
     pub async fn revoke_all_sessions(&self, user_id: i64) -> Result<usize> {
-        for sess in self
+        let sessions = self
             .store
             .sessions_by_user(user_id, self.now_unix())
-            .await?
-        {
+            .await?;
+        for sess in &sessions {
             self.dbsc.revoke("reg", &sess.id);
             if let Some(ref dbsc_id) = sess.dbsc_id {
                 self.dbsc.revoke("ref", dbsc_id);
             }
             self.step_up.revoke_session(&sess.id);
         }
-        self.store.delete_user_sessions(user_id).await
+        let n = self.store.delete_user_sessions(user_id).await?;
+        for sess in sessions {
+            self.emit(AuthEvent::SessionEnded {
+                user_id,
+                session_id: sess.id,
+                reason: SessionEnd::Revoked,
+            });
+        }
+        Ok(n)
     }
 
     /// Note where a session started (the HTTP layer's, as it starts one): the client's IP and
@@ -1505,9 +1629,24 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .await
     }
 
-    /// Revoke a session, deleting its row and any bound DBSC public key as well as
-    /// pending in-memory DBSC challenges and step-up grants.
+    /// Revoke a session (its user signing out of it), deleting its row and any bound DBSC
+    /// public key as well as pending in-memory DBSC challenges and step-up grants.
     pub async fn revoke_session(&self, sess: &Session) -> Result<()> {
+        self.end_session(sess, SessionEnd::SignedOut).await
+    }
+
+    async fn end_session(&self, sess: &Session, reason: SessionEnd) -> Result<()> {
+        self.drop_session(sess).await?;
+        self.emit(AuthEvent::SessionEnded {
+            user_id: sess.user_id,
+            session_id: sess.id.clone(),
+            reason,
+        });
+        Ok(())
+    }
+
+    /// End a session silently: one a new sign-in replaces.
+    async fn drop_session(&self, sess: &Session) -> Result<()> {
         self.store.delete_session(&sess.id).await?;
         self.dbsc.revoke("reg", &sess.id);
         if let Some(ref dbsc_id) = sess.dbsc_id {
@@ -1529,7 +1668,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let verified = match verify_registration_proof(&self.dbsc, proof_header, &sess.id, now) {
             Ok(v) => v,
             Err(err) => {
-                let _ = self.revoke_session(&sess).await;
+                let _ = self.end_session(&sess, SessionEnd::DeviceProofFailed).await;
                 return Err(err);
             }
         };
@@ -1547,7 +1686,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         {
             Ok(pair) => pair,
             Err(err) => {
-                let _ = self.revoke_session(&sess).await;
+                let _ = self.end_session(&sess, SessionEnd::DeviceProofFailed).await;
                 return Err(err);
             }
         };
@@ -1586,7 +1725,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             }
         };
         if user.disabled || !self.email_policy_allows(&user) {
-            let _ = self.revoke_session(&sess).await;
+            let _ = self.end_session(&sess, SessionEnd::Revoked).await;
             return Ok(DbscRefreshOutcome::Terminated {
                 instructions: DbscInstructions::terminate(),
             });
@@ -1606,7 +1745,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             Ok(()) => {}
             Err(RefreshProofError::StaleChallenge) => {
                 if self.dbsc.record_stale_challenge(&dbsc_id) > DBSC_MAX_CHALLENGE_RETRIES {
-                    let _ = self.revoke_session(&sess).await;
+                    let _ = self.end_session(&sess, SessionEnd::DeviceProofFailed).await;
                     return Ok(DbscRefreshOutcome::Terminated {
                         instructions: DbscInstructions::terminate(),
                     });
@@ -1617,7 +1756,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 });
             }
             Err(RefreshProofError::Terminal(_)) => {
-                let _ = self.revoke_session(&sess).await;
+                let _ = self.end_session(&sess, SessionEnd::DeviceProofFailed).await;
                 return Ok(DbscRefreshOutcome::Terminated {
                     instructions: DbscInstructions::terminate(),
                 });
@@ -1643,7 +1782,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 })
             }
             Err(_) => {
-                let _ = self.revoke_session(&sess).await;
+                let _ = self.end_session(&sess, SessionEnd::DeviceProofFailed).await;
                 Ok(DbscRefreshOutcome::Terminated {
                     instructions: DbscInstructions::terminate(),
                 })
@@ -1808,6 +1947,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .store
             .add_passkey(user.id, &label, pk.cred_id().as_ref(), &json, now)
             .await?;
+        self.credential_changed(
+            user.id,
+            Credential::Passkey,
+            CredentialChange::Added,
+            Some(rec.id),
+        );
         let (new_cookie, rotated) = self.rotate_session_inner(sess, now).await?;
         Ok((rec, new_cookie, rotated))
     }
@@ -1856,11 +2001,13 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             .await?;
         let (cookie_token, rotated) = self.rotate_session_inner(sess, now).await?;
         let step_up_token = self.step_up.issue(&rotated.id, user.id, now);
-        Ok(StepUpResult {
+        let result = StepUpResult {
             step_up_token,
             cookie_token,
             session: rotated,
-        })
+        };
+        self.stepped_up(&result, Factor::Passkey);
+        Ok(result)
     }
 
     /// Complete step-up verification using a 6-digit TOTP code (when `Factor::Totp`
@@ -1899,11 +2046,13 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         self.totp_limiter.reset(&key);
         let (cookie_token, rotated) = self.rotate_session_inner(sess, now).await?;
         let step_up_token = self.step_up.issue(&rotated.id, user.id, now);
-        Ok(StepUpResult {
+        let result = StepUpResult {
             step_up_token,
             cookie_token,
             session: rotated,
-        })
+        };
+        self.stepped_up(&result, Factor::Totp);
+        Ok(result)
     }
 
     /// Start step-up by email code (when `Factor::EmailOtp` is in `cfg.step_up_factors`): a
@@ -1980,11 +2129,13 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
         let (cookie_token, rotated) = self.rotate_session_inner(sess, now).await?;
         let step_up_token = self.step_up.issue(&rotated.id, user.id, now);
-        Ok(StepUpResult {
+        let result = StepUpResult {
             step_up_token,
             cookie_token,
             session: rotated,
-        })
+        };
+        self.stepped_up(&result, Factor::EmailOtp);
+        Ok(result)
     }
 
     /// Return the step-up factors currently enrolled for `user` and permitted by config. A
@@ -2027,7 +2178,14 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     /// Delete one of the signed-in user's passkeys.
     pub async fn delete_passkey(&self, user: &User, passkey_id: i64) -> Result<()> {
-        self.store.delete_passkey(user.id, passkey_id).await
+        self.store.delete_passkey(user.id, passkey_id).await?;
+        self.credential_changed(
+            user.id,
+            Credential::Passkey,
+            CredentialChange::Removed,
+            Some(passkey_id),
+        );
+        Ok(())
     }
 
     /// List all passkeys owned by `user`.
