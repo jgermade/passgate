@@ -178,6 +178,19 @@ var migrations = []string{
 		expires_at   INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX PFX_api_keys_user ON PFX_api_keys (user_id);`,
+	// Short-lived state shared by every instance (passgate.EphemeralStore): values taken once,
+	// and hits. Times in milliseconds.
+	`CREATE TABLE PFX_ephemeral (
+		key        TEXT PRIMARY KEY,
+		value      BLOB NOT NULL,
+		expires_at INTEGER NOT NULL
+	);
+	CREATE INDEX PFX_ephemeral_expiry ON PFX_ephemeral (expires_at);
+	CREATE TABLE PFX_ephemeral_hits (
+		key TEXT NOT NULL,
+		at  INTEGER NOT NULL
+	);
+	CREATE INDEX PFX_ephemeral_hits_key ON PFX_ephemeral_hits (key, at);`,
 }
 
 // usersMovedOut is the migration that moved users out: once it has run, an empty
@@ -1112,4 +1125,109 @@ func (s *Store) DeleteAPIKey(ctx context.Context, userID, id int64) error {
 		return passgate.ErrNotFound
 	}
 	return nil
+}
+
+// hitsKept is how long hits are kept at most, whatever window asks for them.
+const hitsKept = 24 * time.Hour
+
+var _ passgate.EphemeralStore = (*Store)(nil)
+
+// sweepEphemeral drops what has expired, now and then (one write in 256).
+func (s *Store) sweepEphemeral(ctx context.Context, now time.Time) error {
+	var b [1]byte
+	if _, err := rand.Read(b[:]); err != nil || b[0] != 0 {
+		return nil
+	}
+	if _, err := s.exec(ctx, `DELETE FROM PFX_ephemeral WHERE expires_at <= ?`, now.UnixMilli()); err != nil {
+		return err
+	}
+	_, err := s.exec(ctx, `DELETE FROM PFX_ephemeral_hits WHERE at <= ?`, now.Add(-hitsKept).UnixMilli())
+	return err
+}
+
+// Put keeps value under key until expires (passgate.EphemeralStore).
+func (s *Store) Put(ctx context.Context, key string, value []byte, now, expires time.Time) error {
+	if err := s.sweepEphemeral(ctx, now); err != nil {
+		return err
+	}
+	if value == nil {
+		value = []byte{}
+	}
+	_, err := s.exec(ctx, `INSERT INTO PFX_ephemeral (key, value, expires_at) VALUES (?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`,
+		key, value, expires.UnixMilli())
+	return err
+}
+
+// PutNew keeps value under key only if no live value is there (passgate.EphemeralStore).
+func (s *Store) PutNew(ctx context.Context, key string, value []byte, now, expires time.Time) (bool, error) {
+	if err := s.sweepEphemeral(ctx, now); err != nil {
+		return false, err
+	}
+	if value == nil {
+		value = []byte{}
+	}
+	res, err := s.exec(ctx, `INSERT INTO PFX_ephemeral (key, value, expires_at) VALUES (?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at
+		WHERE PFX_ephemeral.expires_at <= ?`,
+		key, value, expires.UnixMilli(), now.UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Take removes the value under key and returns it if live (passgate.EphemeralStore).
+func (s *Store) Take(ctx context.Context, key string, now time.Time) ([]byte, bool, error) {
+	var value []byte
+	var expires int64
+	err := s.queryRow(ctx, `DELETE FROM PFX_ephemeral WHERE key = ? RETURNING value, expires_at`, key).Scan(&value, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if now.UnixMilli() >= expires {
+		return nil, false, nil
+	}
+	return value, true, nil
+}
+
+// Hits counts key's hits in the last window (passgate.EphemeralStore).
+func (s *Store) Hits(ctx context.Context, key string, now time.Time, window time.Duration) (int, error) {
+	var n int
+	err := s.queryRow(ctx, `SELECT COUNT(*) FROM PFX_ephemeral_hits WHERE key = ? AND at > ?`,
+		key, now.Add(-window).UnixMilli()).Scan(&n)
+	return n, err
+}
+
+// Hit counts a hit for key if it had fewer than max in the last window (passgate.EphemeralStore).
+func (s *Store) Hit(ctx context.Context, key string, now time.Time, window time.Duration, max int) (bool, error) {
+	if err := s.sweepEphemeral(ctx, now); err != nil {
+		return false, err
+	}
+	cutoff := now.Add(-window).UnixMilli()
+	if _, err := s.exec(ctx, `DELETE FROM PFX_ephemeral_hits WHERE key = ? AND at <= ?`,
+		key, min(cutoff, now.Add(-hitsKept).UnixMilli())); err != nil {
+		return false, err
+	}
+	res, err := s.exec(ctx, `INSERT INTO PFX_ephemeral_hits (key, at)
+		SELECT ?, ? WHERE (SELECT COUNT(*) FROM PFX_ephemeral_hits WHERE key = ? AND at > ?) < ?`,
+		key, now.UnixMilli(), key, cutoff, max)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// Clear forgets the value and the hits under key (passgate.EphemeralStore).
+func (s *Store) Clear(ctx context.Context, key string) error {
+	if _, err := s.exec(ctx, `DELETE FROM PFX_ephemeral WHERE key = ?`, key); err != nil {
+		return err
+	}
+	_, err := s.exec(ctx, `DELETE FROM PFX_ephemeral_hits WHERE key = ?`, key)
+	return err
 }

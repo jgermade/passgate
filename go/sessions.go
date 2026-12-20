@@ -88,11 +88,11 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, user *User, keep *Ses
 func (s *Service) RevokeAllSessions(ctx context.Context, userID int64) (int, error) {
 	sessions, _ := s.store.SessionsByUser(ctx, userID, s.now())
 	for _, sess := range sessions {
-		s.dbsc.revoke("reg", sess.ID)
+		s.dbsc.revoke(ctx, "reg", sess.ID)
 		if sess.DBSCID != "" {
-			s.dbsc.revoke("ref", sess.DBSCID)
+			s.dbsc.revoke(ctx, "ref", sess.DBSCID)
 		}
-		s.stepUp.revokeSession(sess.ID)
+		s.stepUp.revokeSession(ctx, sess.ID)
 	}
 	n, err := s.store.DeleteUserSessions(ctx, userID)
 	if err != nil {

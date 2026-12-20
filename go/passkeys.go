@@ -1,9 +1,11 @@
 package passgate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -74,20 +76,16 @@ func sanitizePasskeyName(raw string) string {
 	return name
 }
 
-type stepUpGrant struct {
-	sessionID string
-	userID    int64
-	expires   time.Time
-}
-
+// stepUpStore keeps short-lived, single-use step-up tokens in the EphemeralStore, each bound
+// to a rotated session and its user (one per session: a session rotates on each step-up).
 type stepUpStore struct {
-	mu     sync.Mutex
-	ttl    time.Duration
-	grants map[string]stepUpGrant
+	ephemeralUse
+	mu  sync.Mutex
+	ttl time.Duration
 }
 
 func newStepUpStore(ttl time.Duration) *stepUpStore {
-	return &stepUpStore{ttl: ttl, grants: map[string]stepUpGrant{}}
+	return &stepUpStore{ttl: ttl}
 }
 
 func (st *stepUpStore) setTTL(ttl time.Duration) {
@@ -96,44 +94,54 @@ func (st *stepUpStore) setTTL(ttl time.Duration) {
 	st.mu.Unlock()
 }
 
-func (st *stepUpStore) issue(sessionID string, userID int64, now time.Time) string {
+func grantOf(sessionID string, userID int64) []byte {
+	return []byte(strconv.FormatInt(userID, 10) + ":" + sessionID)
+}
+
+func (st *stepUpStore) issue(ctx context.Context, sessionID string, userID int64, now time.Time) string {
 	st.mu.Lock()
-	defer st.mu.Unlock()
-	if len(st.grants) > 1024 {
-		for tok, g := range st.grants {
-			if !now.Before(g.expires) {
-				delete(st.grants, tok)
-			}
-		}
-	}
+	expires := now.Add(st.ttl)
+	st.mu.Unlock()
 	tok := RandomToken(32)
-	st.grants[tok] = stepUpGrant{sessionID: sessionID, userID: userID, expires: now.Add(st.ttl)}
+	if err := st.store.Put(ctx, "stepup:"+tok, grantOf(sessionID, userID), now, expires); err != nil {
+		st.failed("step-up", err)
+	}
+	if err := st.store.Put(ctx, "stepup-of:"+sessionID, []byte(tok), now, expires); err != nil {
+		st.failed("step-up", err)
+	}
 	return tok
 }
 
-func (st *stepUpStore) consume(token, sessionID string, userID int64, now time.Time) bool {
+func (st *stepUpStore) consume(ctx context.Context, token, sessionID string, userID int64, now time.Time) bool {
 	if token == "" {
 		return false
 	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	g, ok := st.grants[token]
-	if !ok {
+	grant, ok, err := st.store.Take(ctx, "stepup:"+token, now)
+	if err != nil {
+		st.failed("step-up", err)
 		return false
 	}
-	delete(st.grants, token)
-	return g.sessionID == sessionID && g.userID == userID && now.Before(g.expires)
+	if !ok || !bytes.Equal(grant, grantOf(sessionID, userID)) {
+		return false
+	}
+	if err := st.store.Clear(ctx, "stepup-of:"+sessionID); err != nil {
+		st.failed("step-up", err)
+	}
+	return true
 }
 
-func (st *stepUpStore) revokeSession(sessionID string) {
+func (st *stepUpStore) revokeSession(ctx context.Context, sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	for tok, g := range st.grants {
-		if g.sessionID == sessionID {
-			delete(st.grants, tok)
+	tok, ok, err := st.store.Take(ctx, "stepup-of:"+sessionID, time.Unix(0, 0))
+	if err != nil {
+		st.failed("step-up", err)
+		return
+	}
+	if ok {
+		if err := st.store.Clear(ctx, "stepup:"+string(tok)); err != nil {
+			st.failed("step-up", err)
 		}
 	}
 }

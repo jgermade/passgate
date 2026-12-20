@@ -2,6 +2,9 @@ package passgate
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
 	"log/slog"
 	"net/mail"
 	"strings"
@@ -161,18 +164,12 @@ const (
 	codeExpired
 )
 
-type pendingCode struct {
-	code     string
-	expires  time.Time
-	attempts int
-}
-
+// codeStore keeps one-time codes in the EphemeralStore, hashed with their flow: single-use,
+// burned after the configured wrong guesses, and limited per address and per IP.
 type codeStore struct {
-	limits  RateLimits
-	mu      sync.Mutex
-	codes   map[string]*pendingCode
-	byEmail map[string][]time.Time
-	byIP    map[string][]time.Time
+	ephemeralUse
+	mu     sync.Mutex
+	limits RateLimits
 }
 
 func (c *codeStore) setLimits(limits RateLimits) {
@@ -181,71 +178,87 @@ func (c *codeStore) setLimits(limits RateLimits) {
 	c.mu.Unlock()
 }
 
-func newCodeStore(limits RateLimits) *codeStore {
-	return &codeStore{
-		limits:  limits,
-		codes:   map[string]*pendingCode{},
-		byEmail: map[string][]time.Time{},
-		byIP:    map[string][]time.Time{},
-	}
-}
-
-func (c *codeStore) allowRequest(email, clientIP string, now time.Time) bool {
+func (c *codeStore) currentLimits() RateLimits {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	prune := func(list []time.Time, window time.Duration) []time.Time {
-		cutoff := now.Add(-window)
-		out := list[:0]
-		for _, t := range list {
-			if t.After(cutoff) {
-				out = append(out, t)
-			}
-		}
-		return out
-	}
-	eList := prune(c.byEmail[email], c.limits.CodesPerEmail.Window)
-	ipList := prune(c.byIP[clientIP], c.limits.CodesPerIP.Window)
-	if len(eList) >= c.limits.CodesPerEmail.Max || len(ipList) >= c.limits.CodesPerIP.Max {
-		c.byEmail[email] = eList
-		c.byIP[clientIP] = ipList
+	return c.limits
+}
+
+func newCodeStore(limits RateLimits) *codeStore {
+	return &codeStore{limits: limits}
+}
+
+func (c *codeStore) allowRequest(ctx context.Context, email, clientIP string, now time.Time) bool {
+	limits := c.currentLimits()
+	ok, err := c.store.Hit(ctx, "codes:ip:"+clientIP, now, limits.CodesPerIP.Window, limits.CodesPerIP.Max)
+	if err != nil {
+		c.failed("codes per ip", err)
 		return false
 	}
-	c.byEmail[email] = append(eList, now)
-	c.byIP[clientIP] = append(ipList, now)
-	return true
-}
-
-func (c *codeStore) add(flowID, code string, now time.Time, ttl time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.codes) > 1024 {
-		for k, v := range c.codes {
-			if !now.Before(v.expires) {
-				delete(c.codes, k)
-			}
-		}
+	if !ok {
+		return false
 	}
-	c.codes[flowID] = &pendingCode{code: code, expires: now.Add(ttl)}
+	ok, err = c.store.Hit(ctx, "codes:email:"+email, now, limits.CodesPerEmail.Window, limits.CodesPerEmail.Max)
+	if err != nil {
+		c.failed("codes per email", err)
+		return false
+	}
+	return ok
 }
 
-func (c *codeStore) check(flowID, candidate string, now time.Time) codeCheck {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.codes[flowID]
+// A pending code as kept: the hash of flow and code, the wrong guesses so far, its expiry.
+func encodeCode(hash [32]byte, attempts uint32, expires time.Time) []byte {
+	out := make([]byte, 0, 44)
+	out = append(out, hash[:]...)
+	out = binary.BigEndian.AppendUint32(out, attempts)
+	return binary.BigEndian.AppendUint64(out, uint64(expires.Unix()))
+}
+
+func decodeCode(raw []byte) (hash [32]byte, attempts uint32, expires time.Time, ok bool) {
+	if len(raw) != 44 {
+		return hash, 0, time.Time{}, false
+	}
+	copy(hash[:], raw[:32])
+	attempts = binary.BigEndian.Uint32(raw[32:36])
+	expires = time.Unix(int64(binary.BigEndian.Uint64(raw[36:44])), 0)
+	return hash, attempts, expires, true
+}
+
+func hashCode(flowID, code string) [32]byte {
+	return sha256.Sum256([]byte(flowID + ":" + code))
+}
+
+func (c *codeStore) add(ctx context.Context, flowID, code string, now time.Time, ttl time.Duration) {
+	expires := now.Add(ttl)
+	if err := c.store.Put(ctx, "code:"+flowID, encodeCode(hashCode(flowID, code), 0, expires), now, expires); err != nil {
+		c.failed("code", err)
+	}
+}
+
+func (c *codeStore) check(ctx context.Context, flowID, candidate string, now time.Time) codeCheck {
+	key := "code:" + flowID
+	raw, ok, err := c.store.Take(ctx, key, now)
+	if err != nil {
+		c.failed("code", err)
+		return codeExpired
+	}
 	if !ok {
 		return codeExpired
 	}
-	if !now.Before(entry.expires) {
-		delete(c.codes, flowID)
+	hash, attempts, expires, ok := decodeCode(raw)
+	if !ok {
 		return codeExpired
 	}
-	if constantTimeEq(candidate, entry.code) {
-		delete(c.codes, flowID)
+	want := hashCode(flowID, candidate)
+	if subtle.ConstantTimeCompare(hash[:], want[:]) == 1 {
 		return codeOK
 	}
-	entry.attempts++
-	if entry.attempts >= c.limits.CodeAttempts {
-		delete(c.codes, flowID)
+	attempts++
+	if int(attempts) >= c.currentLimits().CodeAttempts {
+		return codeExpired
+	}
+	if err := c.store.Put(ctx, key, encodeCode(hash, attempts, expires), now, expires); err != nil {
+		c.failed("code", err)
 		return codeExpired
 	}
 	return codeWrong

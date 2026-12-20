@@ -1,6 +1,7 @@
 package passgate
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,7 +12,6 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -104,28 +104,24 @@ func (s signer) mac(payload string) []byte {
 	return h.Sum(nil)
 }
 
+// nonceSet remembers single-use nonces in the EphemeralStore until they expire.
 type nonceSet struct {
-	mu   sync.Mutex
-	seen map[string]time.Time
+	ephemeralUse
 }
 
 func newNonceSet() *nonceSet {
-	return &nonceSet{seen: map[string]time.Time{}}
+	return &nonceSet{}
 }
 
-func (n *nonceSet) use(key string, now, until time.Time) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if len(n.seen) > 2048 {
-		for k, exp := range n.seen {
-			if !now.Before(exp) {
-				delete(n.seen, k)
-			}
-		}
+// use marks key as used until until; true only the first time.
+func (n *nonceSet) use(ctx context.Context, key string, now, until time.Time) bool {
+	if !until.After(now) {
+		until = now.Add(time.Second)
 	}
-	if _, exists := n.seen[key]; exists {
+	fresh, err := n.store.PutNew(ctx, "nonce:"+key, nil, now, until)
+	if err != nil {
+		n.failed("nonce", err)
 		return false
 	}
-	n.seen[key] = until
-	return true
+	return fresh
 }

@@ -1,12 +1,14 @@
 package passgate
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -138,19 +140,16 @@ type DBSCRefreshOutcome struct {
 	Instructions    DBSCInstructions
 }
 
-type dbscChallenge struct {
-	kind    string
-	target  string
-	expires time.Time
+// dbscStore keeps single-use, expiring DBSC challenges in the EphemeralStore, one per
+// (kind, target), with the count of stale ones answered in a row.
+type dbscStore struct {
+	ephemeralUse
+	mu  sync.Mutex
+	ttl time.Duration
 }
 
-type dbscStore struct {
-	mu           sync.Mutex
-	ttl          time.Duration
-	challenges   map[string]dbscChallenge
-	byTarget     map[string]string
-	staleRetries map[string]int
-}
+// dbscStaleWindow is how long a run of stale challenges is remembered.
+const dbscStaleWindow = time.Hour
 
 func (d *dbscStore) setTTL(ttl time.Duration) {
 	d.mu.Lock()
@@ -159,82 +158,77 @@ func (d *dbscStore) setTTL(ttl time.Duration) {
 }
 
 func newDBSCStore(ttl time.Duration) *dbscStore {
-	return &dbscStore{
-		ttl:          ttl,
-		challenges:   map[string]dbscChallenge{},
-		byTarget:     map[string]string{},
-		staleRetries: map[string]int{},
-	}
+	return &dbscStore{ttl: ttl}
 }
 
-func (d *dbscStore) issue(kind, target string, now time.Time) string {
+func (d *dbscStore) issue(ctx context.Context, kind, target string, now time.Time) string {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.challenges) > 1024 {
-		for nonce, ch := range d.challenges {
-			if !now.Before(ch.expires) {
-				delete(d.challenges, nonce)
-				key := ch.kind + ":" + ch.target
-				if d.byTarget[key] == nonce {
-					delete(d.byTarget, key)
-				}
-			}
-		}
-	}
-	key := kind + ":" + target
-	if prev, ok := d.byTarget[key]; ok {
-		delete(d.challenges, prev)
-	}
+	expires := now.Add(d.ttl)
+	d.mu.Unlock()
 	nonce := RandomToken(32)
-	d.challenges[nonce] = dbscChallenge{kind: kind, target: target, expires: now.Add(d.ttl)}
-	d.byTarget[key] = nonce
+	value := []byte(strconv.FormatInt(expires.Unix(), 10) + ":" + nonce)
+	if err := d.store.Put(ctx, "dbsc:"+kind+":"+target, value, now, expires); err != nil {
+		d.failed("dbsc challenge", err)
+	}
 	return nonce
 }
 
-func (d *dbscStore) consume(kind, target, nonce string, now time.Time) bool {
+// consume verifies and burns the challenge of (kind, target) if nonce is it; another nonce
+// leaves it as it is.
+func (d *dbscStore) consume(ctx context.Context, kind, target, nonce string, now time.Time) bool {
 	if nonce == "" {
 		return false
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	ch, ok := d.challenges[nonce]
+	key := "dbsc:" + kind + ":" + target
+	raw, ok, err := d.store.Take(ctx, key, now)
+	if err != nil {
+		d.failed("dbsc challenge", err)
+		return false
+	}
 	if !ok {
 		return false
 	}
-	delete(d.challenges, nonce)
-	key := ch.kind + ":" + ch.target
-	if d.byTarget[key] == nonce {
-		delete(d.byTarget, key)
+	exp, held, found := strings.Cut(string(raw), ":")
+	expUnix, perr := strconv.ParseInt(exp, 10, 64)
+	if !found || perr != nil {
+		return false
 	}
-	if ch.kind == kind && ch.target == target && now.Before(ch.expires) {
-		if kind == "ref" {
-			delete(d.staleRetries, target)
+	if !constantTimeEq(held, nonce) {
+		if err := d.store.Put(ctx, key, raw, now, time.Unix(expUnix, 0)); err != nil {
+			d.failed("dbsc challenge", err)
 		}
-		return true
-	}
-	return false
-}
-
-func (d *dbscStore) recordStaleChallenge(dbscID string) int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.staleRetries) > 2048 {
-		clear(d.staleRetries)
-	}
-	d.staleRetries[dbscID]++
-	return d.staleRetries[dbscID]
-}
-
-func (d *dbscStore) revoke(kind, target string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	key := kind + ":" + target
-	if nonce, ok := d.byTarget[key]; ok {
-		delete(d.challenges, nonce)
-		delete(d.byTarget, key)
+		return false
 	}
 	if kind == "ref" {
-		delete(d.staleRetries, target)
+		if err := d.store.Clear(ctx, "dbsc-stale:"+target); err != nil {
+			d.failed("dbsc challenge", err)
+		}
+	}
+	return true
+}
+
+func (d *dbscStore) recordStaleChallenge(ctx context.Context, dbscID string, now time.Time) int {
+	key := "dbsc-stale:" + dbscID
+	if _, err := d.store.Hit(ctx, key, now, dbscStaleWindow, noLimit); err != nil {
+		d.failed("dbsc stale", err)
+		return noLimit
+	}
+	n, err := d.store.Hits(ctx, key, now, dbscStaleWindow)
+	if err != nil {
+		d.failed("dbsc stale", err)
+		return noLimit
+	}
+	return n
+}
+
+func (d *dbscStore) revoke(ctx context.Context, kind, target string) {
+	if err := d.store.Clear(ctx, "dbsc:"+kind+":"+target); err != nil {
+		d.failed("dbsc challenge", err)
+	}
+	if kind == "ref" {
+		if err := d.store.Clear(ctx, "dbsc-stale:"+target); err != nil {
+			d.failed("dbsc challenge", err)
+		}
 	}
 }
 
@@ -264,7 +258,7 @@ func validateDBSCKey(alg string, jwk *jose.JSONWebKey) error {
 	return nil
 }
 
-func (s *Service) verifyDBSCProof(raw, kind, target string, storedKey []byte, storedAlg string, now time.Time) (alg string, pubJWK []byte, err error) {
+func (s *Service) verifyDBSCProof(ctx context.Context, raw, kind, target string, storedKey []byte, storedAlg string, now time.Time) (alg string, pubJWK []byte, err error) {
 	token := UnquoteSFString(raw)
 	if token == "" {
 		return "", nil, errors.New("missing proof")
@@ -317,7 +311,7 @@ func (s *Service) verifyDBSCProof(raw, kind, target string, storedKey []byte, st
 			return "", nil, errors.New("iat out of range")
 		}
 	}
-	if !s.dbsc.consume(kind, target, claims.JTI, now) {
+	if !s.dbsc.consume(ctx, kind, target, claims.JTI, now) {
 		return "", nil, errDBSCChallenge
 	}
 	if len(storedKey) == 0 {

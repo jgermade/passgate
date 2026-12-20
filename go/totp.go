@@ -1,6 +1,7 @@
 package passgate
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -16,6 +17,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -212,20 +214,18 @@ func DecryptTOTPSecret(appSecret, blob []byte) ([]byte, error) {
 	return gcm.Open(nil, blob[1:13], blob[13:], nil)
 }
 
-// attemptLimiter is a sliding-window failure limiter for password and TOTP logins.
+// attemptLimiter is a sliding-window limit on failed password and TOTP attempts, counted in
+// the EphemeralStore under its own prefix.
 type attemptLimiter struct {
+	ephemeralUse
+	prefix      string
 	mu          sync.Mutex
 	windowSecs  int64
 	maxAttempts int
-	hits        map[string][]int64
 }
 
-func newAttemptLimiter(maxAttempts int, windowSecs int64) *attemptLimiter {
-	return &attemptLimiter{
-		windowSecs:  windowSecs,
-		maxAttempts: maxAttempts,
-		hits:        make(map[string][]int64),
-	}
+func newAttemptLimiter(prefix string, maxAttempts int, windowSecs int64) *attemptLimiter {
+	return &attemptLimiter{prefix: prefix, windowSecs: windowSecs, maxAttempts: maxAttempts}
 }
 
 func (l *attemptLimiter) setLimit(maxAttempts int, windowSecs int64) {
@@ -234,55 +234,31 @@ func (l *attemptLimiter) setLimit(maxAttempts int, windowSecs int64) {
 	l.mu.Unlock()
 }
 
-func (l *attemptLimiter) isAllowed(key string, nowUnix int64) bool {
+func (l *attemptLimiter) limit() (int, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cutoff := nowUnix - l.windowSecs
-	entries, ok := l.hits[key]
-	if !ok {
-		return true
-	}
-	kept := entries[:0]
-	for _, t := range entries {
-		if t > cutoff {
-			kept = append(kept, t)
-		}
-	}
-	l.hits[key] = kept
-	return len(kept) < l.maxAttempts
+	return l.maxAttempts, time.Duration(l.windowSecs) * time.Second
 }
 
-func (l *attemptLimiter) recordFailure(key string, nowUnix int64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	cutoff := nowUnix - l.windowSecs
-	if len(l.hits) > 2048 {
-		for k, v := range l.hits {
-			kept := v[:0]
-			for _, t := range v {
-				if t > cutoff {
-					kept = append(kept, t)
-				}
-			}
-			if len(kept) == 0 {
-				delete(l.hits, k)
-			} else {
-				l.hits[k] = kept
-			}
-		}
+func (l *attemptLimiter) isAllowed(ctx context.Context, key string, nowUnix int64) bool {
+	max, window := l.limit()
+	n, err := l.store.Hits(ctx, l.prefix+key, time.Unix(nowUnix, 0), window)
+	if err != nil {
+		l.failed("attempts", err)
+		return false
 	}
-	entries := l.hits[key]
-	kept := entries[:0]
-	for _, t := range entries {
-		if t > cutoff {
-			kept = append(kept, t)
-		}
-	}
-	l.hits[key] = append(kept, nowUnix)
+	return n < max
 }
 
-func (l *attemptLimiter) reset(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.hits, key)
+func (l *attemptLimiter) recordFailure(ctx context.Context, key string, nowUnix int64) {
+	_, window := l.limit()
+	if _, err := l.store.Hit(ctx, l.prefix+key, time.Unix(nowUnix, 0), window, noLimit); err != nil {
+		l.failed("attempts", err)
+	}
+}
+
+func (l *attemptLimiter) reset(ctx context.Context, key string) {
+	if err := l.store.Clear(ctx, l.prefix+key); err != nil {
+		l.failed("attempts", err)
+	}
 }

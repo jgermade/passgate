@@ -166,8 +166,8 @@ func (s *Service) verifyMFAFlow(mfaCookie string, expected Factor) (mfaFlow, err
 	return flow, nil
 }
 
-func (s *Service) consumeMFANonce(flow mfaFlow) error {
-	if !s.nonces.use("mfa:"+flow.Nonce, s.now(), time.Unix(flow.Exp, 0)) {
+func (s *Service) consumeMFANonce(ctx context.Context, flow mfaFlow) error {
+	if !s.nonces.use(ctx, "mfa:"+flow.Nonce, s.now(), time.Unix(flow.Exp, 0)) {
 		return ErrUnauthenticated
 	}
 	return nil
@@ -214,7 +214,7 @@ func (s *Service) RegisterPassword(ctx context.Context, rawEmail, rawUsername, p
 
 	now := s.now()
 	needsVerify := email != "" && s.conf().RequireEmailVerification
-	if needsVerify && !s.codes.allowRequest(email, clientIP, now) {
+	if needsVerify && !s.codes.allowRequest(ctx, email, clientIP, now) {
 		return nil, ErrRateLimited
 	}
 
@@ -241,7 +241,7 @@ func (s *Service) RegisterPassword(ctx context.Context, rawEmail, rawUsername, p
 			Email:  email,
 		}
 		code := sixDigits()
-		s.codes.add(flow.FlowID, code, now, s.conf().EmailCodeTTL)
+		s.codes.add(ctx, flow.FlowID, code, now, s.conf().EmailCodeTTL)
 		if err := s.mailer.SendCode(ctx, EmailCode{To: email, Code: code, TTL: s.conf().EmailCodeTTL, Purpose: PurposeVerifyEmail, Locale: locale, UserID: user.ID}); err != nil {
 			return nil, err
 		}
@@ -269,7 +269,7 @@ func (s *Service) VerifyEmailOwnership(ctx context.Context, verifyCookie, rawCod
 		return nil, ErrCodeExpired
 	}
 	code := strings.Join(strings.Fields(rawCode), "")
-	switch s.codes.check(flow.FlowID, code, now) {
+	switch s.codes.check(ctx, flow.FlowID, code, now) {
 	case codeWrong:
 		s.signInFailed(ctx, flow.UserID, FactorEmailOTP)
 		return nil, ErrInvalidCode
@@ -296,7 +296,7 @@ func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, cl
 	nowUnix := now.Unix()
 	ipKey := "ip:" + clientIP
 	idKey := "id:" + strings.ToLower(ident)
-	if !s.passwordLimiter.isAllowed(ipKey, nowUnix) || !s.passwordLimiter.isAllowed(idKey, nowUnix) {
+	if !s.passwordLimiter.isAllowed(ctx, ipKey, nowUnix) || !s.passwordLimiter.isAllowed(ctx, idKey, nowUnix) {
 		return nil, ErrRateLimited
 	}
 
@@ -316,8 +316,8 @@ func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, cl
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			VerifyDummyPassword(password)
-			s.passwordLimiter.recordFailure(ipKey, nowUnix)
-			s.passwordLimiter.recordFailure(idKey, nowUnix)
+			s.passwordLimiter.recordFailure(ctx, ipKey, nowUnix)
+			s.passwordLimiter.recordFailure(ctx, idKey, nowUnix)
 			return nil, ErrUnauthenticated
 		}
 		return nil, err
@@ -334,8 +334,8 @@ func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, cl
 		VerifyDummyPassword(password)
 	}
 	if !valid {
-		s.passwordLimiter.recordFailure(ipKey, nowUnix)
-		s.passwordLimiter.recordFailure(idKey, nowUnix)
+		s.passwordLimiter.recordFailure(ctx, ipKey, nowUnix)
+		s.passwordLimiter.recordFailure(ctx, idKey, nowUnix)
 		s.signInFailed(ctx, user.ID, FactorPassword)
 		return nil, ErrUnauthenticated
 	}
@@ -345,7 +345,7 @@ func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, cl
 	if user.Email != "" && s.conf().RequireEmailVerification && !user.EmailVerified() {
 		return nil, fmt.Errorf("%w: email address must be verified before signing in", ErrForbidden)
 	}
-	s.passwordLimiter.reset(idKey)
+	s.passwordLimiter.reset(ctx, idKey)
 	return s.completePrimaryFactor(ctx, user, FactorPassword, prevSessionToken)
 }
 
@@ -358,7 +358,7 @@ func (s *Service) LoginTOTP(ctx context.Context, rawCode, clientIP, prevSessionT
 	}
 	nowUnix := s.now().Unix()
 	ipKey := "totp-ip:" + clientIP
-	if !s.totpLimiter.isAllowed(ipKey, nowUnix) {
+	if !s.totpLimiter.isAllowed(ctx, ipKey, nowUnix) {
 		return nil, ErrRateLimited
 	}
 
@@ -397,13 +397,13 @@ func (s *Service) LoginTOTP(ctx context.Context, rawCode, clientIP, prevSessionT
 		}
 	}
 	if matchCount != 1 {
-		s.totpLimiter.recordFailure(ipKey, nowUnix)
+		s.totpLimiter.recordFailure(ctx, ipKey, nowUnix)
 		return nil, ErrInvalidCode
 	}
 	if err := s.store.UpdateTOTPStep(ctx, matchedUser.ID, matchedStep); err != nil {
 		return nil, err
 	}
-	s.totpLimiter.reset(ipKey)
+	s.totpLimiter.reset(ctx, ipKey)
 	return s.completePrimaryFactor(ctx, matchedUser, FactorTOTP, prevSessionToken)
 }
 
@@ -415,7 +415,7 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 	}
 	nowUnix := s.now().Unix()
 	key := fmt.Sprintf("totp-mfa:%d:%s", flow.UserID, clientIP)
-	if !s.totpLimiter.isAllowed(key, nowUnix) {
+	if !s.totpLimiter.isAllowed(ctx, key, nowUnix) {
 		return nil, ErrRateLimited
 	}
 	rec, err := s.store.TOTPByUser(ctx, flow.UserID)
@@ -430,13 +430,13 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 		return nil, err
 	}
 	if step, ok := VerifyTOTPCode(secret, rawCode, nowUnix, rec.LastStep); ok {
-		if err := s.consumeMFANonce(flow); err != nil {
+		if err := s.consumeMFANonce(ctx, flow); err != nil {
 			return nil, err
 		}
 		if err := s.store.UpdateTOTPStep(ctx, flow.UserID, step); err != nil {
 			return nil, err
 		}
-		s.totpLimiter.reset(key)
+		s.totpLimiter.reset(ctx, key)
 		user, err := s.store.UserByID(ctx, flow.UserID)
 		if err != nil {
 			return nil, err
@@ -449,10 +449,10 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 		return nil, err
 	}
 	if consumed {
-		if err := s.consumeMFANonce(flow); err != nil {
+		if err := s.consumeMFANonce(ctx, flow); err != nil {
 			return nil, err
 		}
-		s.totpLimiter.reset(key)
+		s.totpLimiter.reset(ctx, key)
 		s.credentialChanged(ctx, flow.UserID, CredentialRecoveryCode, CredentialUsed, 0)
 		user, err := s.store.UserByID(ctx, flow.UserID)
 		if err != nil {
@@ -460,7 +460,7 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 		}
 		return s.signIn(ctx, user, prevSessionToken, flow.Primary, FactorTOTP)
 	}
-	s.totpLimiter.recordFailure(key, nowUnix)
+	s.totpLimiter.recordFailure(ctx, key, nowUnix)
 	s.signInFailed(ctx, flow.UserID, FactorTOTP)
 	return nil, ErrInvalidCode
 }
@@ -479,7 +479,7 @@ func (s *Service) StartMFAEmail(ctx context.Context, mfaCookie, clientIP, locale
 		return "", "", fmt.Errorf("%w: no email address on account", ErrForbidden)
 	}
 	now := s.now()
-	if !s.codes.allowRequest(user.Email, clientIP, now) {
+	if !s.codes.allowRequest(ctx, user.Email, clientIP, now) {
 		return "", "", ErrRateLimited
 	}
 	ef := mfaEmailFlow{
@@ -488,7 +488,7 @@ func (s *Service) StartMFAEmail(ctx context.Context, mfaCookie, clientIP, locale
 		MFANonce: flow.Nonce,
 	}
 	code := sixDigits()
-	s.codes.add(ef.FlowID, code, now, s.conf().EmailCodeTTL)
+	s.codes.add(ctx, ef.FlowID, code, now, s.conf().EmailCodeTTL)
 	if err := s.mailer.SendCode(ctx, EmailCode{To: user.Email, Code: code, TTL: s.conf().EmailCodeTTL, Purpose: PurposeSecondFactor, Locale: locale, UserID: user.ID}); err != nil {
 		return "", "", err
 	}
@@ -511,14 +511,14 @@ func (s *Service) FinishMFAEmail(ctx context.Context, mfaCookie, mfaEmailCookie,
 		return nil, ErrUnauthenticated
 	}
 	code := strings.Join(strings.Fields(rawCode), "")
-	switch s.codes.check(ef.FlowID, code, now) {
+	switch s.codes.check(ctx, ef.FlowID, code, now) {
 	case codeWrong:
 		s.signInFailed(ctx, flow.UserID, FactorEmailOTP)
 		return nil, ErrInvalidCode
 	case codeExpired:
 		return nil, ErrCodeExpired
 	}
-	if err := s.consumeMFANonce(flow); err != nil {
+	if err := s.consumeMFANonce(ctx, flow); err != nil {
 		return nil, err
 	}
 	user, err := s.store.MarkEmailVerified(ctx, flow.UserID, now)
@@ -572,7 +572,7 @@ func (s *Service) FinishMFAPasskey(ctx context.Context, mfaCookie, ceremonyCooki
 	if err := s.signer.verify("mfa-passkey", ceremonyCookie, now, &c); err != nil {
 		return nil, fmt.Errorf("%w: passkey 2FA ceremony expired", ErrWebAuthn)
 	}
-	if c.UserID != flow.UserID || !s.nonces.use("mfa-pk:"+c.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
+	if c.UserID != flow.UserID || !s.nonces.use(ctx, "mfa-pk:"+c.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
 		return nil, fmt.Errorf("%w: passkey 2FA ceremony expired", ErrWebAuthn)
 	}
 	user, err := s.store.UserByID(ctx, flow.UserID)
@@ -590,7 +590,7 @@ func (s *Service) FinishMFAPasskey(ctx context.Context, mfaCookie, ceremonyCooki
 	if cred.Authenticator.CloneWarning {
 		return nil, fmt.Errorf("%w: passkey signature counter anomaly", ErrWebAuthn)
 	}
-	if err := s.consumeMFANonce(flow); err != nil {
+	if err := s.consumeMFANonce(ctx, flow); err != nil {
 		return nil, err
 	}
 	if raw, err := json.Marshal(cred); err == nil {
@@ -660,12 +660,12 @@ func (s *Service) StartEmailChange(ctx context.Context, user *User, rawNewEmail,
 		return "", "", err
 	}
 	now := s.now()
-	if !s.codes.allowRequest(email, clientIP, now) {
+	if !s.codes.allowRequest(ctx, email, clientIP, now) {
 		return "", "", ErrRateLimited
 	}
 	flow := emailChangeFlow{FlowID: RandomToken(16), UserID: user.ID, Email: email}
 	code := sixDigits()
-	s.codes.add(flow.FlowID, code, now, s.conf().EmailCodeTTL)
+	s.codes.add(ctx, flow.FlowID, code, now, s.conf().EmailCodeTTL)
 	if err := s.mailer.SendCode(ctx, EmailCode{To: email, Code: code, TTL: s.conf().EmailCodeTTL, Purpose: PurposeChangeEmail, Locale: locale, UserID: user.ID}); err != nil {
 		return "", "", err
 	}
@@ -683,7 +683,7 @@ func (s *Service) FinishEmailChange(ctx context.Context, sess *Session, user *Us
 		return "", nil, nil, ErrCodeExpired
 	}
 	code := strings.Join(strings.Fields(rawCode), "")
-	switch s.codes.check(flow.FlowID, code, now) {
+	switch s.codes.check(ctx, flow.FlowID, code, now) {
 	case codeWrong:
 		return "", nil, nil, ErrInvalidCode
 	case codeExpired:
@@ -786,7 +786,7 @@ func (s *Service) StepUpTOTP(ctx context.Context, sess *Session, user *User, raw
 	now := s.now()
 	nowUnix := now.Unix()
 	key := fmt.Sprintf("totp-stepup:%d", user.ID)
-	if !s.totpLimiter.isAllowed(key, nowUnix) {
+	if !s.totpLimiter.isAllowed(ctx, key, nowUnix) {
 		return nil, ErrRateLimited
 	}
 	rec, err := s.store.TOTPByUser(ctx, user.ID)
@@ -802,18 +802,18 @@ func (s *Service) StepUpTOTP(ctx context.Context, sess *Session, user *User, raw
 	}
 	step, ok := VerifyTOTPCode(secret, rawCode, nowUnix, rec.LastStep)
 	if !ok {
-		s.totpLimiter.recordFailure(key, nowUnix)
+		s.totpLimiter.recordFailure(ctx, key, nowUnix)
 		return nil, ErrInvalidCode
 	}
 	if err := s.store.UpdateTOTPStep(ctx, user.ID, step); err != nil {
 		return nil, err
 	}
-	s.totpLimiter.reset(key)
+	s.totpLimiter.reset(ctx, key)
 	cookieTok, rotated, err := s.rotateSession(ctx, sess, now)
 	if err != nil {
 		return nil, err
 	}
-	stepUpTok := s.stepUp.issue(rotated.ID, user.ID, now)
+	stepUpTok := s.stepUp.issue(ctx, rotated.ID, user.ID, now)
 	res := &StepUpResult{
 		StepUpToken: stepUpTok,
 		CookieToken: cookieTok,
@@ -841,12 +841,12 @@ func (s *Service) StartStepUpEmail(ctx context.Context, sess *Session, user *Use
 		return "", "", fmt.Errorf("%w: no verified email address on account", ErrForbidden)
 	}
 	now := s.now()
-	if !s.codes.allowRequest(user.Email, clientIP, now) {
+	if !s.codes.allowRequest(ctx, user.Email, clientIP, now) {
 		return "", "", ErrRateLimited
 	}
 	flow := stepUpEmailFlow{FlowID: RandomToken(16), UserID: user.ID, SessionID: sess.ID}
 	code := sixDigits()
-	s.codes.add(flow.FlowID, code, now, s.conf().EmailCodeTTL)
+	s.codes.add(ctx, flow.FlowID, code, now, s.conf().EmailCodeTTL)
 	if err := s.mailer.SendCode(ctx, EmailCode{To: user.Email, Code: code, TTL: s.conf().EmailCodeTTL, Purpose: PurposeStepUp, Locale: locale, UserID: user.ID}); err != nil {
 		return "", "", err
 	}
@@ -868,7 +868,7 @@ func (s *Service) FinishStepUpEmail(ctx context.Context, sess *Session, user *Us
 		return nil, ErrUnauthenticated
 	}
 	code := strings.Join(strings.Fields(rawCode), "")
-	switch s.codes.check(flow.FlowID, code, now) {
+	switch s.codes.check(ctx, flow.FlowID, code, now) {
 	case codeWrong:
 		return nil, ErrInvalidCode
 	case codeExpired:
@@ -879,7 +879,7 @@ func (s *Service) FinishStepUpEmail(ctx context.Context, sess *Session, user *Us
 		return nil, err
 	}
 	res := &StepUpResult{
-		StepUpToken: s.stepUp.issue(rotated.ID, user.ID, now),
+		StepUpToken: s.stepUp.issue(ctx, rotated.ID, user.ID, now),
 		CookieToken: cookieTok,
 		Session:     rotated,
 	}

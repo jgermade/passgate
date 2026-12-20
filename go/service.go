@@ -75,6 +75,7 @@ type Service struct {
 	hook            func(context.Context, Event)
 	log             *slog.Logger
 	signer          signer
+	eph             EphemeralStore
 	nonces          *nonceSet
 	codes           *codeStore
 	dbsc            *dbscStore
@@ -101,17 +102,24 @@ func New(cfg Config, store Store, mailer Mailer, opts ...Option) (*Service, erro
 		allowEmail:      func(string) bool { return true },
 		log:             slog.Default(),
 		signer:          signer{key: append([]byte(nil), cfg.Secret...)},
+		eph:             NewMemoryEphemeral(),
 		nonces:          newNonceSet(),
 		codes:           newCodeStore(cfg.RateLimits),
 		dbsc:            newDBSCStore(cfg.DBSCChallengeTTL),
 		stepUp:          newStepUpStore(cfg.StepUpTTL),
-		passwordLimiter: newAttemptLimiter(cfg.RateLimits.PasswordFailures.Max, int64(cfg.RateLimits.PasswordFailures.Window/time.Second)),
-		totpLimiter:     newAttemptLimiter(cfg.RateLimits.TOTPFailures.Max, int64(cfg.RateLimits.TOTPFailures.Window/time.Second)),
+		passwordLimiter: newAttemptLimiter("fail:pw:", cfg.RateLimits.PasswordFailures.Max, int64(cfg.RateLimits.PasswordFailures.Window/time.Second)),
+		totpLimiter:     newAttemptLimiter("fail:totp:", cfg.RateLimits.TOTPFailures.Max, int64(cfg.RateLimits.TOTPFailures.Window/time.Second)),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
+	}
+	for _, use := range []*ephemeralUse{
+		&s.nonces.ephemeralUse, &s.codes.ephemeralUse, &s.dbsc.ephemeralUse,
+		&s.stepUp.ephemeralUse, &s.passwordLimiter.ephemeralUse, &s.totpLimiter.ephemeralUse,
+	} {
+		use.store, use.log = s.eph, s.log
 	}
 	wa, err := newWebAuthn(&cfg)
 	if err != nil {
@@ -230,7 +238,7 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, 
 		u, err := s.store.UserByUsername(ctx, uname)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
-				if !s.codes.allowRequest(uname, clientIP, now) {
+				if !s.codes.allowRequest(ctx, uname, clientIP, now) {
 					return "", "", ErrRateLimited
 				}
 				flow := emailFlow{ID: RandomToken(16), Email: ""}
@@ -239,7 +247,7 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, 
 			return "", "", err
 		}
 		if u.Email == "" {
-			if !s.codes.allowRequest(uname, clientIP, now) {
+			if !s.codes.allowRequest(ctx, uname, clientIP, now) {
 				return "", "", ErrRateLimited
 			}
 			flow := emailFlow{ID: RandomToken(16), Email: ""}
@@ -251,7 +259,7 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, 
 		return "", "", fmt.Errorf("%w: enter a valid email address", ErrInvalidInput)
 	}
 
-	if !s.codes.allowRequest(targetEmail, clientIP, now) {
+	if !s.codes.allowRequest(ctx, targetEmail, clientIP, now) {
 		return "", "", ErrRateLimited
 	}
 	flow := emailFlow{ID: RandomToken(16), Email: targetEmail}
@@ -259,7 +267,7 @@ func (s *Service) StartEmailLogin(ctx context.Context, rawIdentifier, clientIP, 
 		(existingUser != nil && !existingUser.Disabled || existingUser == nil && !s.conf().DisableAutoCreateUsers)
 	if maySignIn {
 		code := sixDigits()
-		s.codes.add(flow.ID, code, now, s.conf().EmailCodeTTL)
+		s.codes.add(ctx, flow.ID, code, now, s.conf().EmailCodeTTL)
 		if err := s.mailer.SendCode(ctx, EmailCode{To: targetEmail, Code: code, TTL: s.conf().EmailCodeTTL, Purpose: PurposeSignIn, Locale: locale, UserID: userIDOf(existingUser)}); err != nil {
 			return "", "", err
 		}
@@ -280,7 +288,7 @@ func (s *Service) FinishEmailLoginOutcome(ctx context.Context, flowCookie, rawCo
 		return nil, ErrCodeExpired
 	}
 	code := strings.Join(strings.Fields(rawCode), "")
-	switch s.codes.check(flow.ID, code, now) {
+	switch s.codes.check(ctx, flow.ID, code, now) {
 	case codeWrong:
 		return nil, ErrInvalidCode
 	case codeExpired:
@@ -390,7 +398,7 @@ func (s *Service) openSession(ctx context.Context, user *User, prevSessionToken 
 	}
 	started := &StartedSession{CookieToken: token, Session: sess, User: user}
 	if !bearer {
-		ch := s.dbsc.issue("reg", sess.ID, now)
+		ch := s.dbsc.issue(ctx, "reg", sess.ID, now)
 		started.DBSCRegistrationHeader = FormatDBSCRegistrationHeader(s.conf().DBSCRegisterPath, ch)
 	}
 	return started, nil
@@ -540,11 +548,11 @@ func (s *Service) dropSession(ctx context.Context, sess *Session) error {
 		return nil
 	}
 	err := s.store.DeleteSession(ctx, sess.ID)
-	s.dbsc.revoke("reg", sess.ID)
+	s.dbsc.revoke(ctx, "reg", sess.ID)
 	if sess.DBSCID != "" {
-		s.dbsc.revoke("ref", sess.DBSCID)
+		s.dbsc.revoke(ctx, "ref", sess.DBSCID)
 	}
-	s.stepUp.revokeSession(sess.ID)
+	s.stepUp.revokeSession(ctx, sess.ID)
 	return err
 }
 
@@ -556,7 +564,7 @@ func (s *Service) DBSCRegister(ctx context.Context, sessionCookie, proofHeader s
 		return "", nil, TerminateDBSCInstructions(), err
 	}
 	now := s.now()
-	alg, pubJWK, err := s.verifyDBSCProof(proofHeader, "reg", sess.ID, nil, "", now)
+	alg, pubJWK, err := s.verifyDBSCProof(ctx, proofHeader, "reg", sess.ID, nil, "", now)
 	if err != nil {
 		_ = s.endSession(ctx, sess, SessionDeviceProofFailed)
 		return "", nil, TerminateDBSCInstructions(), fmt.Errorf("%w: %v", ErrDBSCFailed, err)
@@ -591,26 +599,26 @@ func (s *Service) DBSCRefresh(ctx context.Context, rawDBSCID, proofHeader string
 		if sess != nil {
 			_ = s.endSession(ctx, sess, SessionRevoked)
 		} else {
-			s.dbsc.revoke("ref", dbscID)
+			s.dbsc.revoke(ctx, "ref", dbscID)
 		}
 		return DBSCRefreshOutcome{Kind: DBSCRefreshTerminated, Instructions: TerminateDBSCInstructions()}
 	}
 
 	if strings.TrimSpace(proofHeader) == "" {
-		ch := s.dbsc.issue("ref", sess.DBSCID, now)
+		ch := s.dbsc.issue(ctx, "ref", sess.DBSCID, now)
 		return DBSCRefreshOutcome{
 			Kind:            DBSCRefreshChallenge,
 			ChallengeHeader: FormatDBSCChallengeHeader(ch, sess.DBSCID),
 		}
 	}
 
-	if _, _, err := s.verifyDBSCProof(proofHeader, "ref", sess.DBSCID, sess.DBSCPublicKey, sess.DBSCAlg, now); err != nil {
+	if _, _, err := s.verifyDBSCProof(ctx, proofHeader, "ref", sess.DBSCID, sess.DBSCPublicKey, sess.DBSCAlg, now); err != nil {
 		if errors.Is(err, errDBSCChallenge) {
-			if s.dbsc.recordStaleChallenge(sess.DBSCID) > DBSCMaxChallengeRetries {
+			if s.dbsc.recordStaleChallenge(ctx, sess.DBSCID, now) > DBSCMaxChallengeRetries {
 				_ = s.endSession(ctx, sess, SessionDeviceProofFailed)
 				return DBSCRefreshOutcome{Kind: DBSCRefreshTerminated, Instructions: TerminateDBSCInstructions()}
 			}
-			ch := s.dbsc.issue("ref", sess.DBSCID, now)
+			ch := s.dbsc.issue(ctx, "ref", sess.DBSCID, now)
 			return DBSCRefreshOutcome{
 				Kind:            DBSCRefreshChallenge,
 				ChallengeHeader: FormatDBSCChallengeHeader(ch, sess.DBSCID),
@@ -657,7 +665,7 @@ func (s *Service) FinishPasskeyLoginOutcome(ctx context.Context, ceremonyCookie 
 	now := s.now()
 	var pc passkeyCeremony
 	if err := s.signer.verify("passkey-login", ceremonyCookie, now, &pc); err != nil ||
-		!s.nonces.use("passkey-login:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
+		!s.nonces.use(ctx, "passkey-login:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
 		return nil, fmt.Errorf("%w: passkey login ceremony expired", ErrWebAuthn)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.conf().Origin(), bytes.NewReader(assertionJSON))
@@ -744,7 +752,7 @@ func (s *Service) FinishPasskeyRegister(ctx context.Context, sess *Session, user
 	var pc passkeyCeremony
 	if err := s.signer.verify("passkey-register", ceremonyCookie, now, &pc); err != nil ||
 		pc.UserID != user.ID ||
-		!s.nonces.use("passkey-register:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
+		!s.nonces.use(ctx, "passkey-register:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
 		return nil, "", nil, fmt.Errorf("%w: passkey registration ceremony expired", ErrWebAuthn)
 	}
 	pu, err := s.loadPasskeyUser(ctx, user)
@@ -807,7 +815,7 @@ func (s *Service) FinishStepUp(ctx context.Context, sess *Session, user *User, c
 	var pc passkeyCeremony
 	if err := s.signer.verify("passkey-step-up", ceremonyCookie, now, &pc); err != nil ||
 		pc.UserID != user.ID ||
-		!s.nonces.use("passkey-step-up:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
+		!s.nonces.use(ctx, "passkey-step-up:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
 		return nil, fmt.Errorf("%w: step-up ceremony expired", ErrWebAuthn)
 	}
 	pu, err := s.loadPasskeyUser(ctx, user)
@@ -835,7 +843,7 @@ func (s *Service) FinishStepUp(ctx context.Context, sess *Session, user *User, c
 	if err != nil {
 		return nil, err
 	}
-	grant := s.stepUp.issue(rotated.ID, user.ID, now)
+	grant := s.stepUp.issue(ctx, rotated.ID, user.ID, now)
 	res := &StepUpResult{
 		StepUpToken: grant,
 		CookieToken: newToken,
@@ -855,7 +863,7 @@ func (s *Service) VerifyStepUp(ctx context.Context, sess *Session, user *User, t
 	if len(methods) == 0 {
 		return nil
 	}
-	if !s.stepUp.consume(strings.TrimSpace(token), sess.ID, user.ID, s.now()) {
+	if !s.stepUp.consume(ctx, strings.TrimSpace(token), sess.ID, user.ID, s.now()) {
 		return ErrStepUpRequired
 	}
 	return nil
@@ -880,8 +888,8 @@ func (s *Service) rotateSession(ctx context.Context, sess *Session, now time.Tim
 	if err != nil {
 		return "", nil, err
 	}
-	s.stepUp.revokeSession(sess.ID)
-	s.dbsc.revoke("reg", sess.ID)
+	s.stepUp.revokeSession(ctx, sess.ID)
+	s.dbsc.revoke(ctx, "reg", sess.ID)
 	return newToken, rotated, nil
 }
 

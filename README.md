@@ -181,6 +181,21 @@ which kept users itself, has its password hashes and passkey user handles moved 
 `{prefix}passwords` and `{prefix}webauthn_handles`; its `{prefix}users` table is left to the
 application, or dropped if it is empty.
 
+### Short-lived state, and several instances
+
+Pending email codes, attempt counts, step-up grants, DBSC challenges, passkey ceremonies and
+single-use nonces live in an `EphemeralStore`. The default, `MemoryEphemeral`, keeps them in the
+process: they are lost on a restart and not seen by another instance. Behind a load balancer,
+give every instance the same one:
+
+```rust
+// SqliteStore implements it in the same database (tables {prefix}ephemeral, {prefix}ephemeral_hits).
+let auth = PassGate::new(cfg, store, mailer)?.with_ephemeral(Arc::new(sqlite.clone()));
+```
+
+The trait has six operations (`put`, `put_new`, `take`, `hits`, `hit`, `clear`), so Redis or a
+SQL table of your own can implement it: `take` and `put_new` must be atomic (`GETDEL`, `SET NX`).
+
 ---
 
 ## Go Module
@@ -302,6 +317,10 @@ store, err := sqlite.New(ctx, db, "auth_")
 Migrations are recorded in `{prefix}migrations`, and a database from before (versioned with
 `PRAGMA user_version`) is taken up where it was, its users' passwords and passkey handles moved
 over as in Rust.
+
+Short-lived state is in an `EphemeralStore` (`MemoryEphemeral` by default); give every instance
+the same one with `passgate.WithEphemeralStore(store)`, where `sqlite.Store` implements it. If it
+fails, passgate fails closed: the limit refuses and the code or nonce does not count.
 
 ---
 
