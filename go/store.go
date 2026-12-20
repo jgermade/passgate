@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -88,6 +89,45 @@ type PasskeyRecord struct {
 	CredentialJSON []byte    `json:"-"`
 	CreatedAt      time.Time `json:"created_at"`
 	LastUsedAt     time.Time `json:"last_used_at"`
+}
+
+// APIKeyRecord is one of a user's API keys as passgate keeps it: never the key
+// itself, only its SHA-256.
+type APIKeyRecord struct {
+	ID     int64  `json:"id"`
+	UserID int64  `json:"user_id"`
+	Name   string `json:"name"`
+	// Hint is the key's first characters (its prefix and a few more), to tell
+	// keys apart in a list.
+	Hint string `json:"hint"`
+	// Scopes is what it may do, as the application names it ("library:read");
+	// empty: whatever its user may. Allows checks one.
+	Scopes    []string  `json:"scopes"`
+	CreatedAt time.Time `json:"created_at"`
+	// LastUsedAt is when it was last used (zero: never), noted at most once a minute.
+	LastUsedAt time.Time `json:"last_used_at,omitzero"`
+	// ExpiresAt is when it stops working (zero: never).
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+}
+
+// Allows says whether the key may do scope: it lists it, or lists none.
+func (k *APIKeyRecord) Allows(scope string) bool {
+	if len(k.Scopes) == 0 {
+		return true
+	}
+	return slices.Contains(k.Scopes, scope)
+}
+
+// NewAPIKey is a new API key for CredentialStore.AddAPIKey: what its record will
+// hold, and the key's SHA-256 (never the key).
+type NewAPIKey struct {
+	UserID    int64
+	Name      string
+	Hint      string
+	KeyHash   [32]byte
+	Scopes    []string
+	CreatedAt time.Time
+	ExpiresAt time.Time // zero: never
 }
 
 // Session is a server-side browser session with short-lived cookie expiry,
@@ -176,8 +216,20 @@ type CredentialStore interface {
 	PasskeysByUser(ctx context.Context, userID int64) ([]*PasskeyRecord, error)
 	UpdatePasskey(ctx context.Context, credentialID, credentialJSON []byte, now time.Time) error
 	DeletePasskey(ctx context.Context, userID, passkeyID int64) error
+
+	// AddAPIKey stores a new API key: only its SHA-256 (KeyHash, unique).
+	AddAPIKey(ctx context.Context, key NewAPIKey) (*APIKeyRecord, error)
+	// APIKeyByHash finds the key whose SHA-256 it is (expired ones too); ErrNotFound if none.
+	APIKeyByHash(ctx context.Context, keyHash [32]byte) (*APIKeyRecord, error)
+	// APIKeysByUser lists the user's API keys, oldest first.
+	APIKeysByUser(ctx context.Context, userID int64) ([]*APIKeyRecord, error)
+	// TouchAPIKey notes a key's use.
+	TouchAPIKey(ctx context.Context, id int64, now time.Time) error
+	// DeleteAPIKey deletes one of the user's keys; another's, or one gone, is ErrNotFound.
+	DeleteAPIKey(ctx context.Context, userID, id int64) error
+
 	// DeleteUserCredentials removes every credential of the user: password, TOTP,
-	// recovery codes, WebAuthn handle and passkeys (the user is gone).
+	// recovery codes, WebAuthn handle, passkeys and API keys (the user is gone).
 	DeleteUserCredentials(ctx context.Context, userID int64) error
 }
 
@@ -265,7 +317,14 @@ type MemoryStore struct {
 	handles        map[int64][]byte
 	totps          map[int64]*TOTPRecord
 	passkeys       map[int64]*PasskeyRecord
+	nextAPIKeyID   int64
+	apiKeys        map[int64]*memAPIKey
 	sessions       map[string]*memSessionEntry
+}
+
+type memAPIKey struct {
+	hash [32]byte
+	rec  APIKeyRecord
 }
 
 type memSessionEntry struct {
@@ -284,6 +343,7 @@ func NewMemoryStore() *MemoryStore {
 		handles:        map[int64][]byte{},
 		totps:          map[int64]*TOTPRecord{},
 		passkeys:       map[int64]*PasskeyRecord{},
+		apiKeys:        map[int64]*memAPIKey{},
 		sessions:       map[string]*memSessionEntry{},
 	}
 }
@@ -903,5 +963,89 @@ func (m *MemoryStore) DeleteUserCredentials(_ context.Context, userID int64) err
 	}
 	delete(m.passwordHashes, userID)
 	delete(m.handles, userID)
+	for id, k := range m.apiKeys {
+		if k.rec.UserID == userID {
+			delete(m.apiKeys, id)
+		}
+	}
+	return nil
+}
+
+func cloneAPIKey(k *APIKeyRecord) *APIKeyRecord {
+	c := *k
+	c.Scopes = append([]string{}, k.Scopes...)
+	return &c
+}
+
+func (m *MemoryStore) AddAPIKey(_ context.Context, key NewAPIKey) (*APIKeyRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.apiKeys {
+		if k.hash == key.KeyHash {
+			return nil, ErrConflict
+		}
+	}
+	m.nextAPIKeyID++
+	rec := APIKeyRecord{
+		ID:        m.nextAPIKeyID,
+		UserID:    key.UserID,
+		Name:      key.Name,
+		Hint:      key.Hint,
+		Scopes:    append([]string{}, key.Scopes...),
+		CreatedAt: key.CreatedAt.Truncate(time.Second),
+		ExpiresAt: key.ExpiresAt.Truncate(time.Second),
+	}
+	m.apiKeys[rec.ID] = &memAPIKey{hash: key.KeyHash, rec: rec}
+	return cloneAPIKey(&rec), nil
+}
+
+func (m *MemoryStore) APIKeyByHash(_ context.Context, keyHash [32]byte) (*APIKeyRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.apiKeys {
+		if k.hash == keyHash {
+			return cloneAPIKey(&k.rec), nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) APIKeysByUser(_ context.Context, userID int64) ([]*APIKeyRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*APIKeyRecord
+	for _, k := range m.apiKeys {
+		if k.rec.UserID == userID {
+			out = append(out, cloneAPIKey(&k.rec))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) TouchAPIKey(_ context.Context, id int64, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.apiKeys[id]
+	if !ok {
+		return ErrNotFound
+	}
+	k.rec.LastUsedAt = now.Truncate(time.Second)
+	return nil
+}
+
+func (m *MemoryStore) DeleteAPIKey(_ context.Context, userID, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.apiKeys[id]
+	if !ok || k.rec.UserID != userID {
+		return ErrNotFound
+	}
+	delete(m.apiKeys, id)
 	return nil
 }

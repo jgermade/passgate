@@ -165,6 +165,19 @@ var migrations = []string{
 		handle  BLOB NOT NULL UNIQUE
 	);
 	INSERT INTO PFX_webauthn_handles (user_id, handle) SELECT id, webauthn_id FROM PFX_users;`,
+	// API keys: their SHA-256, never the key; scopes as a JSON array.
+	`CREATE TABLE PFX_api_keys (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id      INTEGER NOT NULL,
+		name         TEXT NOT NULL,
+		hint         TEXT NOT NULL,
+		key_hash     BLOB NOT NULL UNIQUE,
+		scopes       TEXT NOT NULL DEFAULT '[]',
+		created_at   INTEGER NOT NULL,
+		last_used_at INTEGER NOT NULL DEFAULT 0,
+		expires_at   INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX PFX_api_keys_user ON PFX_api_keys (user_id);`,
 }
 
 // usersMovedOut is the migration that moved users out: once it has run, an empty
@@ -671,7 +684,7 @@ func (s *Store) DeleteUserCredentials(ctx context.Context, userID int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM PFX_user_totp WHERE user_id = ?`, userID); err != nil {
 		return err
 	}
-	for _, table := range []string{"PFX_passkeys", "PFX_passwords", "PFX_webauthn_handles"} {
+	for _, table := range []string{"PFX_passkeys", "PFX_passwords", "PFX_webauthn_handles", "PFX_api_keys"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}
@@ -1006,3 +1019,97 @@ var (
 	_ passgate.CredentialStore = (*Store)(nil)
 	_ passgate.SessionStore    = (*Store)(nil)
 )
+
+func toUnix(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
+}
+
+func (s *Store) AddAPIKey(ctx context.Context, key passgate.NewAPIKey) (*passgate.APIKeyRecord, error) {
+	scopes := key.Scopes
+	if scopes == nil {
+		scopes = []string{}
+	}
+	raw, err := json.Marshal(scopes)
+	if err != nil {
+		return nil, err
+	}
+	rec := &passgate.APIKeyRecord{
+		UserID:    key.UserID,
+		Name:      key.Name,
+		Hint:      key.Hint,
+		Scopes:    append([]string{}, scopes...),
+		CreatedAt: key.CreatedAt.Truncate(time.Second),
+		ExpiresAt: fromUnix(toUnix(key.ExpiresAt)),
+	}
+	err = s.queryRow(ctx, `
+		INSERT INTO PFX_api_keys (user_id, name, hint, key_hash, scopes, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		key.UserID, key.Name, key.Hint, key.KeyHash[:], string(raw), rec.CreatedAt.Unix(), toUnix(key.ExpiresAt)).Scan(&rec.ID)
+	if isUniqueViolation(err) {
+		return nil, passgate.ErrConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+const apiKeyColumns = `SELECT id, user_id, name, hint, scopes, created_at, last_used_at, expires_at FROM PFX_api_keys`
+
+func scanAPIKey(row scanner) (*passgate.APIKeyRecord, error) {
+	var k passgate.APIKeyRecord
+	var scopes string
+	var created, used, expires int64
+	if err := row.Scan(&k.ID, &k.UserID, &k.Name, &k.Hint, &scopes, &created, &used, &expires); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(scopes), &k.Scopes); err != nil || k.Scopes == nil {
+		k.Scopes = []string{}
+	}
+	k.CreatedAt, k.LastUsedAt, k.ExpiresAt = fromUnix(created), fromUnix(used), fromUnix(expires)
+	return &k, nil
+}
+
+func (s *Store) APIKeyByHash(ctx context.Context, keyHash [32]byte) (*passgate.APIKeyRecord, error) {
+	k, err := scanAPIKey(s.queryRow(ctx, apiKeyColumns+` WHERE key_hash = ?`, keyHash[:]))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, passgate.ErrNotFound
+	}
+	return k, err
+}
+
+func (s *Store) APIKeysByUser(ctx context.Context, userID int64) ([]*passgate.APIKeyRecord, error) {
+	rows, err := s.query(ctx, apiKeyColumns+` WHERE user_id = ? ORDER BY created_at, id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*passgate.APIKeyRecord
+	for rows.Next() {
+		k, err := scanAPIKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) TouchAPIKey(ctx context.Context, id int64, now time.Time) error {
+	_, err := s.exec(ctx, `UPDATE PFX_api_keys SET last_used_at = ? WHERE id = ?`, now.Truncate(time.Second).Unix(), id)
+	return err
+}
+
+func (s *Store) DeleteAPIKey(ctx context.Context, userID, id int64) error {
+	res, err := s.exec(ctx, `DELETE FROM PFX_api_keys WHERE id = ? AND user_id = ?`, id, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return passgate.ErrNotFound
+	}
+	return nil
+}

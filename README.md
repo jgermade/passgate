@@ -349,12 +349,27 @@ gives the application every event as it happens, once the change is stored:
 | `signed_in` | A sign-in finished: the session, the factors used (primary, then second), bearer or not |
 | `sign_in_failed` | A wrong password or code for a known account (unknown ones tell of no one) |
 | `session_ended` | A session ended early: `signed_out`, `revoked` (from the list, "everywhere", or `revoke_all_sessions` when the application disables someone), `device_proof_failed` (DBSC) |
-| `credential_changed` | A password, TOTP, passkey or email address `added`, `changed` or `removed`; a recovery code `used` |
+| `credential_changed` | A password, TOTP, passkey, API key or email address `added`, `changed` or `removed`; a recovery code `used` |
 | `stepped_up` | A step-up with a factor, in the rotated session |
 
 An audit log, a "new sign-in" email or an alert on repeated failures is yours to build on it.
 The hook runs inline and cannot fail the call: keep it quick and hand slow work to a task or a
 goroutine. As JSON each event has its kind under `"event"` (`AuthEvent` in Rust, `Event` in Go).
+
+**API keys.** With `AuthConfig::api_keys` / `Config.APIKeys`, a user makes long-lived keys for
+their scripts and other apps: `create_api_key(user, name, scopes, ttl)` / `CreateAPIKey` returns
+the key once (passgate keeps only its SHA-256) with its record: name, a hint to tell it apart
+(its first characters), scopes, when it was made, last used and expires. Scopes are the
+application's names (`"library:read"`); a key with none reaches whatever its user may.
+`list_api_keys` / `ListAPIKeys` and `revoke_api_key` / `RevokeAPIKey` serve an account page, and
+`GET`, `POST` (behind step-up) and `DELETE /api/account/api-keys[/{id}]` the same over HTTP. On
+the application's own routes, `require_api_key` (axum) / `Service.RequireAPIKey` (Go) takes the
+key from `X-API-Key` or `Authorization: Bearer` and hands the handler the key and its user
+(`ApiKeyAuthenticated` / `CurrentAPIKey`), whose scopes it checks with `allows` / `Allows`;
+`authenticate_api_key` / `AuthenticateAPIKey` does the same for a key carried elsewhere (a query
+parameter some protocol asks for). Keys start with `api_key_prefix` / `APIKeyPrefix` (`pgk_`), so
+secret scanners can spot a leaked one; a disabled user's keys stop working with them. Up to 50
+keys a user, 32 scopes a key.
 
 **Attempt limits.** `AuthConfig::rate_limits` / `Config.RateLimits`:
 
@@ -410,6 +425,9 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Rout
 | `GET /api/account/sessions` | User | The user's live sessions, newest first: `id`, `created_at`, `last_used_at`, `expires_at`, `client_ip`, `user_agent`, `device_bound`, `bearer`, `current` |
 | `DELETE /api/account/sessions/{id}` | User + CSRF | Revoke one of the user's sessions (the current one clears its cookie) |
 | `POST /api/account/sessions/revoke-others` | User + CSRF | Revoke every session of the user but this one; returns `{"revoked": n}` |
+| `GET /api/account/api-keys` | User | The user's API keys, oldest first (never the keys): `id`, `name`, `hint`, `scopes`, `created_at`, `last_used_at`, `expires_at` |
+| `POST /api/account/api-keys` | User + CSRF + step-up | `{ "name", "scopes"?, "expires_in_days"? }` → `201 { "key", "api_key" }`, the key shown this once (with `api_keys` on) |
+| `DELETE /api/account/api-keys/{id}` | User + CSRF | Revoke one of the user's API keys |
 | `POST /api/auth/step-up/options` | User + CSRF | Start user-verified passkey step-up ceremony |
 | `POST /api/auth/step-up` | User + CSRF | Verify passkey, rotate session, return single-use `step_up_token` + new `csrf` |
 | `POST /api/auth/step-up/totp` | User + CSRF | Verify TOTP code for step-up, rotate session, return single-use `step_up_token` + new `csrf` |

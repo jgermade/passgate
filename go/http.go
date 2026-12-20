@@ -239,7 +239,7 @@ func (s *Service) RequireStepUp(next http.Handler) http.Handler {
 // Routes lists them with passgate's default paths, and Handler mounts those on
 // a net/http mux. Two paths are not free: DBSCRegister and DBSCRefresh must be
 // served at Config's DBSCRegisterPath and DBSCRefreshPath (the browser is told
-// those), and DeletePasskey and RevokeSession read the ID from the path value "id"
+// those), and DeletePasskey, RevokeSession and RevokeAPIKey read the ID from the path value "id"
 // where the router sets it (net/http's patterns, chi), otherwise from the
 // path's last segment.
 type Handlers struct {
@@ -253,9 +253,11 @@ type Handlers struct {
 	Logout, Account, PasskeyRegisterOptions, TOTPSetup, TOTPConfirm  http.Handler
 	StepUpOptions, StepUp, StepUpTOTP, StepUpEmailStart, StepUpEmail http.Handler
 	Sessions, RevokeSession, RevokeOtherSessions, EmailChangeVerify  http.Handler
+	APIKeys, RevokeAPIKey                                            http.Handler
 
 	// The signed-in user and a recent step-up.
 	PasskeyRegister, DeletePasskey, SetPassword, DeleteTOTP, EmailChange http.Handler
+	CreateAPIKey                                                         http.Handler
 
 	// Device Bound Session Credentials, called by the browser itself.
 	DBSCRegister, DBSCRefresh http.Handler
@@ -297,12 +299,15 @@ func (s *Service) Handlers() Handlers {
 		RevokeSession:          user(s.handleRevokeSession),
 		RevokeOtherSessions:    user(s.handleRevokeOtherSessions),
 		EmailChangeVerify:      user(s.handleEmailChangeVerify),
+		APIKeys:                user(s.handleAPIKeys),
+		RevokeAPIKey:           user(s.handleRevokeAPIKey),
 
 		PasskeyRegister: sensitive(s.handlePasskeyRegister),
 		DeletePasskey:   sensitive(s.handleDeletePasskey),
 		SetPassword:     sensitive(s.handleSetPassword),
 		DeleteTOTP:      sensitive(s.handleDeleteTOTP),
 		EmailChange:     sensitive(s.handleEmailChange),
+		CreateAPIKey:    sensitive(s.handleCreateAPIKey),
 
 		DBSCRegister: t(http.HandlerFunc(s.handleDBSCRegister)),
 		DBSCRefresh:  t(http.HandlerFunc(s.handleDBSCRefresh)),
@@ -358,6 +363,10 @@ func (s *Service) Routes() []Route {
 		{http.MethodGet, "/api/account/sessions", h.Sessions},
 		{http.MethodDelete, "/api/account/sessions/{id}", h.RevokeSession},
 		{http.MethodPost, "/api/account/sessions/revoke-others", h.RevokeOtherSessions},
+
+		{http.MethodGet, "/api/account/api-keys", h.APIKeys},
+		{http.MethodPost, "/api/account/api-keys", h.CreateAPIKey},
+		{http.MethodDelete, "/api/account/api-keys/{id}", h.RevokeAPIKey},
 
 		{http.MethodPost, "/api/auth/step-up/options", h.StepUpOptions},
 		{http.MethodPost, "/api/auth/step-up", h.StepUp},

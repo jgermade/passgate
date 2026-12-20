@@ -84,6 +84,14 @@ type Config struct {
 	// address is answered as a known one (anti-enumeration) but gets no code.
 	DisableAutoCreateUsers bool
 
+	// APIKeys lets users make API keys for their scripts and other apps (default
+	// false): long-lived, named, revocable, optionally limited to scopes
+	// (Service.CreateAPIKey).
+	APIKeys bool
+	// APIKeyPrefix is what every API key starts with (default "pgk_"), so one is
+	// told at a glance and found by secret scanners: 1 to 16 of a-z, 0-9 and _.
+	APIKeyPrefix string
+
 	// RateLimits are the attempt limits; a zero field takes its default.
 	RateLimits RateLimits
 
@@ -221,6 +229,9 @@ func (c *Config) applyDefaults() {
 	if c.MFAFlowTTL == 0 {
 		c.MFAFlowTTL = 5 * time.Minute
 	}
+	if c.APIKeyPrefix == "" {
+		c.APIKeyPrefix = "pgk_"
+	}
 	if len(c.PrimaryFactors) == 0 {
 		c.PrimaryFactors = []Factor{FactorEmailOTP, FactorPasskey}
 	}
@@ -271,6 +282,9 @@ func (c *Config) Validate() error {
 
 	if len(c.Secret) < 32 {
 		return fmt.Errorf("%w: secret must be at least 32 bytes", ErrInvalidConfig)
+	}
+	if !validAPIKeyPrefix(c.APIKeyPrefix) {
+		return fmt.Errorf("%w: api_key_prefix must be 1 to 16 of a-z, 0-9 and _", ErrInvalidConfig)
 	}
 	if strings.TrimSpace(c.CookieBaseName) == "" {
 		return fmt.Errorf("%w: cookie_base_name cannot be empty", ErrInvalidConfig)

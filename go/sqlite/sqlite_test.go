@@ -119,7 +119,7 @@ func TestSQLiteInTheApplicationsDatabase(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("the application's users table was touched: %d, %v", n, err)
 	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_migrations`).Scan(&n); err != nil || n != 7 {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_migrations`).Scan(&n); err != nil || n != 8 {
 		t.Fatalf("migrations recorded = %d, %v", n, err)
 	}
 	if err := st.Close(); err != nil {
@@ -153,6 +153,7 @@ func TestSQLiteLegacyDatabaseTakenUp(t *testing.T) {
 		`DROP TABLE migrations`,
 		`DROP TABLE passwords`,
 		`DROP TABLE webauthn_handles`,
+		`DROP TABLE api_keys`,
 		`CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, username TEXT UNIQUE,
 			password_hash TEXT, webauthn_id BLOB NOT NULL UNIQUE)`,
 		`INSERT INTO users (id, email, password_hash, webauthn_id) VALUES (7, 'old@example.com', '$argon2id$x', x'0102')`,
@@ -173,7 +174,7 @@ func TestSQLiteLegacyDatabaseTakenUp(t *testing.T) {
 		t.Fatalf("handle after take-up = %d, %v", id, err)
 	}
 	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM migrations`).Scan(&n); err != nil || n != 7 {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM migrations`).Scan(&n); err != nil || n != 8 {
 		t.Fatalf("migrations recorded = %d, %v", n, err)
 	}
 	// The users are the application's now: a table holding some is left to it.
@@ -194,9 +195,10 @@ func TestSQLiteEmptyLegacyUsersTableDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
-		`DELETE FROM migrations WHERE version = 7`,
+		`DELETE FROM migrations WHERE version >= 7`,
 		`DROP TABLE passwords`,
 		`DROP TABLE webauthn_handles`,
+		`DROP TABLE api_keys`,
 		`CREATE TABLE users (id INTEGER PRIMARY KEY, password_hash TEXT, webauthn_id BLOB NOT NULL UNIQUE)`,
 	} {
 		if _, err := db.Exec(q); err != nil {

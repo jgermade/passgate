@@ -17,7 +17,7 @@ const (
 	// for a bearer one, is not reported.
 	EventSessionEnded EventKind = "session_ended"
 	// EventCredentialChanged: a credential was added, changed, removed or used up
-	// (Credential, Change; PasskeyID for a passkey).
+	// (Credential, Change; CredentialID for a passkey or an API key).
 	EventCredentialChanged EventKind = "credential_changed"
 	// EventSteppedUp: the user proved themselves again with Factor (step-up) in the
 	// session SessionID (the rotated one, which the step-up token is bound to).
@@ -50,6 +50,8 @@ const (
 	CredentialPasskey      Credential = "passkey"
 	// CredentialEmail: the account's email address (changed with a code to the new one).
 	CredentialEmail Credential = "email"
+	// CredentialAPIKey: an API key (Service.CreateAPIKey).
+	CredentialAPIKey Credential = "api_key"
 )
 
 // CredentialChange is what happened to a credential (EventCredentialChanged).
@@ -67,16 +69,16 @@ const (
 // receives it. Kind says which fields are set. As JSON its kind is under "event",
 // as the Rust crate's AuthEvent.
 type Event struct {
-	Kind       EventKind        `json:"event"`
-	UserID     int64            `json:"user_id"`
-	SessionID  string           `json:"session_id,omitempty"`
-	Factors    []Factor         `json:"factors,omitempty"`
-	Factor     Factor           `json:"factor,omitempty"`
-	Bearer     bool             `json:"bearer,omitempty"`
-	Reason     SessionEnd       `json:"reason,omitempty"`
-	Credential Credential       `json:"credential,omitempty"`
-	Change     CredentialChange `json:"change,omitempty"`
-	PasskeyID  int64            `json:"passkey_id,omitempty"`
+	Kind         EventKind        `json:"event"`
+	UserID       int64            `json:"user_id"`
+	SessionID    string           `json:"session_id,omitempty"`
+	Factors      []Factor         `json:"factors,omitempty"`
+	Factor       Factor           `json:"factor,omitempty"`
+	Bearer       bool             `json:"bearer,omitempty"`
+	Reason       SessionEnd       `json:"reason,omitempty"`
+	Credential   Credential       `json:"credential,omitempty"`
+	Change       CredentialChange `json:"change,omitempty"`
+	CredentialID int64            `json:"credential_id,omitempty"`
 }
 
 // WithEventHook tells the application what happens, as it happens: every Event
@@ -98,8 +100,8 @@ func (s *Service) emit(ctx context.Context, e Event) {
 	}
 }
 
-func (s *Service) credentialChanged(ctx context.Context, userID int64, c Credential, ch CredentialChange, passkeyID int64) {
-	s.emit(ctx, Event{Kind: EventCredentialChanged, UserID: userID, Credential: c, Change: ch, PasskeyID: passkeyID})
+func (s *Service) credentialChanged(ctx context.Context, userID int64, c Credential, ch CredentialChange, credentialID int64) {
+	s.emit(ctx, Event{Kind: EventCredentialChanged, UserID: userID, Credential: c, Change: ch, CredentialID: credentialID})
 }
 
 func (s *Service) signInFailed(ctx context.Context, userID int64, f Factor) {
