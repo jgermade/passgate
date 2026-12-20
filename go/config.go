@@ -72,6 +72,29 @@ type Config struct {
 	// DisablePasskeys disables WebAuthn passkeys and step-up when true.
 	DisablePasskeys bool
 
+	// BearerSessions accepts bearer sessions for native clients (default false):
+	// Authorization: Bearer on protected routes, and logins sent with
+	// X-Session-Transport: bearer answered with a token in place of cookies (see
+	// Service.BearerTransport).
+	BearerSessions bool
+
+	// DisableAutoCreateUsers stops an unknown email address that confirms a
+	// sign-in code from getting an account: only accounts the application created
+	// (Service.CreateUser, or password sign-up when allowed) sign in. An unknown
+	// address is answered as a known one (anti-enumeration) but gets no code.
+	DisableAutoCreateUsers bool
+
+	// APIKeys lets users make API keys for their scripts and other apps (default
+	// false): long-lived, named, revocable, optionally limited to scopes
+	// (Service.CreateAPIKey).
+	APIKeys bool
+	// APIKeyPrefix is what every API key starts with (default "pgk_"), so one is
+	// told at a glance and found by secret scanners: 1 to 16 of a-z, 0-9 and _.
+	APIKeyPrefix string
+
+	// RateLimits are the attempt limits; a zero field takes its default.
+	RateLimits RateLimits
+
 	// PrimaryFactors lists allowed primary login factors (default [FactorEmailOTP, FactorPasskey]).
 	PrimaryFactors []Factor
 	// SecondFactors lists allowed second factors (2FA) after a primary factor succeeds (default none).
@@ -112,6 +135,35 @@ type Config struct {
 	parsedURL *url.URL
 }
 
+// Limit is at most Max events per sliding Window.
+type Limit struct {
+	Max    int
+	Window time.Duration
+}
+
+// RateLimits are the attempt limits the Service enforces (Config.RateLimits).
+type RateLimits struct {
+	// CodesPerEmail: sign-in codes sent to one address (default 5 per 15m).
+	CodesPerEmail Limit
+	// CodesPerIP: sign-in codes requested from one IP (default 20 per hour).
+	CodesPerIP Limit
+	// CodeAttempts: wrong guesses before a code is burned (default 5).
+	CodeAttempts int
+	// PasswordFailures: failed passwords per identifier and per IP (default 10 per 15m).
+	PasswordFailures Limit
+	// TOTPFailures: failed TOTP codes per IP and per user (default 5 per 15m).
+	TOTPFailures Limit
+}
+
+func (l *Limit) orDefault(max int, window time.Duration) {
+	if l.Max == 0 {
+		l.Max = max
+	}
+	if l.Window == 0 {
+		l.Window = window
+	}
+}
+
 // CookieNames holds the resolved names for all passgate cookies.
 type CookieNames struct {
 	Session     string
@@ -120,6 +172,8 @@ type CookieNames struct {
 	StepUp      string
 	MFA         string
 	EmailVerify string
+	EmailChange string
+	StepUpEmail string
 }
 
 // DefaultConfig builds a Config with secure defaults for publicURL, rpName, and secret.
@@ -175,6 +229,9 @@ func (c *Config) applyDefaults() {
 	if c.MFAFlowTTL == 0 {
 		c.MFAFlowTTL = 5 * time.Minute
 	}
+	if c.APIKeyPrefix == "" {
+		c.APIKeyPrefix = "pgk_"
+	}
 	if len(c.PrimaryFactors) == 0 {
 		c.PrimaryFactors = []Factor{FactorEmailOTP, FactorPasskey}
 	}
@@ -187,6 +244,14 @@ func (c *Config) applyDefaults() {
 	if c.MinPasswordLen == 0 {
 		c.MinPasswordLen = 12
 	}
+	r := &c.RateLimits
+	r.CodesPerEmail.orDefault(5, 15*time.Minute)
+	r.CodesPerIP.orDefault(20, time.Hour)
+	if r.CodeAttempts == 0 {
+		r.CodeAttempts = 5
+	}
+	r.PasswordFailures.orDefault(10, 15*time.Minute)
+	r.TOTPFailures.orDefault(5, 15*time.Minute)
 	if c.DBSCRegisterPath == "" {
 		c.DBSCRegisterPath = "/auth/dbsc/register"
 	}
@@ -218,11 +283,25 @@ func (c *Config) Validate() error {
 	if len(c.Secret) < 32 {
 		return fmt.Errorf("%w: secret must be at least 32 bytes", ErrInvalidConfig)
 	}
+	if !validAPIKeyPrefix(c.APIKeyPrefix) {
+		return fmt.Errorf("%w: api_key_prefix must be 1 to 16 of a-z, 0-9 and _", ErrInvalidConfig)
+	}
 	if strings.TrimSpace(c.CookieBaseName) == "" {
 		return fmt.Errorf("%w: cookie_base_name cannot be empty", ErrInvalidConfig)
 	}
 	if c.SessionCookieTTL < MinSessionCookieTTL || c.SessionCookieTTL > MaxSessionCookieTTL {
 		return fmt.Errorf("%w: session_cookie_ttl must be between 5m and 10m", ErrInvalidConfig)
+	}
+	for name, l := range map[string]Limit{
+		"codes_per_email": c.RateLimits.CodesPerEmail, "codes_per_ip": c.RateLimits.CodesPerIP,
+		"password_failures": c.RateLimits.PasswordFailures, "totp_failures": c.RateLimits.TOTPFailures,
+	} {
+		if l.Max < 0 || l.Window < 0 {
+			return fmt.Errorf("%w: rate_limits.%s cannot be negative", ErrInvalidConfig, name)
+		}
+	}
+	if c.RateLimits.CodeAttempts < 0 {
+		return fmt.Errorf("%w: rate_limits.code_attempts cannot be negative", ErrInvalidConfig)
 	}
 	if c.SessionIdleTTL < c.SessionCookieTTL {
 		return fmt.Errorf("%w: session_idle_ttl must be at least session_cookie_ttl", ErrInvalidConfig)
@@ -240,7 +319,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("%w: min_password_len must be between %d and %d", ErrInvalidConfig, MinAllowedPasswordLen, MaxPasswordLen)
 	}
 	for _, f := range c.StepUpFactors {
-		if f != FactorPasskey && f != FactorTOTP {
+		if f != FactorPasskey && f != FactorTOTP && f != FactorEmailOTP {
 			return fmt.Errorf("%w: unsupported step_up factor %q", ErrInvalidConfig, f)
 		}
 	}
@@ -341,5 +420,7 @@ func (c Config) CookieNames() CookieNames {
 		StepUp:      prefix + base + "-stepup",
 		MFA:         prefix + base + "-2fa",
 		EmailVerify: prefix + base + "-verify",
+		EmailChange: prefix + base + "-newemail",
+		StepUpEmail: prefix + base + "-stepup-email",
 	}
 }

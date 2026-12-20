@@ -41,28 +41,24 @@ pub fn validate_username(raw: &str) -> Option<String> {
     Some(s)
 }
 
-/// An authenticated user account identified by email and/or username.
+/// A person of the application's, as passgate sees them: an id, the addresses they sign in
+/// with, whether their email is verified and whether they may sign in at all. The application
+/// keeps its people where and how it likes ([`UserStore`]); passgate keeps only their
+/// credentials and sessions, by `id`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct User {
     pub id: i64,
-    /// Normalized email address (may be empty for username-only accounts).
+    /// Normalized email address (empty for username-only accounts).
     pub email: String,
     /// Optional unique normalized username.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    pub webauthn_id: Uuid,
+    /// A disabled user cannot sign in, and their sessions stop working.
+    #[serde(default)]
     pub disabled: bool,
-    pub created_at: i64,
-    pub last_login_at: i64,
     /// Unix timestamp when email ownership was verified (`0` if unverified).
     #[serde(default)]
     pub email_verified_at: i64,
-    /// True when the user has a password configured (hash is never serialized).
-    #[serde(default)]
-    pub has_password: bool,
-    /// True when the user has confirmed TOTP enrollment (secret is never serialized).
-    #[serde(default)]
-    pub totp_enabled: bool,
 }
 
 impl User {
@@ -110,6 +106,46 @@ pub struct PasskeyRecord {
     pub last_used_at: i64,
 }
 
+/// One of a user's API keys, as passgate keeps it: never the key itself, only its SHA-256.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiKeyRecord {
+    pub id: i64,
+    pub user_id: i64,
+    /// The name its user gave it ("backup script", "phone").
+    pub name: String,
+    /// The key's first characters (its prefix and a few more), to tell keys apart in a list.
+    pub hint: String,
+    /// What it may do, as the application names it (`"library:read"`); empty: whatever its user
+    /// may. [`ApiKeyRecord::allows`] checks one.
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+    /// When it was last used (`0`: never); noted at most once a minute.
+    pub last_used_at: i64,
+    /// When it stops working (`0`: never).
+    pub expires_at: i64,
+}
+
+/// A new API key for [`CredentialStore::add_api_key`]: what its record will hold, and the key's
+/// SHA-256 (never the key).
+#[derive(Debug, Clone, Copy)]
+pub struct NewApiKey<'a> {
+    pub user_id: i64,
+    pub name: &'a str,
+    pub hint: &'a str,
+    pub key_hash: &'a [u8; 32],
+    pub scopes: &'a [String],
+    pub created_at: i64,
+    /// `0`: never.
+    pub expires_at: i64,
+}
+
+impl ApiKeyRecord {
+    /// Whether the key may do `scope`: it lists it, or lists none (its user's full reach).
+    pub fn allows(&self, scope: &str) -> bool {
+        self.scopes.is_empty() || self.scopes.iter().any(|s| s == scope)
+    }
+}
+
 /// Duration for which the previous cookie token remains accepted after an
 /// asynchronous DBSC bind or proactive refresh so concurrent SPA requests
 /// do not trigger spurious 401s or clear the freshly issued cookie.
@@ -135,6 +171,20 @@ pub struct Session {
     pub dbsc_public_key: Option<Vec<u8>>,
     /// JWS algorithm (`"ES256"` or `"RS256"`).
     pub dbsc_alg: Option<String>,
+    /// A bearer session (`Authorization: Bearer`, for native clients): no cookie, no CSRF, no
+    /// DBSC; its token lives as long as the idle window, sliding with use.
+    #[serde(default)]
+    pub bearer: bool,
+    /// When it was last used (Unix seconds): its start, then each time its expiry slides or
+    /// its token rotates (so to within a minute or so).
+    #[serde(default)]
+    pub last_used_at: i64,
+    /// The IP it started from, as the HTTP layer saw it ([`SessionStore::set_session_client`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    /// The `User-Agent` it started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     /// True when `session_by_token` matched the brief DBSC rotation overlap window.
     #[serde(default, skip_serializing)]
     pub prev_token_used: bool,
@@ -151,54 +201,61 @@ impl Session {
     }
 }
 
-/// Persistence interface for users, passkeys, TOTP enrollments, and sessions.
-///
-/// Implement this trait to plug `passgate` into PostgreSQL, MySQL, DynamoDB,
-/// or any existing application database. Built-in [`MemoryStore`] and
-/// (with feature `sqlite`) [`sqlite::SqliteStore`] are provided out of the box.
+/// The application's people, which passgate reads and, in its own flows, asks to create or
+/// change: implemented by the application over its own users. passgate keeps no users of its
+/// own; [`MemoryStore`] has an in-memory one for tests and demos.
 #[async_trait]
-pub trait AuthStore: Send + Sync {
-    /// Return the account for `email`, creating it with verified email if it does not exist.
-    async fn ensure_user(&self, email: &str, now_unix: i64) -> Result<User>;
-
-    /// Create a new user with optional email, optional username, optional Argon2id password hash,
-    /// and `email_verified_at` (`0` if email ownership is not yet verified).
-    /// Returns `Err(AuthError::Conflict)` if email or username is already taken.
-    async fn create_user(
-        &self,
-        email: Option<&str>,
-        username: Option<&str>,
-        password_hash: Option<&str>,
-        email_verified_at: i64,
-        now_unix: i64,
-    ) -> Result<User>;
-
+pub trait UserStore: Send + Sync {
     /// Look up a user by ID.
     async fn user_by_id(&self, id: i64) -> Result<User>;
 
-    /// Look up a user by email address.
+    /// Look up a user by normalized email address.
     async fn user_by_email(&self, email: &str) -> Result<User>;
 
     /// Look up a user by normalized username.
     async fn user_by_username(&self, username: &str) -> Result<User>;
 
-    /// Look up a user by their WebAuthn user handle.
-    async fn user_by_webauthn_id(&self, webauthn_id: Uuid) -> Result<User>;
+    /// Create a user, when someone signs up through passgate: an unknown address confirming a
+    /// sign-in code (with [`AuthConfig::auto_create_users`](crate::AuthConfig::auto_create_users))
+    /// or a password sign-up. `email_verified_at` is `0` while the address is unproven.
+    /// `Err(AuthError::Conflict)` if the email or username is taken; an application that makes
+    /// its accounts itself answers `Err(AuthError::Forbidden(..))`.
+    async fn create_user(
+        &self,
+        email: Option<&str>,
+        username: Option<&str>,
+        email_verified_at: i64,
+        now_unix: i64,
+    ) -> Result<User>;
 
-    /// Return the stored Argon2id password hash for `user_id`, if any.
-    async fn user_password_hash(&self, user_id: i64) -> Result<Option<String>>;
-
-    /// Set or replace the Argon2id password hash for `user_id`.
-    async fn set_user_password(&self, user_id: i64, password_hash: &str) -> Result<()>;
-
-    /// Mark `user_id`'s email as verified at `now_unix`.
+    /// Mark `user_id`'s email as verified at `now_unix` (it proved it with a code).
     async fn mark_email_verified(&self, user_id: i64, now_unix: i64) -> Result<User>;
 
-    /// Disable or re-enable a user. Disabling MUST revoke all of the user's sessions and DBSC keys.
-    async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()>;
+    /// Replace `user_id`'s email address with `email` (normalized), verified at `verified_at`
+    /// (an email change proved with a code). `Err(AuthError::Conflict)` if another account
+    /// has that address.
+    async fn set_user_email(&self, user_id: i64, email: &str, verified_at: i64) -> Result<User>;
+}
 
-    /// Delete a user and cascade-delete their passkeys, TOTP, and sessions/DBSC keys.
-    async fn delete_user(&self, user_id: i64) -> Result<()>;
+/// Credentials, by user id: password hashes, TOTP enrollments, recovery codes, WebAuthn
+/// user handles and passkeys.
+#[async_trait]
+pub trait CredentialStore: Send + Sync {
+    /// The Argon2id password hash of `user_id`, if they have a password.
+    async fn password_hash(&self, user_id: i64) -> Result<Option<String>>;
+
+    /// Set or replace the Argon2id password hash of `user_id`.
+    async fn set_password_hash(&self, user_id: i64, password_hash: &str) -> Result<()>;
+
+    /// The WebAuthn user handle of `user_id`, if one was given.
+    async fn webauthn_handle(&self, user_id: i64) -> Result<Option<Uuid>>;
+
+    /// Give `user_id` their WebAuthn user handle (once; it never changes after).
+    /// `Err(AuthError::Conflict)` if another user has it.
+    async fn set_webauthn_handle(&self, user_id: i64, handle: Uuid) -> Result<()>;
+
+    /// The user a WebAuthn user handle belongs to.
+    async fn user_id_by_webauthn_handle(&self, handle: Uuid) -> Result<i64>;
 
     /// Store or overwrite a pending (unconfirmed) encrypted TOTP secret for `user_id`.
     async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()>;
@@ -215,8 +272,9 @@ pub trait AuthStore: Send + Sync {
     /// Fetch the TOTP record (pending or confirmed) for `user_id`.
     async fn totp_by_user(&self, user_id: i64) -> Result<Option<TotpRecord>>;
 
-    /// List all non-disabled users with confirmed TOTP enrollments (used for TOTP-only login).
-    async fn list_confirmed_totps(&self) -> Result<Vec<(User, TotpRecord)>>;
+    /// List all confirmed TOTP enrollments (used for TOTP-only login). `PassGate` skips the
+    /// ones whose user is disabled.
+    async fn list_confirmed_totps(&self) -> Result<Vec<TotpRecord>>;
 
     /// Record the latest accepted 30-second TOTP step for anti-replay.
     async fn update_totp_step(&self, user_id: i64, last_step: i64) -> Result<()>;
@@ -251,7 +309,31 @@ pub trait AuthStore: Send + Sync {
     /// Delete one passkey belonging to `user_id`.
     async fn delete_passkey(&self, user_id: i64, passkey_id: i64) -> Result<()>;
 
-    /// Create a new session and return `(secret_cookie_token, session)`.
+    /// Store a new API key: only its SHA-256 (`key_hash`, unique), never the key.
+    async fn add_api_key(&self, key: NewApiKey<'_>) -> Result<ApiKeyRecord>;
+
+    /// The API key whose SHA-256 is `key_hash` (expired ones too: `PassGate` checks).
+    async fn api_key_by_hash(&self, key_hash: &[u8; 32]) -> Result<ApiKeyRecord>;
+
+    /// The API keys of `user_id`, oldest first.
+    async fn api_keys_by_user(&self, user_id: i64) -> Result<Vec<ApiKeyRecord>>;
+
+    /// Note an API key's use at `now_unix`.
+    async fn touch_api_key(&self, id: i64, now_unix: i64) -> Result<()>;
+
+    /// Delete one of `user_id`'s API keys; another user's, or one gone, is `Err(NotFound)`.
+    async fn delete_api_key(&self, user_id: i64, id: i64) -> Result<()>;
+
+    /// Delete every credential of `user_id`: password, TOTP enrollment, recovery codes,
+    /// WebAuthn handle, passkeys and API keys (the user is gone).
+    async fn delete_user_credentials(&self, user_id: i64) -> Result<()>;
+}
+
+/// Sessions: short-lived tokens, idle and absolute ceilings, rotation and DBSC binding.
+#[async_trait]
+pub trait SessionStore: Send + Sync {
+    /// Create a new session and return `(secret_token, session)`; `bearer` marks a bearer
+    /// session ([`Session::bearer`]), kept across rotations.
     /// Implementations MUST store only a cryptographic hash (SHA-256) of the token.
     async fn create_session(
         &self,
@@ -260,19 +342,19 @@ pub trait AuthStore: Send + Sync {
         cookie_ttl: Duration,
         idle_ttl: Duration,
         max_ttl: Duration,
+        bearer: bool,
     ) -> Result<(String, Session)>;
 
-    /// Look up a live session by its short-lived cookie token (or previous
-    /// token during the brief DBSC rotation grace window).
-    /// Must reject disabled users and expired sessions.
-    async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<(Session, User)>;
+    /// Look up a live session by its short-lived token (or previous token during the brief
+    /// DBSC rotation grace window). Must reject expired sessions; `PassGate` checks the user.
+    async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<Session>;
 
     /// Look up a live session by its public `id`.
-    async fn session_by_id(&self, id: &str, now_unix: i64) -> Result<(Session, User)>;
+    async fn session_by_id(&self, id: &str, now_unix: i64) -> Result<Session>;
 
     /// Look up a DBSC-bound session by its `dbsc_id`.
     /// Must succeed even after the short-lived `expires_at` passed, while within `idle_expires_at` and `absolute_expires_at`.
-    async fn session_by_dbsc_id(&self, dbsc_id: &str, now_unix: i64) -> Result<(Session, User)>;
+    async fn session_by_dbsc_id(&self, dbsc_id: &str, now_unix: i64) -> Result<Session>;
 
     /// Bind a device public key to an unbound live session, assign a `dbsc_id`,
     /// rotate the cookie token with a fresh short TTL (preserving the prior token
@@ -334,9 +416,337 @@ pub trait AuthStore: Send + Sync {
 
     /// Purge sessions past absolute or idle expiry, and unbound sessions past short cookie expiry.
     async fn delete_expired_sessions(&self, now_unix: i64) -> Result<usize>;
+
+    /// Revoke every session of `user_id` (and their DBSC keys); returns how many there were.
+    async fn delete_user_sessions(&self, user_id: i64) -> Result<usize>;
+
+    /// The live sessions of `user_id` (not past any expiry at `now_unix`), newest first.
+    async fn sessions_by_user(&self, user_id: i64, now_unix: i64) -> Result<Vec<Session>>;
+
+    /// Note where a session started: the client's IP and `User-Agent` (either may be empty).
+    async fn set_session_client(
+        &self,
+        session_id: &str,
+        client_ip: &str,
+        user_agent: &str,
+    ) -> Result<()>;
 }
 
-/// Thread-safe in-memory [`AuthStore`] suitable for tests and local prototypes.
+/// What passgate works with: the application's people ([`UserStore`]) and passgate's own
+/// credentials and sessions ([`CredentialStore`], [`SessionStore`]). Implemented for every type
+/// that implements the three: [`Stores`] joins the application's users with a store for the
+/// rest (`SqliteStore`, or one of the application's own); [`MemoryStore`] does all three, for
+/// tests and demos.
+pub trait AuthStore: UserStore + CredentialStore + SessionStore {}
+
+impl<T: UserStore + CredentialStore + SessionStore + ?Sized> AuthStore for T {}
+
+/// Three stores joined into one [`AuthStore`]: the application's users with passgate's
+/// credentials and sessions.
+pub struct Stores<U, C, S> {
+    pub users: U,
+    pub credentials: C,
+    pub sessions: S,
+}
+
+impl<U, C, S> Stores<U, C, S> {
+    pub fn new(users: U, credentials: C, sessions: S) -> Self {
+        Self {
+            users,
+            credentials,
+            sessions,
+        }
+    }
+}
+
+#[async_trait]
+impl<U, C, S> UserStore for Stores<U, C, S>
+where
+    U: UserStore,
+    C: CredentialStore,
+    S: SessionStore,
+{
+    async fn user_by_id(&self, id: i64) -> Result<User> {
+        self.users.user_by_id(id).await
+    }
+
+    async fn user_by_email(&self, email: &str) -> Result<User> {
+        self.users.user_by_email(email).await
+    }
+
+    async fn user_by_username(&self, username: &str) -> Result<User> {
+        self.users.user_by_username(username).await
+    }
+
+    async fn create_user(
+        &self,
+        email: Option<&str>,
+        username: Option<&str>,
+        email_verified_at: i64,
+        now_unix: i64,
+    ) -> Result<User> {
+        self.users
+            .create_user(email, username, email_verified_at, now_unix)
+            .await
+    }
+
+    async fn mark_email_verified(&self, user_id: i64, now_unix: i64) -> Result<User> {
+        self.users.mark_email_verified(user_id, now_unix).await
+    }
+
+    async fn set_user_email(&self, user_id: i64, email: &str, verified_at: i64) -> Result<User> {
+        self.users.set_user_email(user_id, email, verified_at).await
+    }
+}
+
+#[async_trait]
+impl<U, C, S> CredentialStore for Stores<U, C, S>
+where
+    U: UserStore,
+    C: CredentialStore,
+    S: SessionStore,
+{
+    async fn password_hash(&self, user_id: i64) -> Result<Option<String>> {
+        self.credentials.password_hash(user_id).await
+    }
+
+    async fn set_password_hash(&self, user_id: i64, password_hash: &str) -> Result<()> {
+        self.credentials
+            .set_password_hash(user_id, password_hash)
+            .await
+    }
+
+    async fn webauthn_handle(&self, user_id: i64) -> Result<Option<Uuid>> {
+        self.credentials.webauthn_handle(user_id).await
+    }
+
+    async fn set_webauthn_handle(&self, user_id: i64, handle: Uuid) -> Result<()> {
+        self.credentials.set_webauthn_handle(user_id, handle).await
+    }
+
+    async fn user_id_by_webauthn_handle(&self, handle: Uuid) -> Result<i64> {
+        self.credentials.user_id_by_webauthn_handle(handle).await
+    }
+
+    async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()> {
+        self.credentials.set_totp_pending(user_id, secret_enc).await
+    }
+
+    async fn confirm_totp(
+        &self,
+        user_id: i64,
+        confirmed_at: i64,
+        last_step: i64,
+        recovery_hashes: &[String],
+    ) -> Result<()> {
+        self.credentials
+            .confirm_totp(user_id, confirmed_at, last_step, recovery_hashes)
+            .await
+    }
+
+    async fn totp_by_user(&self, user_id: i64) -> Result<Option<TotpRecord>> {
+        self.credentials.totp_by_user(user_id).await
+    }
+
+    async fn list_confirmed_totps(&self) -> Result<Vec<TotpRecord>> {
+        self.credentials.list_confirmed_totps().await
+    }
+
+    async fn update_totp_step(&self, user_id: i64, last_step: i64) -> Result<()> {
+        self.credentials.update_totp_step(user_id, last_step).await
+    }
+
+    async fn consume_totp_recovery(&self, user_id: i64, code_hash: &str) -> Result<bool> {
+        self.credentials
+            .consume_totp_recovery(user_id, code_hash)
+            .await
+    }
+
+    async fn delete_totp(&self, user_id: i64) -> Result<()> {
+        self.credentials.delete_totp(user_id).await
+    }
+
+    async fn add_passkey(
+        &self,
+        user_id: i64,
+        name: &str,
+        credential_id: &[u8],
+        credential_json: &str,
+        now_unix: i64,
+    ) -> Result<PasskeyRecord> {
+        self.credentials
+            .add_passkey(user_id, name, credential_id, credential_json, now_unix)
+            .await
+    }
+
+    async fn passkeys_by_user(&self, user_id: i64) -> Result<Vec<PasskeyRecord>> {
+        self.credentials.passkeys_by_user(user_id).await
+    }
+
+    async fn update_passkey(
+        &self,
+        credential_id: &[u8],
+        credential_json: &str,
+        now_unix: i64,
+    ) -> Result<()> {
+        self.credentials
+            .update_passkey(credential_id, credential_json, now_unix)
+            .await
+    }
+
+    async fn delete_passkey(&self, user_id: i64, passkey_id: i64) -> Result<()> {
+        self.credentials.delete_passkey(user_id, passkey_id).await
+    }
+
+    async fn add_api_key(&self, key: NewApiKey<'_>) -> Result<ApiKeyRecord> {
+        self.credentials.add_api_key(key).await
+    }
+
+    async fn api_key_by_hash(&self, key_hash: &[u8; 32]) -> Result<ApiKeyRecord> {
+        self.credentials.api_key_by_hash(key_hash).await
+    }
+
+    async fn api_keys_by_user(&self, user_id: i64) -> Result<Vec<ApiKeyRecord>> {
+        self.credentials.api_keys_by_user(user_id).await
+    }
+
+    async fn touch_api_key(&self, id: i64, now_unix: i64) -> Result<()> {
+        self.credentials.touch_api_key(id, now_unix).await
+    }
+
+    async fn delete_api_key(&self, user_id: i64, id: i64) -> Result<()> {
+        self.credentials.delete_api_key(user_id, id).await
+    }
+
+    async fn delete_user_credentials(&self, user_id: i64) -> Result<()> {
+        self.credentials.delete_user_credentials(user_id).await
+    }
+}
+
+#[async_trait]
+impl<U, C, S> SessionStore for Stores<U, C, S>
+where
+    U: UserStore,
+    C: CredentialStore,
+    S: SessionStore,
+{
+    async fn create_session(
+        &self,
+        user_id: i64,
+        now_unix: i64,
+        cookie_ttl: Duration,
+        idle_ttl: Duration,
+        max_ttl: Duration,
+        bearer: bool,
+    ) -> Result<(String, Session)> {
+        self.sessions
+            .create_session(user_id, now_unix, cookie_ttl, idle_ttl, max_ttl, bearer)
+            .await
+    }
+
+    async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<Session> {
+        self.sessions.session_by_token(token, now_unix).await
+    }
+
+    async fn session_by_id(&self, id: &str, now_unix: i64) -> Result<Session> {
+        self.sessions.session_by_id(id, now_unix).await
+    }
+
+    async fn session_by_dbsc_id(&self, dbsc_id: &str, now_unix: i64) -> Result<Session> {
+        self.sessions.session_by_dbsc_id(dbsc_id, now_unix).await
+    }
+
+    async fn bind_session_dbsc(
+        &self,
+        session_id: &str,
+        alg: &str,
+        pub_key_jwk: &[u8],
+        now_unix: i64,
+        cookie_ttl: Duration,
+        idle_ttl: Duration,
+    ) -> Result<(String, Session)> {
+        self.sessions
+            .bind_session_dbsc(session_id, alg, pub_key_jwk, now_unix, cookie_ttl, idle_ttl)
+            .await
+    }
+
+    async fn refresh_session_dbsc(
+        &self,
+        session_id: &str,
+        now_unix: i64,
+        cookie_ttl: Duration,
+        idle_ttl: Duration,
+    ) -> Result<(String, Session)> {
+        self.sessions
+            .refresh_session_dbsc(session_id, now_unix, cookie_ttl, idle_ttl)
+            .await
+    }
+
+    async fn rotate_session(
+        &self,
+        old_session_id: &str,
+        now_unix: i64,
+        cookie_ttl: Duration,
+        idle_ttl: Duration,
+    ) -> Result<(String, Session)> {
+        self.sessions
+            .rotate_session(old_session_id, now_unix, cookie_ttl, idle_ttl)
+            .await
+    }
+
+    async fn extend_unbound_session(
+        &self,
+        session_id: &str,
+        now_unix: i64,
+        cookie_ttl: Duration,
+        idle_ttl: Duration,
+    ) -> Result<Option<i64>> {
+        self.sessions
+            .extend_unbound_session(session_id, now_unix, cookie_ttl, idle_ttl)
+            .await
+    }
+
+    async fn touch_session_idle(
+        &self,
+        session_id: &str,
+        now_unix: i64,
+        idle_ttl: Duration,
+    ) -> Result<()> {
+        self.sessions
+            .touch_session_idle(session_id, now_unix, idle_ttl)
+            .await
+    }
+
+    async fn delete_session(&self, session_id: &str) -> Result<()> {
+        self.sessions.delete_session(session_id).await
+    }
+
+    async fn delete_expired_sessions(&self, now_unix: i64) -> Result<usize> {
+        self.sessions.delete_expired_sessions(now_unix).await
+    }
+
+    async fn delete_user_sessions(&self, user_id: i64) -> Result<usize> {
+        self.sessions.delete_user_sessions(user_id).await
+    }
+
+    async fn sessions_by_user(&self, user_id: i64, now_unix: i64) -> Result<Vec<Session>> {
+        self.sessions.sessions_by_user(user_id, now_unix).await
+    }
+
+    async fn set_session_client(
+        &self,
+        session_id: &str,
+        client_ip: &str,
+        user_agent: &str,
+    ) -> Result<()> {
+        self.sessions
+            .set_session_client(session_id, client_ip, user_agent)
+            .await
+    }
+}
+
+/// Thread-safe in-memory [`AuthStore`] suitable for tests and local prototypes. Its credentials
+/// and sessions do not need its own users: it can hold them for users kept elsewhere ([`Stores`]).
 #[derive(Default)]
 pub struct MemoryStore {
     inner: Mutex<MemState>,
@@ -354,8 +764,11 @@ struct MemState {
     next_passkey_id: i64,
     users: HashMap<i64, User>,
     password_hashes: HashMap<i64, String>,
+    webauthn_handles: HashMap<i64, Uuid>,
     totps: HashMap<i64, TotpRecord>,
     passkeys: HashMap<i64, PasskeyRecord>,
+    next_api_key_id: i64,
+    api_keys: HashMap<i64, ([u8; 32], ApiKeyRecord)>,
     sessions: HashMap<String, MemSessionEntry>,
 }
 
@@ -366,88 +779,7 @@ impl MemoryStore {
 }
 
 #[async_trait]
-impl AuthStore for MemoryStore {
-    async fn ensure_user(&self, email: &str, now_unix: i64) -> Result<User> {
-        let email = normalize_email(email);
-        let mut st = self.inner.lock().expect("memory store lock poisoned");
-        if let Some(u) = st
-            .users
-            .values_mut()
-            .find(|u| !u.email.is_empty() && u.email == email)
-        {
-            if u.email_verified_at == 0 {
-                u.email_verified_at = now_unix;
-            }
-            return Ok(u.clone());
-        }
-        st.next_user_id += 1;
-        let u = User {
-            id: st.next_user_id,
-            email,
-            username: None,
-            webauthn_id: Uuid::new_v4(),
-            disabled: false,
-            created_at: now_unix,
-            last_login_at: 0,
-            email_verified_at: now_unix,
-            has_password: false,
-            totp_enabled: false,
-        };
-        st.users.insert(u.id, u.clone());
-        Ok(u)
-    }
-
-    async fn create_user(
-        &self,
-        email: Option<&str>,
-        username: Option<&str>,
-        password_hash: Option<&str>,
-        email_verified_at: i64,
-        now_unix: i64,
-    ) -> Result<User> {
-        let email_norm = email.map(normalize_email).unwrap_or_default();
-        let username_norm = username.map(normalize_username).filter(|s| !s.is_empty());
-        if email_norm.is_empty() && username_norm.is_none() {
-            return Err(AuthError::InvalidInput(
-                "email or username is required".into(),
-            ));
-        }
-        let mut st = self.inner.lock().expect("memory store lock poisoned");
-        if !email_norm.is_empty() && st.users.values().any(|u| u.email == email_norm) {
-            return Err(AuthError::Conflict);
-        }
-        if let Some(ref uname) = username_norm
-            && st
-                .users
-                .values()
-                .any(|u| u.username.as_deref() == Some(uname.as_str()))
-        {
-            return Err(AuthError::Conflict);
-        }
-        st.next_user_id += 1;
-        let id = st.next_user_id;
-        let has_pw = password_hash.is_some_and(|h| !h.is_empty());
-        let u = User {
-            id,
-            email: email_norm,
-            username: username_norm,
-            webauthn_id: Uuid::new_v4(),
-            disabled: false,
-            created_at: now_unix,
-            last_login_at: 0,
-            email_verified_at,
-            has_password: has_pw,
-            totp_enabled: false,
-        };
-        if let Some(h) = password_hash
-            && !h.is_empty()
-        {
-            st.password_hashes.insert(id, h.to_string());
-        }
-        st.users.insert(id, u.clone());
-        Ok(u)
-    }
-
+impl UserStore for MemoryStore {
     async fn user_by_id(&self, id: i64) -> Result<User> {
         let st = self.inner.lock().expect("memory store lock poisoned");
         st.users.get(&id).cloned().ok_or(AuthError::NotFound)
@@ -479,34 +811,38 @@ impl AuthStore for MemoryStore {
             .ok_or(AuthError::NotFound)
     }
 
-    async fn user_by_webauthn_id(&self, webauthn_id: Uuid) -> Result<User> {
-        let st = self.inner.lock().expect("memory store lock poisoned");
-        st.users
-            .values()
-            .find(|u| u.webauthn_id == webauthn_id)
-            .cloned()
-            .ok_or(AuthError::NotFound)
-    }
-
-    async fn user_password_hash(&self, user_id: i64) -> Result<Option<String>> {
-        let st = self.inner.lock().expect("memory store lock poisoned");
-        if !st.users.contains_key(&user_id) {
-            return Err(AuthError::NotFound);
+    async fn create_user(
+        &self,
+        email: Option<&str>,
+        username: Option<&str>,
+        email_verified_at: i64,
+        _now_unix: i64,
+    ) -> Result<User> {
+        let email_norm = email.map(normalize_email).unwrap_or_default();
+        let username_norm = username.map(normalize_username).filter(|s| !s.is_empty());
+        if email_norm.is_empty() && username_norm.is_none() {
+            return Err(AuthError::InvalidInput(
+                "email or username is required".into(),
+            ));
         }
-        Ok(st.password_hashes.get(&user_id).cloned())
-    }
-
-    async fn set_user_password(&self, user_id: i64, password_hash: &str) -> Result<()> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
-        u.has_password = !password_hash.is_empty();
-        if password_hash.is_empty() {
-            st.password_hashes.remove(&user_id);
-        } else {
-            st.password_hashes
-                .insert(user_id, password_hash.to_string());
+        let taken = st.users.values().any(|u| {
+            (!email_norm.is_empty() && u.email == email_norm)
+                || (username_norm.is_some() && u.username == username_norm)
+        });
+        if taken {
+            return Err(AuthError::Conflict);
         }
-        Ok(())
+        st.next_user_id += 1;
+        let u = User {
+            id: st.next_user_id,
+            email: email_norm,
+            username: username_norm,
+            disabled: false,
+            email_verified_at,
+        };
+        st.users.insert(u.id, u.clone());
+        Ok(u)
     }
 
     async fn mark_email_verified(&self, user_id: i64, now_unix: i64) -> Result<User> {
@@ -518,32 +854,80 @@ impl AuthStore for MemoryStore {
         Ok(u.clone())
     }
 
-    async fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
+    async fn set_user_email(&self, user_id: i64, email: &str, verified_at: i64) -> Result<User> {
+        let email = normalize_email(email);
+        if email.is_empty() {
+            return Err(AuthError::InvalidInput("email is required".into()));
+        }
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if st
+            .users
+            .values()
+            .any(|u| u.id != user_id && u.email == email)
+        {
+            return Err(AuthError::Conflict);
+        }
+        let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
+        u.email = email;
+        u.email_verified_at = verified_at;
+        Ok(u.clone())
+    }
+}
+
+impl MemoryStore {
+    /// Disable or re-enable one of this in-memory directory's users (tests and demos; an
+    /// application disables its own users, and passgate refuses them from the next request).
+    pub fn set_user_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
         let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
         u.disabled = disabled;
-        if disabled {
-            st.sessions.retain(|_, e| e.session.user_id != user_id);
-        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CredentialStore for MemoryStore {
+    async fn password_hash(&self, user_id: i64) -> Result<Option<String>> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        Ok(st.password_hashes.get(&user_id).cloned())
+    }
+
+    async fn set_password_hash(&self, user_id: i64, password_hash: &str) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        st.password_hashes
+            .insert(user_id, password_hash.to_string());
         Ok(())
     }
 
-    async fn delete_user(&self, user_id: i64) -> Result<()> {
+    async fn webauthn_handle(&self, user_id: i64) -> Result<Option<Uuid>> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        Ok(st.webauthn_handles.get(&user_id).copied())
+    }
+
+    async fn set_webauthn_handle(&self, user_id: i64, handle: Uuid) -> Result<()> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        if st.users.remove(&user_id).is_none() {
-            return Err(AuthError::NotFound);
+        if st
+            .webauthn_handles
+            .iter()
+            .any(|(&id, &h)| h == handle && id != user_id)
+        {
+            return Err(AuthError::Conflict);
         }
-        st.password_hashes.remove(&user_id);
-        st.totps.remove(&user_id);
-        st.passkeys.retain(|_, p| p.user_id != user_id);
-        st.sessions.retain(|_, e| e.session.user_id != user_id);
+        st.webauthn_handles.entry(user_id).or_insert(handle);
         Ok(())
+    }
+
+    async fn user_id_by_webauthn_handle(&self, handle: Uuid) -> Result<i64> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        st.webauthn_handles
+            .iter()
+            .find(|(_, h)| **h == handle)
+            .map(|(&id, _)| id)
+            .ok_or(AuthError::NotFound)
     }
 
     async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
-        u.totp_enabled = false;
         st.totps.insert(
             user_id,
             TotpRecord {
@@ -565,39 +949,26 @@ impl AuthStore for MemoryStore {
         recovery_hashes: &[String],
     ) -> Result<()> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        if !st.users.contains_key(&user_id) {
-            return Err(AuthError::NotFound);
-        }
         let rec = st.totps.get_mut(&user_id).ok_or(AuthError::NotFound)?;
         rec.confirmed_at = confirmed_at;
         rec.last_step = last_step;
         rec.recovery_hashes = recovery_hashes.to_vec();
-        if let Some(u) = st.users.get_mut(&user_id) {
-            u.totp_enabled = true;
-        }
         Ok(())
     }
 
     async fn totp_by_user(&self, user_id: i64) -> Result<Option<TotpRecord>> {
         let st = self.inner.lock().expect("memory store lock poisoned");
-        if !st.users.contains_key(&user_id) {
-            return Err(AuthError::NotFound);
-        }
         Ok(st.totps.get(&user_id).cloned())
     }
 
-    async fn list_confirmed_totps(&self) -> Result<Vec<(User, TotpRecord)>> {
+    async fn list_confirmed_totps(&self) -> Result<Vec<TotpRecord>> {
         let st = self.inner.lock().expect("memory store lock poisoned");
-        let mut out = Vec::new();
-        for (uid, rec) in &st.totps {
-            if rec.confirmed_at > 0
-                && let Some(u) = st.users.get(uid)
-                && !u.disabled
-            {
-                out.push((u.clone(), rec.clone()));
-            }
-        }
-        Ok(out)
+        Ok(st
+            .totps
+            .values()
+            .filter(|rec| rec.confirmed_at > 0)
+            .cloned()
+            .collect())
     }
 
     async fn update_totp_step(&self, user_id: i64, last_step: i64) -> Result<()> {
@@ -624,9 +995,6 @@ impl AuthStore for MemoryStore {
 
     async fn delete_totp(&self, user_id: i64) -> Result<()> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        if let Some(u) = st.users.get_mut(&user_id) {
-            u.totp_enabled = false;
-        }
         st.totps.remove(&user_id);
         Ok(())
     }
@@ -640,9 +1008,6 @@ impl AuthStore for MemoryStore {
         now_unix: i64,
     ) -> Result<PasskeyRecord> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        if !st.users.contains_key(&user_id) {
-            return Err(AuthError::NotFound);
-        }
         if st
             .passkeys
             .values()
@@ -704,6 +1069,91 @@ impl AuthStore for MemoryStore {
         }
     }
 
+    async fn delete_user_credentials(&self, user_id: i64) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        st.totps.remove(&user_id);
+        st.passkeys.retain(|_, p| p.user_id != user_id);
+        st.password_hashes.remove(&user_id);
+        st.webauthn_handles.remove(&user_id);
+        st.api_keys.retain(|_, (_, k)| k.user_id != user_id);
+        Ok(())
+    }
+
+    async fn add_api_key(&self, key: NewApiKey<'_>) -> Result<ApiKeyRecord> {
+        let NewApiKey {
+            user_id,
+            name,
+            hint,
+            key_hash,
+            scopes,
+            created_at,
+            expires_at,
+        } = key;
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if st.api_keys.values().any(|(h, _)| h == key_hash) {
+            return Err(AuthError::Conflict);
+        }
+        st.next_api_key_id += 1;
+        let rec = ApiKeyRecord {
+            id: st.next_api_key_id,
+            user_id,
+            name: name.to_string(),
+            hint: hint.to_string(),
+            scopes: scopes.to_vec(),
+            created_at,
+            last_used_at: 0,
+            expires_at,
+        };
+        st.api_keys.insert(rec.id, (*key_hash, rec.clone()));
+        Ok(rec)
+    }
+
+    async fn api_key_by_hash(&self, key_hash: &[u8; 32]) -> Result<ApiKeyRecord> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        st.api_keys
+            .values()
+            .find(|(h, _)| h == key_hash)
+            .map(|(_, k)| k.clone())
+            .ok_or(AuthError::NotFound)
+    }
+
+    async fn api_keys_by_user(&self, user_id: i64) -> Result<Vec<ApiKeyRecord>> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        let mut out: Vec<ApiKeyRecord> = st
+            .api_keys
+            .values()
+            .filter(|(_, k)| k.user_id == user_id)
+            .map(|(_, k)| k.clone())
+            .collect();
+        out.sort_by_key(|k| (k.created_at, k.id));
+        Ok(out)
+    }
+
+    async fn touch_api_key(&self, id: i64, now_unix: i64) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        match st.api_keys.get_mut(&id) {
+            Some((_, k)) => {
+                k.last_used_at = now_unix;
+                Ok(())
+            }
+            None => Err(AuthError::NotFound),
+        }
+    }
+
+    async fn delete_api_key(&self, user_id: i64, id: i64) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        match st.api_keys.get(&id) {
+            Some((_, k)) if k.user_id == user_id => {
+                st.api_keys.remove(&id);
+                Ok(())
+            }
+            _ => Err(AuthError::NotFound),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionStore for MemoryStore {
     async fn create_session(
         &self,
         user_id: i64,
@@ -711,11 +1161,9 @@ impl AuthStore for MemoryStore {
         cookie_ttl: Duration,
         idle_ttl: Duration,
         max_ttl: Duration,
+        bearer: bool,
     ) -> Result<(String, Session)> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        let u = st.users.get_mut(&user_id).ok_or(AuthError::NotFound)?;
-        u.last_login_at = now_unix;
-
         let abs_exp = now_unix + max_ttl.as_secs() as i64;
         let idle_exp = (now_unix + idle_ttl.as_secs() as i64).min(abs_exp);
         let cookie_exp = (now_unix + cookie_ttl.as_secs() as i64).min(idle_exp);
@@ -732,6 +1180,10 @@ impl AuthStore for MemoryStore {
             dbsc_id: None,
             dbsc_public_key: None,
             dbsc_alg: None,
+            bearer,
+            last_used_at: now_unix,
+            client_ip: None,
+            user_agent: None,
             prev_token_used: false,
             cookie_extended: false,
         };
@@ -746,78 +1198,63 @@ impl AuthStore for MemoryStore {
         Ok((token, sess))
     }
 
-    async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<(Session, User)> {
+    async fn session_by_token(&self, token: &str, now_unix: i64) -> Result<Session> {
         let target = hash_token(token);
         let st = self.inner.lock().expect("memory store lock poisoned");
         if let Some(entry) = st.sessions.values().find(|e| e.token_hash == target) {
-            let user = st
-                .users
-                .get(&entry.session.user_id)
-                .ok_or(AuthError::NotFound)?;
-            if user.disabled
-                || now_unix >= entry.session.expires_at
+            if now_unix >= entry.session.expires_at
                 || now_unix >= entry.session.idle_expires_at
                 || now_unix >= entry.session.absolute_expires_at
             {
                 return Err(AuthError::NotFound);
             }
-            return Ok((entry.session.clone(), user.clone()));
+            return Ok(entry.session.clone());
         }
         let entry = st
             .sessions
             .values()
             .find(|e| matches!(e.prev_token, Some((h, exp)) if h == target && now_unix < exp))
             .ok_or(AuthError::NotFound)?;
-        let user = st
-            .users
-            .get(&entry.session.user_id)
-            .ok_or(AuthError::NotFound)?;
-        if user.disabled
-            || now_unix >= entry.session.idle_expires_at
+        if now_unix >= entry.session.idle_expires_at
             || now_unix >= entry.session.absolute_expires_at
         {
             return Err(AuthError::NotFound);
         }
         let mut sess = entry.session.clone();
         sess.prev_token_used = true;
-        Ok((sess, user.clone()))
+        Ok(sess)
     }
 
-    async fn session_by_id(&self, id: &str, now_unix: i64) -> Result<(Session, User)> {
+    async fn session_by_id(&self, id: &str, now_unix: i64) -> Result<Session> {
         let st = self.inner.lock().expect("memory store lock poisoned");
-        let entry = st.sessions.get(id).ok_or(AuthError::NotFound)?;
-        let sess = &entry.session;
-        let user = st.users.get(&sess.user_id).ok_or(AuthError::NotFound)?;
-        if user.disabled
-            || now_unix >= sess.idle_expires_at
+        let sess = &st.sessions.get(id).ok_or(AuthError::NotFound)?.session;
+        if now_unix >= sess.idle_expires_at
             || now_unix >= sess.absolute_expires_at
             || (!sess.is_device_bound() && now_unix >= sess.expires_at)
         {
             return Err(AuthError::NotFound);
         }
-        Ok((sess.clone(), user.clone()))
+        Ok(sess.clone())
     }
 
-    async fn session_by_dbsc_id(&self, dbsc_id: &str, now_unix: i64) -> Result<(Session, User)> {
+    async fn session_by_dbsc_id(&self, dbsc_id: &str, now_unix: i64) -> Result<Session> {
         if dbsc_id.is_empty() {
             return Err(AuthError::NotFound);
         }
         let st = self.inner.lock().expect("memory store lock poisoned");
-        let entry = st
+        let sess = &st
             .sessions
             .values()
             .find(|e| e.session.dbsc_id.as_deref() == Some(dbsc_id))
-            .ok_or(AuthError::NotFound)?;
-        let sess = &entry.session;
-        let user = st.users.get(&sess.user_id).ok_or(AuthError::NotFound)?;
-        if user.disabled
-            || !sess.is_device_bound()
+            .ok_or(AuthError::NotFound)?
+            .session;
+        if !sess.is_device_bound()
             || now_unix >= sess.idle_expires_at
             || now_unix >= sess.absolute_expires_at
         {
             return Err(AuthError::NotFound);
         }
-        Ok((sess.clone(), user.clone()))
+        Ok(sess.clone())
     }
 
     async fn bind_session_dbsc(
@@ -859,6 +1296,7 @@ impl AuthStore for MemoryStore {
         entry.token_hash = hash_token(&new_token);
         entry.session.expires_at = cookie_exp;
         entry.session.idle_expires_at = idle_exp;
+        entry.session.last_used_at = now_unix;
         entry.session.dbsc_id = Some(random_token(16));
         entry.session.dbsc_public_key = Some(pub_key_jwk.to_vec());
         entry.session.dbsc_alg = Some(alg.to_string());
@@ -903,6 +1341,7 @@ impl AuthStore for MemoryStore {
         entry.token_hash = hash_token(&new_token);
         entry.session.expires_at = cookie_exp;
         entry.session.idle_expires_at = idle_exp;
+        entry.session.last_used_at = now_unix;
         Ok((new_token, entry.session.clone()))
     }
 
@@ -938,6 +1377,7 @@ impl AuthStore for MemoryStore {
         sess.csrf_token = random_token(32);
         sess.expires_at = cookie_exp;
         sess.idle_expires_at = idle_exp;
+        sess.last_used_at = now_unix;
         st.sessions.insert(
             sess.id.clone(),
             MemSessionEntry {
@@ -972,6 +1412,7 @@ impl AuthStore for MemoryStore {
         let new_cookie = (now_unix + cookie_ttl.as_secs() as i64).min(new_idle);
         sess.idle_expires_at = new_idle;
         sess.expires_at = new_cookie;
+        sess.last_used_at = now_unix;
         Ok(Some(new_cookie))
     }
 
@@ -988,6 +1429,7 @@ impl AuthStore for MemoryStore {
         {
             entry.session.idle_expires_at =
                 (now_unix + idle_ttl.as_secs() as i64).min(entry.session.absolute_expires_at);
+            entry.session.last_used_at = now_unix;
         }
         Ok(())
     }
@@ -1008,5 +1450,44 @@ impl AuthStore for MemoryStore {
                 && (s.is_device_bound() || now_unix < s.expires_at)
         });
         Ok(before - st.sessions.len())
+    }
+
+    async fn delete_user_sessions(&self, user_id: i64) -> Result<usize> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        let before = st.sessions.len();
+        st.sessions.retain(|_, e| e.session.user_id != user_id);
+        Ok(before - st.sessions.len())
+    }
+
+    async fn sessions_by_user(&self, user_id: i64, now_unix: i64) -> Result<Vec<Session>> {
+        let st = self.inner.lock().expect("memory store lock poisoned");
+        let mut out: Vec<Session> = st
+            .sessions
+            .values()
+            .map(|e| &e.session)
+            .filter(|s| {
+                s.user_id == user_id
+                    && now_unix < s.absolute_expires_at
+                    && now_unix < s.idle_expires_at
+                    && (s.is_device_bound() || now_unix < s.expires_at)
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    async fn set_session_client(
+        &self,
+        session_id: &str,
+        client_ip: &str,
+        user_agent: &str,
+    ) -> Result<()> {
+        let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if let Some(entry) = st.sessions.get_mut(session_id) {
+            entry.session.client_ip = Some(client_ip.to_string()).filter(|v| !v.is_empty());
+            entry.session.user_agent = Some(user_agent.to_string()).filter(|v| !v.is_empty());
+        }
+        Ok(())
     }
 }

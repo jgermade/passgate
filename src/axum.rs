@@ -1,7 +1,39 @@
+//! Axum endpoints for [`PassGate`].
+//!
+//! [`router`] mounts them all at passgate's default paths (the README's "HTTP Endpoints"), the
+//! shortcut. For paths, prefixes or middleware of the application's own, the handlers
+//! (`handle_*`) and the guards ([`require_same_origin`], [`require_user`], [`require_step_up`],
+//! [`bearer_transport`], [`session_client`]) are public: each handler's documentation names
+//! the guards it must sit behind (a handler needing the signed-in user answers 500 without [`require_user`], never
+//! serving anyone). The DBSC handlers must be served at
+//! [`crate::AuthConfig::dbsc_register_path`] and [`crate::AuthConfig::dbsc_refresh_path`]: the
+//! browser is told those paths.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use axum::{middleware, routing::{get, post}, Router};
+//! use passgate::axum::*;
+//! use passgate::{AuthStore, Mailer, PassGate};
+//!
+//! fn auth_routes<S: AuthStore + 'static, M: Mailer + 'static>(auth: Arc<PassGate<S, M>>) -> Router {
+//!     let sign_in = Router::new()
+//!         .route("/sign-in/email", post(handle_email_login::<S, M>))
+//!         .route("/sign-in/code", post(handle_code_login::<S, M>))
+//!         .route_layer(middleware::from_fn_with_state(auth.clone(), require_same_origin::<S, M>));
+//!     let account = Router::new()
+//!         .route("/me", get(handle_account::<S, M>))
+//!         .route("/sign-out", post(handle_logout::<S, M>))
+//!         .route_layer(middleware::from_fn_with_state(auth.clone(), require_user::<S, M>));
+//!     Router::new().merge(sign_in).merge(account).with_state(auth)
+//! }
+//! ```
+
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::header::{CACHE_CONTROL, COOKIE, ORIGIN, REFERER, SET_COOKIE};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -20,15 +52,32 @@ use crate::service::{
     DbscRefreshOutcome, LoginOutcome, PassGate, PasswordSignupOutcome, StartedSession,
 };
 use crate::stepup::STEP_UP_HEADER;
-use crate::store::{AuthStore, PasskeyRecord, Session, User};
+use crate::store::{ApiKeyRecord, AuthStore, PasskeyRecord, Session, User};
 
 const CSRF_HEADER: &str = "X-CSRF-Token";
+/// Request header asking a login for a bearer session (`bearer`) in place of cookies.
+pub const TRANSPORT_HEADER: &str = "X-Session-Transport";
+/// Header carrying a flow's state (`name=value`) for a native client, in place of a cookie:
+/// sent by the server where it would set the cookie (an empty value clears it), echoed by the
+/// client on the flow's next request.
+pub const FLOW_HEADER: &str = "X-PassGate-Flow";
 const CORP_HEADER: &str = "Cross-Origin-Resource-Policy";
+/// Request header carrying an API key ([`require_api_key`]); `Authorization: Bearer <key>` works
+/// too.
+pub const API_KEY_HEADER: &str = "X-API-Key";
 
 /// Authenticated session and user inserted into request extensions by [`require_user`].
 #[derive(Debug, Clone)]
 pub struct Authenticated {
     pub session: Session,
+    pub user: User,
+}
+
+/// The API key a request came with and the user it acts for, inserted into request extensions by
+/// [`require_api_key`]. Check a scope with `key.allows("…")`.
+#[derive(Debug, Clone)]
+pub struct ApiKeyAuthenticated {
+    pub key: ApiKeyRecord,
     pub user: User,
 }
 
@@ -157,8 +206,29 @@ fn check_same_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
     false
 }
 
+/// The token of an `Authorization: Bearer` header.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = raw.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+/// Whether a request is a native client's, answered with bearer tokens and flow headers in
+/// place of cookies: bearer sessions enabled, and a bearer token or `X-Session-Transport: bearer`.
+fn wants_bearer<S: AuthStore, M: Mailer>(auth: &PassGate<S, M>, headers: &HeaderMap) -> bool {
+    auth.config().bearer_sessions
+        && (bearer_token(headers).is_some()
+            || headers
+                .get(TRANSPORT_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("bearer")))
+}
+
 /// Build an Axum [`Router`] exposing all composable auth endpoints (Email+OTP,
-/// Password, TOTP, WebAuthn passkeys, 2FA, step-up, and DBSC).
+/// Password, TOTP, WebAuthn passkeys, 2FA, step-up, and DBSC) at passgate's default paths,
+/// guarded, with [`bearer_transport`]: a shortcut over the public handlers (see the module's
+/// documentation to mount them on routes of your own).
 pub fn router<S, M>(auth: Arc<PassGate<S, M>>) -> Router
 where
     S: AuthStore + 'static,
@@ -212,7 +282,9 @@ where
             delete(handle_delete_passkey::<S, M>),
         )
         .route("/api/account/password", post(handle_set_password::<S, M>))
+        .route("/api/account/email", post(handle_email_change::<S, M>))
         .route("/api/account/totp", delete(handle_delete_totp::<S, M>))
+        .route("/api/account/api-keys", post(handle_create_api_key::<S, M>))
         .layer(middleware::from_fn_with_state(
             auth.clone(),
             require_step_up::<S, M>,
@@ -234,8 +306,34 @@ where
             "/api/auth/step-up/options",
             post(handle_step_up_options::<S, M>),
         )
+        .route(
+            "/api/account/email/verify",
+            post(handle_email_change_verify::<S, M>),
+        )
+        .route("/api/account/sessions", get(handle_sessions::<S, M>))
+        .route("/api/account/api-keys", get(handle_api_keys::<S, M>))
+        .route(
+            "/api/account/api-keys/{id}",
+            delete(handle_revoke_api_key::<S, M>),
+        )
+        .route(
+            "/api/account/sessions/{id}",
+            delete(handle_revoke_session::<S, M>),
+        )
+        .route(
+            "/api/account/sessions/revoke-others",
+            post(handle_revoke_other_sessions::<S, M>),
+        )
         .route("/api/auth/step-up", post(handle_step_up::<S, M>))
         .route("/api/auth/step-up/totp", post(handle_step_up_totp::<S, M>))
+        .route(
+            "/api/auth/step-up/email",
+            post(handle_step_up_email_start::<S, M>),
+        )
+        .route(
+            "/api/auth/step-up/email/verify",
+            post(handle_step_up_email::<S, M>),
+        )
         .merge(sensitive_user)
         .layer(middleware::from_fn_with_state(
             auth.clone(),
@@ -250,7 +348,173 @@ where
         .merge(public_login)
         .merge(protected_user)
         .merge(dbsc_routes)
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            session_client::<S, M>,
+        ))
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            bearer_transport::<S, M>,
+        ))
         .with_state(auth)
+}
+
+/// Middleware serving native clients with bearer sessions ([`crate::AuthConfig::bearer_sessions`]),
+/// for requests carrying `Authorization: Bearer` or `X-Session-Transport: bearer`; others pass
+/// untouched. Applied by [`router`]; the same flows as a browser's, cookies swapped for headers:
+///
+/// - Coming in, the request's cookies are dropped (nothing ambient: no CSRF to guard against),
+///   and each `X-PassGate-Flow: name=value` header becomes a cookie for the flow's handler.
+/// - Going out, each flow cookie set becomes an `X-PassGate-Flow` header; a session started
+///   becomes a bearer session, its token in the JSON body (`token`, `expires_at`) in place of
+///   `csrf`; DBSC's registration header is dropped.
+pub async fn bearer_transport<S, M>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    mut req: Request,
+    next: Next,
+) -> Response
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    if !wants_bearer(&auth, req.headers()) {
+        return next.run(req).await;
+    }
+    let (client_ip, user_agent) = client_of(req.headers());
+    let names = auth.config().cookie_names();
+    let flow_names = [
+        &names.email_login,
+        &names.passkey,
+        &names.step_up,
+        &names.mfa,
+        &names.email_verify,
+        &names.email_change,
+        &names.step_up_email,
+    ];
+    let flows: Vec<String> = req
+        .headers()
+        .get_all(FLOW_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            let name = name.trim();
+            (flow_names.iter().any(|n| n.as_str() == name) && !value.trim().is_empty())
+                .then(|| format!("{name}={}", value.trim()))
+        })
+        .collect();
+    req.headers_mut().remove(COOKIE);
+    if !flows.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&flows.join("; "))
+    {
+        req.headers_mut().insert(COOKIE, val);
+    }
+
+    let resp = next.run(req).await;
+    let (mut parts, body) = resp.into_parts();
+    let set: Vec<String> = parts
+        .headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    parts.headers.remove(SET_COOKIE);
+    parts
+        .headers
+        .remove(HeaderName::from_static("secure-session-registration"));
+    let mut session_token = None;
+    for raw in set {
+        let Some((name, value)) = raw.split(';').next().and_then(|p| p.split_once('=')) else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name == names.session {
+            if !value.is_empty() {
+                session_token = Some(value.to_string());
+            }
+        } else if flow_names.iter().any(|n| n.as_str() == name)
+            && let Ok(val) = HeaderValue::from_str(&format!("{name}={value}"))
+        {
+            parts
+                .headers
+                .append(HeaderName::from_static("x-passgate-flow"), val);
+        }
+    }
+    let Some(token) = session_token else {
+        return Response::from_parts(parts, body);
+    };
+    let started = match auth.exchange_for_bearer(&token).await {
+        Ok(started) => started,
+        Err(err) => return map_error(err),
+    };
+    let _ = auth
+        .note_session_client(&started.session.id, &client_ip, &user_agent)
+        .await;
+    let bytes = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .unwrap_or_default();
+    let mut json = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = json.as_object_mut() {
+        obj.remove("csrf");
+        obj.insert("token".into(), started.cookie_token.into());
+        obj.insert("expires_at".into(), started.session.expires_at.into());
+    }
+    parts.headers.remove(CSRF_HEADER);
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, axum::body::Body::from(json.to_string()))
+}
+
+/// The client's IP and `User-Agent`, as a session's list shows them.
+fn client_of(headers: &HeaderMap) -> (String, String) {
+    let user_agent = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    (
+        client_ip_from_headers(headers).to_string(),
+        user_agent.to_string(),
+    )
+}
+
+/// Middleware noting the client's IP and `User-Agent` on each session a response starts or
+/// rotates ([`PassGate::note_session_client`]), for [`handle_sessions`]. Applied by [`router`]
+/// inside [`bearer_transport`]; layer it the same way on routes of your own.
+pub async fn session_client<S, M>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    req: Request,
+    next: Next,
+) -> Response
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    let (client_ip, user_agent) = client_of(req.headers());
+    let resp = next.run(req).await;
+    let name = auth.config().cookie_names().session;
+    let token = resp
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|raw| raw.split(';').next()?.split_once('='))
+        .find(|(n, v)| n.trim() == name && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_string());
+    if let Some(token) = token
+        && let Ok(sess) = auth.store().session_by_token(&token, auth.now_unix()).await
+    {
+        let _ = auth
+            .note_session_client(&sess.id, &client_ip, &user_agent)
+            .await;
+    }
+    resp
 }
 
 /// Middleware enforcing same-origin (`Origin` or `Referer`) on unauthenticated POST/DELETE endpoints.
@@ -263,7 +527,9 @@ where
     S: AuthStore + 'static,
     M: Mailer + 'static,
 {
-    if !check_same_origin(req.headers(), &auth.config().origin()) {
+    if !wants_bearer(&auth, req.headers())
+        && !check_same_origin(req.headers(), &auth.config().origin())
+    {
         return json_error(StatusCode::FORBIDDEN, "Cross-origin request blocked.");
     }
     next.run(req).await
@@ -271,6 +537,10 @@ where
 
 /// Middleware authenticating the short-lived session cookie, enforcing `Origin` + `X-CSRF-Token`
 /// on state-changing methods, and inserting [`Authenticated`] into request extensions.
+///
+/// With [`crate::AuthConfig::bearer_sessions`], an `Authorization: Bearer` header is taken
+/// instead: a bearer session's token, no cookie read, no `Origin` or CSRF check (a header the
+/// browser never sends by itself).
 pub async fn require_user<S, M>(
     State(auth): State<Arc<PassGate<S, M>>>,
     mut req: Request,
@@ -280,6 +550,16 @@ where
     S: AuthStore + 'static,
     M: Mailer + 'static,
 {
+    if auth.config().bearer_sessions
+        && let Some(token) = bearer_token(req.headers())
+    {
+        let (session, user) = match auth.authenticate_bearer(token).await {
+            Ok(pair) => pair,
+            Err(err) => return map_error(err),
+        };
+        req.extensions_mut().insert(Authenticated { session, user });
+        return next.run(req).await;
+    }
     let names = auth.config().cookie_names();
     let Some(token) = read_cookie(req.headers(), &names.session) else {
         return map_error(AuthError::Unauthenticated);
@@ -356,6 +636,70 @@ where
     next.run(req).await
 }
 
+/// Middleware for the application's own routes that scripts and other apps call with an API key
+/// (`X-API-Key: <key>`, or `Authorization: Bearer <key>`): the key's record and its user go into
+/// the request's extensions as [`ApiKeyAuthenticated`]; with no key, or one that does not work,
+/// `401`. No cookie, CSRF token or step-up: a key is its own credential. Check its scopes in
+/// the handler.
+///
+/// ```ignore
+/// let api = Router::new()
+///     .route("/api/v1/songs", get(list_songs))
+///     .layer(middleware::from_fn_with_state(auth.clone(), passgate::axum::require_api_key));
+/// ```
+pub async fn require_api_key<S, M>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    mut req: Request,
+    next: Next,
+) -> Response
+where
+    S: AuthStore + 'static,
+    M: Mailer + 'static,
+{
+    let key = req
+        .headers()
+        .get(API_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| bearer_token(req.headers()));
+    let Some(key) = key else {
+        return json_error(StatusCode::UNAUTHORIZED, "An API key is required.");
+    };
+    match auth.authenticate_api_key(key).await {
+        Ok((key, user)) => {
+            req.extensions_mut()
+                .insert(ApiKeyAuthenticated { key, user });
+            next.run(req).await
+        }
+        Err(AuthError::Unauthenticated) => {
+            json_error(StatusCode::UNAUTHORIZED, "That API key does not work.")
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+/// The language a request asks in: the body's `locale` when it says, else the first tag of
+/// `Accept-Language` (a BCP 47 tag of letters, digits and hyphens, at most 35 characters).
+fn locale_of(body: Option<&str>, headers: &HeaderMap) -> Option<String> {
+    let header = headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.split(';').next().unwrap_or_default());
+    [body, header]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|tag| {
+            !tag.is_empty()
+                && *tag != "*"
+                && tag.len() <= 35
+                && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        .map(str::to_string)
+}
+
 fn client_ip_from_headers(headers: &HeaderMap) -> &str {
     headers
         .get("x-forwarded-for")
@@ -430,13 +774,16 @@ fn login_outcome_response<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct EmailLoginReq {
+/// Body of [`handle_email_login`]: `email`, `username` or `identifier`.
+pub struct EmailLoginReq {
     #[serde(default)]
     email: String,
     #[serde(default)]
     identifier: String,
     #[serde(default)]
     username: String,
+    #[serde(default)]
+    locale: Option<String>,
 }
 
 impl EmailLoginReq {
@@ -451,13 +798,18 @@ impl EmailLoginReq {
     }
 }
 
-async fn handle_email_login<S: AuthStore, M: Mailer>(
+/// Start an email (or username) + OTP sign-in: sends the code, sets the flow cookie. Behind [`require_same_origin`].
+pub async fn handle_email_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<EmailLoginReq>,
 ) -> Response {
     let client_ip = client_ip_from_headers(&headers);
-    match auth.start_email_login(req.identifier(), client_ip).await {
+    let locale = locale_of(req.locale.as_deref(), &headers);
+    match auth
+        .start_email_login(req.identifier(), client_ip, locale.as_deref())
+        .await
+    {
         Ok((email, flow_cookie)) => {
             let names = auth.config().cookie_names();
             let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
@@ -476,7 +828,8 @@ async fn handle_email_login<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_email_cancel<S: AuthStore, M: Mailer>(
+/// Cancel a pending email OTP sign-in. Behind [`require_same_origin`].
+pub async fn handle_email_cancel<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
 ) -> Response {
     let names = auth.config().cookie_names();
@@ -489,11 +842,13 @@ async fn handle_email_cancel<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct CodeLoginReq {
+/// Body carrying a six-digit `code`.
+pub struct CodeLoginReq {
     code: String,
 }
 
-async fn handle_code_login<S: AuthStore, M: Mailer>(
+/// Verify the emailed code: starts a session or asks for a second factor. Behind [`require_same_origin`].
+pub async fn handle_code_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -528,7 +883,8 @@ async fn handle_code_login<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct PasswordLoginReq {
+/// Body of [`handle_password_login`]: `email`, `username` or `identifier`, and `password`.
+pub struct PasswordLoginReq {
     #[serde(default)]
     identifier: String,
     #[serde(default)]
@@ -550,7 +906,8 @@ impl PasswordLoginReq {
     }
 }
 
-async fn handle_password_login<S: AuthStore, M: Mailer>(
+/// Sign in with email or username and password. Behind [`require_same_origin`].
+pub async fn handle_password_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<PasswordLoginReq>,
@@ -572,7 +929,8 @@ async fn handle_password_login<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_totp_login<S: AuthStore, M: Mailer>(
+/// Standalone TOTP sign-in. Behind [`require_same_origin`].
+pub async fn handle_totp_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -590,15 +948,19 @@ async fn handle_totp_login<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct PasswordRegisterReq {
+/// Body of [`handle_password_register`]: `email` and/or `username`, and `password`.
+pub struct PasswordRegisterReq {
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
     username: Option<String>,
     password: String,
+    #[serde(default)]
+    locale: Option<String>,
 }
 
-async fn handle_password_register<S: AuthStore, M: Mailer>(
+/// Password sign-up, sending the ownership code when email verification is on. Behind [`require_same_origin`].
+pub async fn handle_password_register<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<PasswordRegisterReq>,
@@ -612,6 +974,7 @@ async fn handle_password_register<S: AuthStore, M: Mailer>(
             req.username.as_deref(),
             &req.password,
             client_ip,
+            locale_of(req.locale.as_deref(), &headers).as_deref(),
             prev_session.as_deref(),
         )
         .await
@@ -643,7 +1006,8 @@ async fn handle_password_register<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_verify_email<S: AuthStore, M: Mailer>(
+/// Verify a sign-up's ownership code and sign in. Behind [`require_same_origin`].
+pub async fn handle_verify_email<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -677,7 +1041,8 @@ async fn handle_verify_email<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
+/// Second factor: a TOTP or recovery code. Behind [`require_same_origin`].
+pub async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -704,7 +1069,8 @@ async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
+/// Second factor: send a code to the pending user's email. Behind [`require_same_origin`].
+pub async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {
@@ -713,7 +1079,11 @@ async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
         return map_error(AuthError::Unauthenticated);
     };
     let client_ip = client_ip_from_headers(&headers);
-    match auth.start_mfa_email(&mfa_cookie, client_ip).await {
+    let locale = locale_of(None, &headers);
+    match auth
+        .start_mfa_email(&mfa_cookie, client_ip, locale.as_deref())
+        .await
+    {
         Ok((email, mfa_email_cookie)) => {
             let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
             resp.headers_mut().append(
@@ -731,7 +1101,8 @@ async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_email_finish<S: AuthStore, M: Mailer>(
+/// Second factor: verify the emailed code. Behind [`require_same_origin`].
+pub async fn handle_mfa_email_finish<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
@@ -777,7 +1148,8 @@ async fn handle_mfa_email_finish<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_passkey_options<S: AuthStore, M: Mailer>(
+/// Second factor: start a passkey ceremony. Behind [`require_same_origin`].
+pub async fn handle_mfa_passkey_options<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {
@@ -803,7 +1175,8 @@ async fn handle_mfa_passkey_options<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_mfa_passkey_finish<S: AuthStore, M: Mailer>(
+/// Second factor: verify the passkey. Behind [`require_same_origin`].
+pub async fn handle_mfa_passkey_finish<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(cred): Json<PublicKeyCredential>,
@@ -842,10 +1215,11 @@ async fn handle_mfa_passkey_finish<S: AuthStore, M: Mailer>(
     resp
 }
 
-async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
+/// Start a discoverable passkey sign-in. Behind [`require_same_origin`].
+pub async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
 ) -> Response {
-    match auth.begin_passkey_login() {
+    match auth.begin_passkey_login().await {
         Ok((options, ceremony_cookie)) => {
             let names = auth.config().cookie_names();
             let mut resp = json_response(StatusCode::OK, &options);
@@ -864,7 +1238,8 @@ async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_passkey_login<S: AuthStore, M: Mailer>(
+/// Verify a passkey sign-in. Behind [`require_same_origin`].
+pub async fn handle_passkey_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
     Json(cred): Json<PublicKeyCredential>,
@@ -888,7 +1263,8 @@ async fn handle_passkey_login<S: AuthStore, M: Mailer>(
     resp
 }
 
-async fn handle_logout<S: AuthStore, M: Mailer>(
+/// Revoke the session. Behind [`require_user`].
+pub async fn handle_logout<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -921,7 +1297,8 @@ impl From<PasskeyRecord> for PasskeyView {
     }
 }
 
-async fn handle_account<S: AuthStore, M: Mailer>(
+/// The signed-in user, CSRF token, passkeys and step-up methods. Behind [`require_user`].
+pub async fn handle_account<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -933,11 +1310,16 @@ async fn handle_account<S: AuthStore, M: Mailer>(
         Ok(m) => m,
         Err(err) => return map_error(err),
     };
+    let credentials = match auth.credentials_of(&authed.user).await {
+        Ok(c) => c,
+        Err(err) => return map_error(err),
+    };
     let passkeys: Vec<PasskeyView> = list.into_iter().map(PasskeyView::from).collect();
     json_response(
         StatusCode::OK,
         &serde_json::json!({
             "user": authed.user,
+            "credentials": credentials,
             "csrf": authed.session.csrf_token,
             "device_bound": authed.session.is_device_bound(),
             "passkeys": passkeys,
@@ -947,13 +1329,15 @@ async fn handle_account<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct SetPasswordReq {
+/// Body of [`handle_set_password`].
+pub struct SetPasswordReq {
     #[serde(default)]
     current_password: Option<String>,
     new_password: String,
 }
 
-async fn handle_set_password<S: AuthStore, M: Mailer>(
+/// Set or change the password. Behind [`require_user`] and [`require_step_up`].
+pub async fn handle_set_password<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Json(req): Json<SetPasswordReq>,
@@ -988,7 +1372,95 @@ async fn handle_set_password<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_totp_setup<S: AuthStore, M: Mailer>(
+/// Request body of [`handle_email_change`].
+#[derive(Deserialize)]
+pub struct EmailChangeReq {
+    /// The address to move the account to.
+    pub email: String,
+    /// The language for the email; else the request's `Accept-Language`.
+    #[serde(default)]
+    pub locale: Option<String>,
+}
+
+/// Start changing the account's email address: a code goes to the new address. Behind
+/// [`require_user`] and [`require_step_up`]. Answers `{ "email" }`, and `409` if another
+/// account has the address.
+pub async fn handle_email_change<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    headers: HeaderMap,
+    Json(req): Json<EmailChangeReq>,
+) -> Response {
+    let client_ip = client_ip_from_headers(&headers);
+    let locale = locale_of(req.locale.as_deref(), &headers);
+    match auth
+        .start_email_change(&authed.user, &req.email, client_ip, locale.as_deref())
+        .await
+    {
+        Ok((email, flow_cookie)) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.email_change,
+                    &flow_cookie,
+                    auth.config().email_code_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+/// Finish an email change with the code sent to the new address; the session rotates. Behind
+/// [`require_user`]. Answers `{ "user", "csrf" }`.
+pub async fn handle_email_change_verify<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    headers: HeaderMap,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let secure = auth.config().secure();
+    let Some(flow_cookie) = read_cookie(&headers, &names.email_change) else {
+        return map_error(AuthError::CodeExpired);
+    };
+    match auth
+        .finish_email_change(&authed.session, &authed.user, &flow_cookie, &req.code)
+        .await
+    {
+        Ok((new_cookie, rotated, user)) => {
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "user": user, "csrf": rotated.csrf_token }),
+            );
+            let max_age = rotated.expires_at - auth.now_unix();
+            let h = resp.headers_mut();
+            h.append(
+                SET_COOKIE,
+                build_set_cookie(&names.session, &new_cookie, max_age, secure),
+            );
+            h.append(SET_COOKIE, build_clear_cookie(&names.email_change, secure));
+            if let Ok(val) = HeaderValue::from_str(&rotated.csrf_token) {
+                h.insert(HeaderName::from_static("x-csrf-token"), val);
+            }
+            resp
+        }
+        Err(err @ (AuthError::CodeExpired | AuthError::Conflict)) => {
+            let mut resp = map_error(err);
+            resp.headers_mut()
+                .append(SET_COOKIE, build_clear_cookie(&names.email_change, secure));
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+/// Generate a TOTP secret to enrol. Behind [`require_user`].
+pub async fn handle_totp_setup<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -998,7 +1470,8 @@ async fn handle_totp_setup<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_totp_confirm<S: AuthStore, M: Mailer>(
+/// Confirm TOTP enrolment, returning recovery codes. Behind [`require_user`].
+pub async fn handle_totp_confirm<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Json(req): Json<CodeLoginReq>,
@@ -1037,7 +1510,8 @@ async fn handle_totp_confirm<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_delete_totp<S: AuthStore, M: Mailer>(
+/// Disable TOTP. Behind [`require_user`] and [`require_step_up`].
+pub async fn handle_delete_totp<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -1047,7 +1521,8 @@ async fn handle_delete_totp<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
+/// Step up with a TOTP code. Behind [`require_user`].
+pub async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Json(req): Json<CodeLoginReq>,
@@ -1085,7 +1560,86 @@ async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_passkey_register_options<S: AuthStore, M: Mailer>(
+/// Step up by email code: send a code to the account's verified address. Behind
+/// [`require_user`]. Answers `{ "email" }`.
+pub async fn handle_step_up_email_start<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    headers: HeaderMap,
+) -> Response {
+    let client_ip = client_ip_from_headers(&headers);
+    let locale = locale_of(None, &headers);
+    match auth
+        .start_step_up_email(&authed.session, &authed.user, client_ip, locale.as_deref())
+        .await
+    {
+        Ok((email, flow_cookie)) => {
+            let names = auth.config().cookie_names();
+            let mut resp = json_response(StatusCode::OK, &serde_json::json!({ "email": email }));
+            resp.headers_mut().append(
+                SET_COOKIE,
+                build_set_cookie(
+                    &names.step_up_email,
+                    &flow_cookie,
+                    auth.config().email_code_ttl.as_secs() as i64,
+                    auth.config().secure(),
+                ),
+            );
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+/// Step up by email code: verify the code. Behind [`require_user`]. Answers
+/// `{ "step_up_token", "csrf" }`; the session rotates.
+pub async fn handle_step_up_email<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    headers: HeaderMap,
+    Json(req): Json<CodeLoginReq>,
+) -> Response {
+    let names = auth.config().cookie_names();
+    let secure = auth.config().secure();
+    let Some(flow_cookie) = read_cookie(&headers, &names.step_up_email) else {
+        return map_error(AuthError::CodeExpired);
+    };
+    match auth
+        .finish_step_up_email(&authed.session, &authed.user, &flow_cookie, &req.code)
+        .await
+    {
+        Ok(res) => {
+            let mut resp = json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "step_up_token": res.step_up_token,
+                    "csrf": res.session.csrf_token,
+                }),
+            );
+            let max_age = res.session.expires_at - auth.now_unix();
+            let h = resp.headers_mut();
+            h.append(
+                SET_COOKIE,
+                build_set_cookie(&names.session, &res.cookie_token, max_age, secure),
+            );
+            h.append(SET_COOKIE, build_clear_cookie(&names.step_up_email, secure));
+            if let Ok(val) = HeaderValue::from_str(&res.session.csrf_token) {
+                h.insert(HeaderName::from_static("x-csrf-token"), val);
+            }
+            resp
+        }
+        Err(err @ AuthError::CodeExpired) => {
+            let mut resp = map_error(err);
+            resp.headers_mut()
+                .append(SET_COOKIE, build_clear_cookie(&names.step_up_email, secure));
+            resp
+        }
+        Err(err) => map_error(err),
+    }
+}
+
+/// Start registering a passkey. Behind [`require_user`].
+pub async fn handle_passkey_register_options<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -1109,12 +1663,14 @@ async fn handle_passkey_register_options<S: AuthStore, M: Mailer>(
 }
 
 #[derive(Deserialize)]
-struct PasskeyNameQuery {
+/// Query of [`handle_passkey_register`]: the passkey's optional `name`.
+pub struct PasskeyNameQuery {
     #[serde(default)]
     name: String,
 }
 
-async fn handle_passkey_register<S: AuthStore, M: Mailer>(
+/// Save a passkey. Behind [`require_user`] and [`require_step_up`].
+pub async fn handle_passkey_register<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Query(q): Query<PasskeyNameQuery>,
@@ -1157,7 +1713,8 @@ async fn handle_passkey_register<S: AuthStore, M: Mailer>(
     resp
 }
 
-async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
+/// Delete a passkey (its ID the route's one path parameter). Behind [`require_user`] and [`require_step_up`].
+pub async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     Path(id): Path<i64>,
@@ -1168,7 +1725,121 @@ async fn handle_delete_passkey<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_step_up_options<S: AuthStore, M: Mailer>(
+/// The signed-in user's live sessions, newest first, the asking one marked `current`:
+/// `{"sessions": [...]}` ([`crate::SessionInfo`]). Behind [`require_user`].
+pub async fn handle_sessions<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth
+        .list_sessions(&authed.user, Some(&authed.session))
+        .await
+    {
+        Ok(sessions) => json_response(StatusCode::OK, &serde_json::json!({ "sessions": sessions })),
+        Err(err) => map_error(err),
+    }
+}
+
+/// Revoke one of the signed-in user's sessions (its ID the route's one path parameter); the
+/// asking one too, its cookie then cleared. Behind [`require_user`].
+pub async fn handle_revoke_session<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(err) = auth.revoke_user_session(&authed.user, &id).await {
+        return map_error(err);
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if id == authed.session.id && !authed.session.bearer {
+        resp.headers_mut().append(
+            SET_COOKIE,
+            build_clear_cookie(
+                &auth.config().cookie_names().session,
+                auth.config().secure(),
+            ),
+        );
+    }
+    resp
+}
+
+/// Revoke every session of the signed-in user but the asking one: `{"revoked": n}`. Behind
+/// [`require_user`].
+pub async fn handle_revoke_other_sessions<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth
+        .revoke_other_sessions(&authed.user, &authed.session)
+        .await
+    {
+        Ok(n) => json_response(StatusCode::OK, &serde_json::json!({ "revoked": n })),
+        Err(err) => map_error(err),
+    }
+}
+
+/// The signed-in user's API keys, oldest first: `{"api_keys": [...]}` ([`ApiKeyRecord`], never
+/// the keys). Behind [`require_user`].
+pub async fn handle_api_keys<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+) -> Response {
+    match auth.list_api_keys(&authed.user).await {
+        Ok(keys) => json_response(StatusCode::OK, &serde_json::json!({ "api_keys": keys })),
+        Err(err) => map_error(err),
+    }
+}
+
+/// Body of `POST /api/account/api-keys`.
+#[derive(Debug, Deserialize)]
+pub struct CreateApiKeyReq {
+    /// What it is for ("backup script").
+    pub name: String,
+    /// What it may do (the application's names); none: whatever the user may.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Days until it stops working; none: never.
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
+}
+
+/// Make an API key: `201 {"key", "api_key"}`, the key shown this once. Behind [`require_user`]
+/// and [`require_step_up`].
+pub async fn handle_create_api_key<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Json(req): Json<CreateApiKeyReq>,
+) -> Response {
+    let ttl = req
+        .expires_in_days
+        .map(|d| std::time::Duration::from_secs(u64::from(d.max(1)) * 86_400));
+    match auth
+        .create_api_key(&authed.user, &req.name, &req.scopes, ttl)
+        .await
+    {
+        Ok((key, rec)) => json_response(
+            StatusCode::CREATED,
+            &serde_json::json!({ "key": key, "api_key": rec }),
+        ),
+        Err(err) => map_error(err),
+    }
+}
+
+/// Revoke one of the signed-in user's API keys (its ID the route's one path parameter). Behind
+/// [`require_user`].
+pub async fn handle_revoke_api_key<S: AuthStore, M: Mailer>(
+    State(auth): State<Arc<PassGate<S, M>>>,
+    Extension(authed): Extension<Authenticated>,
+    Path(id): Path<i64>,
+) -> Response {
+    match auth.revoke_api_key(&authed.user, id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_error(err),
+    }
+}
+
+/// Start a passkey step-up. Behind [`require_user`].
+pub async fn handle_step_up_options<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
 ) -> Response {
@@ -1191,7 +1862,8 @@ async fn handle_step_up_options<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_step_up<S: AuthStore, M: Mailer>(
+/// Verify a passkey step-up. Behind [`require_user`].
+pub async fn handle_step_up<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
     headers: HeaderMap,
@@ -1238,7 +1910,8 @@ async fn handle_step_up<S: AuthStore, M: Mailer>(
     resp
 }
 
-async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
+/// DBSC registration, called by the browser at [`crate::AuthConfig::dbsc_register_path`].
+pub async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {
@@ -1281,7 +1954,8 @@ async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
     }
 }
 
-async fn handle_dbsc_refresh<S: AuthStore, M: Mailer>(
+/// DBSC refresh, called by the browser at [`crate::AuthConfig::dbsc_refresh_path`].
+pub async fn handle_dbsc_refresh<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     headers: HeaderMap,
 ) -> Response {

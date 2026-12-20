@@ -2,8 +2,9 @@ package passgate
 
 import (
 	"context"
-	"fmt"
-	"html"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
 	"log/slog"
 	"net/mail"
 	"strings"
@@ -11,47 +12,48 @@ import (
 	"time"
 )
 
-// EmailCode is a one-time sign-in code delivered by a Mailer.
+// CodePurpose is what a code sent by email is for, so a Mailer can word each
+// kind of email.
+type CodePurpose string
+
+const (
+	// PurposeSignIn: signing in by email code (also the zero value's meaning).
+	PurposeSignIn CodePurpose = "sign_in"
+	// PurposeSecondFactor: a second factor after the first.
+	PurposeSecondFactor CodePurpose = "second_factor"
+	// PurposeVerifyEmail: proving a new account's address (password sign-up).
+	PurposeVerifyEmail CodePurpose = "verify_email"
+	// PurposeChangeEmail: proving the address an account is changing to.
+	PurposeChangeEmail CodePurpose = "change_email"
+	// PurposeStepUp: confirming a sensitive action (step-up) by the account's address.
+	PurposeStepUp CodePurpose = "step_up"
+)
+
+// EmailCode is a one-time code delivered by a Mailer: to whom, what for, and in
+// which language the person asked for it (so each application words and
+// translates its own emails).
 type EmailCode struct {
 	To   string
 	Code string
 	TTL  time.Duration
+	// Purpose is what the code is for.
+	Purpose CodePurpose
+	// Locale is the language the request asked in (a BCP 47 tag such as "es"),
+	// when it said: the request body's "locale", or else its Accept-Language.
+	Locale string
+	// UserID is the account the code is for, when there is one already (0 for a
+	// new address signing in), to look up the person's own preferences.
+	UserID int64
 }
 
-// Mailer delivers one-time sign-in codes. Built-in implementations include
-// MemoryMailer, LogMailer, and the providers in github.com/jgermade/passgate/go/mailer
-// (Sendmail/Postfix, SMTP, Mailgun).
+// Mailer delivers the one-time codes passgate sends by email. passgate neither
+// writes nor sends emails itself: the application implements this, wording each
+// email for its Purpose and Locale and sending it however it sends mail.
+//
+// Included: LogMailer (development), MemoryMailer (tests) and SwappableMailer (to
+// change mailers while running). examples/demo has a small mailer of its own.
 type Mailer interface {
 	SendCode(ctx context.Context, msg EmailCode) error
-}
-
-// RenderedEmail holds the subject, plain-text, and HTML bodies of an OTP message.
-type RenderedEmail struct {
-	Subject string
-	Text    string
-	HTML    string
-}
-
-// RenderCodeEmail produces clean plain-text and HTML bodies for an OTP sign-in email.
-func RenderCodeEmail(appName string, msg EmailCode) RenderedEmail {
-	if strings.TrimSpace(appName) == "" {
-		appName = "passgate"
-	}
-	mins := max(int(msg.TTL.Round(time.Minute)/time.Minute), 1)
-	subject := fmt.Sprintf("Your %s sign-in code: %s", appName, msg.Code)
-	text := fmt.Sprintf("Your %s sign-in code is: %s\n\nIt expires in %d minutes.\nIf you did not request this code, you can ignore this message.\n",
-		appName, msg.Code, mins)
-	escapedApp := html.EscapeString(appName)
-	escapedCode := html.EscapeString(msg.Code)
-	htmlBody := fmt.Sprintf(
-		`<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;color:#111;line-height:1.5">`+
-			`<p>Your %s sign-in code is:</p>`+
-			`<p style="font-size:28px;font-weight:700;letter-spacing:4px;margin:16px 0">%s</p>`+
-			`<p>It expires in %d minutes. If you did not request this code, you can ignore this message.</p>`+
-			`</body></html>`,
-		escapedApp, escapedCode, mins,
-	)
-	return RenderedEmail{Subject: subject, Text: text, HTML: htmlBody}
 }
 
 // ValidateEmail normalizes and validates an email address for login.
@@ -69,6 +71,36 @@ func ValidateEmail(raw string) (string, bool) {
 		return "", false
 	}
 	return email, true
+}
+
+// SwappableMailer is a Mailer that can be replaced while the service runs (an
+// application whose mail settings change from its own settings page): every code
+// goes to the mailer set last.
+type SwappableMailer struct {
+	mu      sync.RWMutex
+	current Mailer
+}
+
+// NewSwappableMailer starts with m.
+func NewSwappableMailer(m Mailer) *SwappableMailer { return &SwappableMailer{current: m} }
+
+// Set sends every code from now on with m.
+func (s *SwappableMailer) Set(m Mailer) {
+	s.mu.Lock()
+	s.current = m
+	s.mu.Unlock()
+}
+
+// Get returns the mailer codes go to now.
+func (s *SwappableMailer) Get() Mailer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.current
+}
+
+// SendCode sends msg with the current mailer.
+func (s *SwappableMailer) SendCode(ctx context.Context, msg EmailCode) error {
+	return s.Get().SendCode(ctx, msg)
 }
 
 // MemoryMailer captures sent codes in memory (useful in tests).
@@ -104,7 +136,8 @@ func (m *MemoryMailer) All() []EmailCode {
 	return append([]EmailCode(nil), m.sent...)
 }
 
-// LogMailer writes sign-in codes to a logger (local development only).
+// LogMailer writes each code to a logger instead of sending it (local
+// development only).
 type LogMailer struct {
 	Log *slog.Logger
 }
@@ -114,7 +147,7 @@ func (l LogMailer) SendCode(_ context.Context, msg EmailCode) error {
 	if log == nil {
 		log = slog.Default()
 	}
-	log.Info("passgate sign-in code (log-only mailer)", "to", msg.To, "code", msg.Code, "ttl", msg.TTL.String())
+	log.Info("passgate code (log-only mailer)", "to", msg.To, "purpose", string(msg.Purpose), "locale", msg.Locale, "code", msg.Code, "ttl", msg.TTL.String())
 	return nil
 }
 
@@ -122,13 +155,6 @@ type emailFlow struct {
 	ID    string `json:"id"`
 	Email string `json:"e"`
 }
-
-const (
-	codeMaxAttempts   = 5
-	emailRateWindow   = 15 * time.Minute
-	emailRateMaxPerTo = 5
-	emailRateMaxPerIP = 20
-)
 
 type codeCheck int
 
@@ -138,83 +164,101 @@ const (
 	codeExpired
 )
 
-type pendingCode struct {
-	code     string
-	expires  time.Time
-	attempts int
-}
-
+// codeStore keeps one-time codes in the EphemeralStore, hashed with their flow: single-use,
+// burned after the configured wrong guesses, and limited per address and per IP.
 type codeStore struct {
-	mu      sync.Mutex
-	codes   map[string]*pendingCode
-	byEmail map[string][]time.Time
-	byIP    map[string][]time.Time
+	ephemeralUse
+	mu     sync.Mutex
+	limits RateLimits
 }
 
-func newCodeStore() *codeStore {
-	return &codeStore{
-		codes:   map[string]*pendingCode{},
-		byEmail: map[string][]time.Time{},
-		byIP:    map[string][]time.Time{},
-	}
+func (c *codeStore) setLimits(limits RateLimits) {
+	c.mu.Lock()
+	c.limits = limits
+	c.mu.Unlock()
 }
 
-func (c *codeStore) allowRequest(email, clientIP string, now time.Time) bool {
+func (c *codeStore) currentLimits() RateLimits {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cutoff := now.Add(-emailRateWindow)
-	prune := func(list []time.Time) []time.Time {
-		out := list[:0]
-		for _, t := range list {
-			if t.After(cutoff) {
-				out = append(out, t)
-			}
-		}
-		return out
-	}
-	eList := prune(c.byEmail[email])
-	ipList := prune(c.byIP[clientIP])
-	if len(eList) >= emailRateMaxPerTo || len(ipList) >= emailRateMaxPerIP {
-		c.byEmail[email] = eList
-		c.byIP[clientIP] = ipList
+	return c.limits
+}
+
+func newCodeStore(limits RateLimits) *codeStore {
+	return &codeStore{limits: limits}
+}
+
+func (c *codeStore) allowRequest(ctx context.Context, email, clientIP string, now time.Time) bool {
+	limits := c.currentLimits()
+	ok, err := c.store.Hit(ctx, "codes:ip:"+clientIP, now, limits.CodesPerIP.Window, limits.CodesPerIP.Max)
+	if err != nil {
+		c.failed("codes per ip", err)
 		return false
 	}
-	c.byEmail[email] = append(eList, now)
-	c.byIP[clientIP] = append(ipList, now)
-	return true
-}
-
-func (c *codeStore) add(flowID, code string, now time.Time, ttl time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.codes) > 1024 {
-		for k, v := range c.codes {
-			if !now.Before(v.expires) {
-				delete(c.codes, k)
-			}
-		}
+	if !ok {
+		return false
 	}
-	c.codes[flowID] = &pendingCode{code: code, expires: now.Add(ttl)}
+	ok, err = c.store.Hit(ctx, "codes:email:"+email, now, limits.CodesPerEmail.Window, limits.CodesPerEmail.Max)
+	if err != nil {
+		c.failed("codes per email", err)
+		return false
+	}
+	return ok
 }
 
-func (c *codeStore) check(flowID, candidate string, now time.Time) codeCheck {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.codes[flowID]
+// A pending code as kept: the hash of flow and code, the wrong guesses so far, its expiry.
+func encodeCode(hash [32]byte, attempts uint32, expires time.Time) []byte {
+	out := make([]byte, 0, 44)
+	out = append(out, hash[:]...)
+	out = binary.BigEndian.AppendUint32(out, attempts)
+	return binary.BigEndian.AppendUint64(out, uint64(expires.Unix()))
+}
+
+func decodeCode(raw []byte) (hash [32]byte, attempts uint32, expires time.Time, ok bool) {
+	if len(raw) != 44 {
+		return hash, 0, time.Time{}, false
+	}
+	copy(hash[:], raw[:32])
+	attempts = binary.BigEndian.Uint32(raw[32:36])
+	expires = time.Unix(int64(binary.BigEndian.Uint64(raw[36:44])), 0)
+	return hash, attempts, expires, true
+}
+
+func hashCode(flowID, code string) [32]byte {
+	return sha256.Sum256([]byte(flowID + ":" + code))
+}
+
+func (c *codeStore) add(ctx context.Context, flowID, code string, now time.Time, ttl time.Duration) {
+	expires := now.Add(ttl)
+	if err := c.store.Put(ctx, "code:"+flowID, encodeCode(hashCode(flowID, code), 0, expires), now, expires); err != nil {
+		c.failed("code", err)
+	}
+}
+
+func (c *codeStore) check(ctx context.Context, flowID, candidate string, now time.Time) codeCheck {
+	key := "code:" + flowID
+	raw, ok, err := c.store.Take(ctx, key, now)
+	if err != nil {
+		c.failed("code", err)
+		return codeExpired
+	}
 	if !ok {
 		return codeExpired
 	}
-	if !now.Before(entry.expires) {
-		delete(c.codes, flowID)
+	hash, attempts, expires, ok := decodeCode(raw)
+	if !ok {
 		return codeExpired
 	}
-	if constantTimeEq(candidate, entry.code) {
-		delete(c.codes, flowID)
+	want := hashCode(flowID, candidate)
+	if subtle.ConstantTimeCompare(hash[:], want[:]) == 1 {
 		return codeOK
 	}
-	entry.attempts++
-	if entry.attempts >= codeMaxAttempts {
-		delete(c.codes, flowID)
+	attempts++
+	if int(attempts) >= c.currentLimits().CodeAttempts {
+		return codeExpired
+	}
+	if err := c.store.Put(ctx, key, encodeCode(hash, attempts, expires), now, expires); err != nil {
+		c.failed("code", err)
 		return codeExpired
 	}
 	return codeWrong

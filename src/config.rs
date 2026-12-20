@@ -110,6 +110,66 @@ pub struct AuthConfig {
     pub dbsc_register_path: String,
     /// Path where DBSC refresh is mounted (default `"/auth/dbsc/refresh"`).
     pub dbsc_refresh_path: String,
+    /// Accept bearer sessions for native clients (default `false`): `Authorization: Bearer`
+    /// on protected routes, and logins answering `X-Session-Transport: bearer` with a token in
+    /// place of cookies (see the `axum` module).
+    pub bearer_sessions: bool,
+    /// Create an account when an unknown email address confirms a sign-in code (default
+    /// `true`). With `false` only accounts the application created (with
+    /// [`crate::UserStore::create_user`], or password sign-up when allowed) sign in: an unknown
+    /// address is answered as a known one (anti-enumeration) but gets no code.
+    pub auto_create_users: bool,
+    /// Let users make API keys for their scripts and other apps (default `false`): long-lived,
+    /// named, revocable, optionally limited to scopes ([`crate::PassGate::create_api_key`]).
+    pub api_keys: bool,
+    /// What every API key starts with (default `"pgk_"`), so one is told at a glance and found
+    /// by secret scanners: 1 to 16 of `a-z`, `0-9` and `_`.
+    pub api_key_prefix: String,
+    /// Attempt limits (defaults: 5 codes per address per 15 min, 20 per IP per hour, 5 guesses
+    /// per code, 10 failed passwords and 5 failed TOTP codes per 15 min).
+    pub rate_limits: RateLimits,
+}
+
+/// At most `max` events per sliding `window`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub max: usize,
+    pub window: Duration,
+}
+
+impl Limit {
+    /// `max` events per `window`.
+    pub const fn new(max: usize, window: Duration) -> Self {
+        Self { max, window }
+    }
+}
+
+/// The attempt limits [`crate::PassGate`] enforces, per [`AuthConfig::rate_limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimits {
+    /// Sign-in codes sent to one address.
+    pub codes_per_email: Limit,
+    /// Sign-in codes requested from one IP.
+    pub codes_per_ip: Limit,
+    /// Wrong guesses before a code is burned.
+    pub code_attempts: usize,
+    /// Failed passwords per identifier and per IP.
+    pub password_failures: Limit,
+    /// Failed TOTP codes per IP and per user.
+    pub totp_failures: Limit,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        const MIN: u64 = 60;
+        Self {
+            codes_per_email: Limit::new(5, Duration::from_secs(15 * MIN)),
+            codes_per_ip: Limit::new(20, Duration::from_secs(60 * MIN)),
+            code_attempts: 5,
+            password_failures: Limit::new(10, Duration::from_secs(15 * MIN)),
+            totp_failures: Limit::new(5, Duration::from_secs(15 * MIN)),
+        }
+    }
 }
 
 /// Resolved cookie names for all `passgate` cookies.
@@ -121,6 +181,8 @@ pub struct CookieNames {
     pub step_up: String,
     pub mfa: String,
     pub email_verify: String,
+    pub email_change: String,
+    pub step_up_email: String,
 }
 
 impl AuthConfig {
@@ -157,6 +219,11 @@ impl AuthConfig {
             dbsc_allowed_refresh_initiators: Vec::new(),
             dbsc_register_path: "/auth/dbsc/register".to_string(),
             dbsc_refresh_path: "/auth/dbsc/refresh".to_string(),
+            bearer_sessions: false,
+            auto_create_users: true,
+            api_keys: false,
+            api_key_prefix: "pgk_".to_string(),
+            rate_limits: RateLimits::default(),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -182,6 +249,17 @@ impl AuthConfig {
         if self.secret.len() < 32 {
             return Err(AuthError::InvalidConfig(
                 "secret must be at least 32 bytes".into(),
+            ));
+        }
+        if self.api_key_prefix.is_empty()
+            || self.api_key_prefix.len() > 16
+            || !self
+                .api_key_prefix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(AuthError::InvalidConfig(
+                "api_key_prefix must be 1 to 16 of a-z, 0-9 and _".into(),
             ));
         }
         if self.cookie_base_name.trim().is_empty() {
@@ -239,8 +317,26 @@ impl AuthConfig {
                 "min_password_len must be between {MIN_ALLOWED_PASSWORD_LEN} and {MAX_PASSWORD_LEN}"
             )));
         }
+        let l = &self.rate_limits;
+        for (name, limit) in [
+            ("codes_per_email", l.codes_per_email),
+            ("codes_per_ip", l.codes_per_ip),
+            ("password_failures", l.password_failures),
+            ("totp_failures", l.totp_failures),
+        ] {
+            if limit.max == 0 || limit.window.is_zero() {
+                return Err(AuthError::InvalidConfig(format!(
+                    "rate_limits.{name} needs a max and a window above zero"
+                )));
+            }
+        }
+        if l.code_attempts == 0 {
+            return Err(AuthError::InvalidConfig(
+                "rate_limits.code_attempts must be at least 1".into(),
+            ));
+        }
         for f in &self.step_up_factors {
-            if !matches!(f, Factor::Passkey | Factor::Totp) {
+            if !matches!(f, Factor::Passkey | Factor::Totp | Factor::EmailOtp) {
                 return Err(AuthError::InvalidConfig(format!(
                     "unsupported step_up factor: {}",
                     f.as_str()
@@ -336,6 +432,8 @@ impl AuthConfig {
             step_up: format!("{prefix}{base}-stepup"),
             mfa: format!("{prefix}{base}-2fa"),
             email_verify: format!("{prefix}{base}-verify"),
+            email_change: format!("{prefix}{base}-newemail"),
+            step_up_email: format!("{prefix}{base}-stepup-email"),
         }
     }
 }

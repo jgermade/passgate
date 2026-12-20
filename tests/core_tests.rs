@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
 use passgate::{
-    AuthConfig, AuthError, AuthStore, Clock, DbscRefreshOutcome, MemoryMailer, MemoryStore,
-    MockClock, PassGate,
+    AuthConfig, AuthError, Clock, DbscRefreshOutcome, Factor, Limit, MemoryMailer, MemoryStore,
+    MockClock, PassGate, SessionStore, UserStore,
 };
 
 fn test_config(url: &str) -> AuthConfig {
@@ -270,7 +270,7 @@ async fn email_otp_login_and_anti_enumeration() {
 
     // Disallowed address produces identical response without sending email.
     let (email, flow_denied) = auth
-        .start_email_login("intruder@evil.org", "1.2.3.4")
+        .start_email_login("intruder@evil.org", "1.2.3.4", None)
         .await
         .unwrap();
     assert_eq!(email, "intruder@evil.org");
@@ -282,7 +282,7 @@ async fn email_otp_login_and_anti_enumeration() {
 
     // Allowed address gets a 6-digit OTP; wrong code rejected; right code works once.
     let (_, flow) = auth
-        .start_email_login("Alice@Example.com", "1.2.3.4")
+        .start_email_login("Alice@Example.com", "1.2.3.4", None)
         .await
         .unwrap();
     let code = mailer.last().expect("email sent").code;
@@ -323,7 +323,12 @@ async fn dbsc_es256_and_rs256_lifecycle_and_stolen_cookie_revocation() {
         .with_clock(clock.clone());
 
         let user = store
-            .ensure_user("alice@example.com", clock.now_unix())
+            .create_user(
+                Some("alice@example.com"),
+                None,
+                clock.now_unix(),
+                clock.now_unix(),
+            )
             .await
             .unwrap();
         let started = auth.start_session(&user, None).await.unwrap();
@@ -462,7 +467,12 @@ async fn dbsc_wrong_key_and_expired_challenge_revoke_session_and_non_dbsc_short_
         .unwrap()
         .with_clock(clock.clone());
     let user = store
-        .ensure_user("alice@example.com", clock.now_unix())
+        .create_user(
+            Some("alice@example.com"),
+            None,
+            clock.now_unix(),
+            clock.now_unix(),
+        )
         .await
         .unwrap();
 
@@ -608,7 +618,12 @@ async fn passkey_registration_login_step_up_and_rotation() {
         .with_clock(clock.clone());
 
     let user = store
-        .ensure_user("alice@example.com", clock.now_unix())
+        .create_user(
+            Some("alice@example.com"),
+            None,
+            clock.now_unix(),
+            clock.now_unix(),
+        )
         .await
         .unwrap();
     let started = auth.start_session(&user, None).await.unwrap();
@@ -679,7 +694,7 @@ async fn passkey_registration_login_step_up_and_rotation() {
     ));
 
     // Discoverable passkey login works on a new browser, and rejects wrong origins.
-    let (login_opts, login_cookie) = auth.begin_passkey_login().unwrap();
+    let (login_opts, login_cookie) = auth.begin_passkey_login().await.unwrap();
     let wrong_origin = soft.get(
         &serde_json::to_value(&login_opts).unwrap(),
         "https://evil.example.com",
@@ -691,11 +706,562 @@ async fn passkey_registration_login_step_up_and_rotation() {
             .is_err()
     );
 
-    let (login_opts2, login_cookie2) = auth.begin_passkey_login().unwrap();
+    let (login_opts2, login_cookie2) = auth.begin_passkey_login().await.unwrap();
     let ok_login = soft.get(&serde_json::to_value(&login_opts2).unwrap(), origin, 0x05);
     let logged_in = auth
         .finish_passkey_login(&login_cookie2, &ok_login, None)
         .await
         .unwrap();
     assert_eq!(logged_in.user.id, user.id);
+}
+
+// Users kept in one store (an application's own table, say), credentials and sessions in
+// another, joined with `Stores`: sign-in, sessions and disabling work across them.
+#[tokio::test]
+async fn stores_join_users_with_sessions_kept_elsewhere() {
+    use passgate::Stores;
+    let clock = Arc::new(MockClock::from_unix(1_700_000_000));
+    let users = MemoryStore::new();
+    let user = users
+        .create_user(Some("zoe@example.com"), None, 1_700_000_000, 1_700_000_000)
+        .await
+        .unwrap();
+    let store = Arc::new(Stores::new(users, MemoryStore::new(), MemoryStore::new()));
+    let cfg = AuthConfig::new("https://app.example.com", "App", vec![7u8; 32]).unwrap();
+    let auth = PassGate::new(cfg, store.clone(), Arc::new(MemoryMailer::default()))
+        .unwrap()
+        .with_clock(clock.clone());
+
+    let started = auth.start_session(&user, None).await.unwrap();
+    let (_, signed_in) = auth
+        .authenticate_cookie(&started.cookie_token)
+        .await
+        .unwrap();
+    assert_eq!(signed_in.id, user.id);
+
+    // The application disables its user: refused from the next request.
+    store.users.set_user_disabled(user.id, true).unwrap();
+    assert!(
+        auth.authenticate_cookie(&started.cookie_token)
+            .await
+            .is_err()
+    );
+    // It deletes them: passgate forgets their sessions and credentials.
+    auth.forget_user(user.id).await.unwrap();
+    assert_eq!(
+        store.sessions.delete_user_sessions(user.id).await.unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn rate_limits_come_from_the_config() {
+    let mut cfg = test_config("https://app.example.com");
+    cfg.rate_limits.codes_per_email = Limit::new(2, Duration::from_secs(60));
+    cfg.rate_limits.code_attempts = 2;
+    let mailer = Arc::new(MemoryMailer::new());
+    let auth = PassGate::new(cfg, Arc::new(MemoryStore::new()), mailer.clone()).unwrap();
+
+    // Two codes per address, then refused.
+    auth.start_email_login("a@example.com", "1.1.1.1", None)
+        .await
+        .unwrap();
+    let (_, flow) = auth
+        .start_email_login("a@example.com", "2.2.2.2", None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.start_email_login("a@example.com", "3.3.3.3", None)
+            .await,
+        Err(AuthError::RateLimited)
+    ));
+    // Two wrong guesses burn the code.
+    let code = mailer.last().unwrap().code;
+    assert!(matches!(
+        auth.finish_email_login(&flow, "000000", None).await,
+        Err(AuthError::InvalidCode)
+    ));
+    assert!(matches!(
+        auth.finish_email_login(&flow, "000001", None).await,
+        Err(AuthError::CodeExpired)
+    ));
+    assert!(matches!(
+        auth.finish_email_login(&flow, &code, None).await,
+        Err(AuthError::CodeExpired)
+    ));
+
+    let mut bad = test_config("https://app.example.com");
+    bad.rate_limits.totp_failures = Limit::new(0, Duration::from_secs(60));
+    assert!(matches!(bad.validate(), Err(AuthError::InvalidConfig(_))));
+}
+
+#[tokio::test]
+async fn only_accounts_the_application_created_sign_in() {
+    let mut cfg = test_config("https://app.example.com");
+    cfg.auto_create_users = false;
+    let store = Arc::new(MemoryStore::new());
+    let mailer = Arc::new(MemoryMailer::new());
+    let auth = PassGate::new(cfg, store.clone(), mailer.clone()).unwrap();
+
+    // An unknown address is answered as a known one, but gets no code and no account.
+    let (email, flow) = auth
+        .start_email_login("stranger@example.com", "1.1.1.1", None)
+        .await
+        .unwrap();
+    assert_eq!(email, "stranger@example.com");
+    assert!(mailer.last().is_none());
+    assert!(
+        auth.finish_email_login(&flow, "123456", None)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        store.user_by_email("stranger@example.com").await,
+        Err(AuthError::NotFound)
+    ));
+
+    // An account the application created signs in.
+    let user = store
+        .create_user(Some("invited@example.com"), None, 0, 0)
+        .await
+        .unwrap();
+    let (_, flow) = auth
+        .start_email_login("invited@example.com", "1.1.1.1", None)
+        .await
+        .unwrap();
+    let code = mailer.last().expect("code sent").code;
+    let started = auth.finish_email_login(&flow, &code, None).await.unwrap();
+    assert_eq!(started.user.id, user.id);
+    // The code proved the address.
+    assert!(started.user.email_verified());
+}
+
+#[tokio::test]
+async fn email_changes_only_once_the_new_address_confirms() {
+    let store = Arc::new(MemoryStore::new());
+    let mailer = Arc::new(MemoryMailer::new());
+    let auth = PassGate::new(
+        test_config("https://app.example.com"),
+        store.clone(),
+        mailer.clone(),
+    )
+    .unwrap();
+    let user = store
+        .create_user(Some("old@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+    let taken = store
+        .create_user(Some("taken@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+    let started = auth.start_session(&user, None).await.unwrap();
+    let sess = started.session.clone();
+
+    // Bad, same and taken addresses are refused before any code goes out.
+    assert!(matches!(
+        auth.start_email_change(&user, "nope", "1.1.1.1", None)
+            .await,
+        Err(AuthError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        auth.start_email_change(&user, "Old@Example.com", "1.1.1.1", None)
+            .await,
+        Err(AuthError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        auth.start_email_change(&user, "taken@example.com", "1.1.1.1", None)
+            .await,
+        Err(AuthError::Conflict)
+    ));
+    assert!(mailer.last().is_none());
+
+    let (email, flow) = auth
+        .start_email_change(&user, " New@Example.com ", "1.1.1.1", Some("es"))
+        .await
+        .unwrap();
+    assert_eq!(email, "new@example.com");
+    let sent = mailer.last().expect("code sent");
+    assert_eq!(sent.to, "new@example.com");
+    assert_eq!(sent.purpose, passgate::CodePurpose::ChangeEmail);
+    assert_eq!(sent.locale.as_deref(), Some("es"));
+    assert_eq!(sent.user_id, Some(user.id));
+    // Nothing changes until the code comes back.
+    assert_eq!(
+        store.user_by_id(user.id).await.unwrap().email,
+        "old@example.com"
+    );
+
+    // Another account cannot use the flow; a wrong code does not change it.
+    assert!(matches!(
+        auth.finish_email_change(&sess, &taken, &flow, &sent.code)
+            .await,
+        Err(AuthError::CodeExpired)
+    ));
+    assert!(matches!(
+        auth.finish_email_change(&sess, &user, &flow, "000000")
+            .await,
+        Err(AuthError::InvalidCode)
+    ));
+
+    let (token, rotated, updated) = auth
+        .finish_email_change(&sess, &user, &flow, &sent.code)
+        .await
+        .unwrap();
+    assert_eq!(updated.email, "new@example.com");
+    assert!(updated.email_verified());
+    assert_ne!(rotated.id, sess.id);
+    assert!(auth.authenticate_cookie(&token).await.is_ok());
+    assert!(
+        auth.authenticate_cookie(&started.cookie_token)
+            .await
+            .is_err()
+    );
+    assert!(store.user_by_email("old@example.com").await.is_err());
+    assert_eq!(
+        store.user_by_email("new@example.com").await.unwrap().id,
+        user.id
+    );
+
+    // The store refuses an address another account has.
+    assert!(matches!(
+        store.set_user_email(user.id, "taken@example.com", 1).await,
+        Err(AuthError::Conflict)
+    ));
+}
+
+#[tokio::test]
+async fn reconfigure_takes_effect_without_a_restart() {
+    let store = Arc::new(MemoryStore::new());
+    let mailer = Arc::new(MemoryMailer::new());
+    let cfg = test_config("https://app.example.com");
+    let auth = PassGate::new(cfg.clone(), store.clone(), mailer.clone()).unwrap();
+    assert!(auth.passkeys_enabled());
+
+    // Tighter limits apply to the next request.
+    let mut next = cfg.clone();
+    next.rate_limits.codes_per_email = Limit {
+        max: 1,
+        window: Duration::from_secs(60),
+    };
+    next.passkeys_enabled = false;
+    next.cookie_base_name = "acct".into();
+    auth.reconfigure(next.clone()).unwrap();
+    assert!(!auth.passkeys_enabled());
+    assert_eq!(auth.config().cookie_names().session, "__Host-acct");
+    auth.start_email_login("a@example.com", "1.1.1.1", None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.start_email_login("a@example.com", "2.2.2.2", None)
+            .await,
+        Err(AuthError::RateLimited)
+    ));
+    assert!(matches!(
+        auth.begin_passkey_login().await,
+        Err(AuthError::NotFound)
+    ));
+
+    // The secret stays; an invalid configuration changes nothing.
+    let mut other_secret = next.clone();
+    other_secret.secret = vec![9u8; 32];
+    assert!(matches!(
+        auth.reconfigure(other_secret),
+        Err(AuthError::InvalidConfig(_))
+    ));
+    let mut invalid = next.clone();
+    invalid.primary_factors.clear();
+    assert!(auth.reconfigure(invalid).is_err());
+    assert_eq!(auth.config().cookie_names().session, "__Host-acct");
+
+    // Passkeys back on.
+    auth.reconfigure(cfg).unwrap();
+    assert!(auth.passkeys_enabled());
+    assert!(auth.begin_passkey_login().await.is_ok());
+}
+
+#[tokio::test]
+async fn tokens_of_the_application_s_own() {
+    let clock = Arc::new(MockClock::from_unix(1_700_000_000));
+    let auth = PassGate::new(
+        test_config("https://app.example.com"),
+        Arc::new(MemoryStore::new()),
+        Arc::new(MemoryMailer::new()),
+    )
+    .unwrap()
+    .with_clock(clock.clone());
+    let tok = auth.sign_token("invite", &"a@example.com", Duration::from_secs(60));
+    let email: String = auth.verify_token("invite", &tok).unwrap();
+    assert_eq!(email, "a@example.com");
+    assert!(auth.verify_token::<String>("media", &tok).is_err());
+    // A token the app signs under one of passgate's purposes is not passgate's.
+    let forged = auth.sign_token(
+        "email-login",
+        &serde_json::json!({"flow_id": "x", "email": "a@example.com"}),
+        Duration::from_secs(60),
+    );
+    assert!(
+        auth.finish_email_login(&forged, "123456", None)
+            .await
+            .is_err()
+    );
+    clock.advance(Duration::from_secs(61));
+    assert!(auth.verify_token::<String>("invite", &tok).is_err());
+}
+
+#[tokio::test]
+async fn step_up_by_email_code() {
+    let store = Arc::new(MemoryStore::new());
+    let mailer = Arc::new(MemoryMailer::new());
+    let mut cfg = test_config("https://app.example.com");
+    cfg.step_up_factors = vec![Factor::EmailOtp];
+    let auth = PassGate::new(cfg, store.clone(), mailer.clone()).unwrap();
+    let user = store
+        .create_user(Some("ana@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+    let other = store
+        .create_user(Some("bo@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+    let unverified = store
+        .create_user(Some("cy@example.com"), None, 0, 1)
+        .await
+        .unwrap();
+    let sess = auth.start_session(&user, None).await.unwrap().session;
+    let other_sess = auth.start_session(&user, None).await.unwrap().session;
+
+    // A verified address counts as enrolled: sensitive actions now ask for a step-up.
+    assert_eq!(
+        auth.available_step_up_factors(&user).await.unwrap(),
+        vec![Factor::EmailOtp]
+    );
+    assert!(matches!(
+        auth.verify_step_up(&sess, &user, None).await,
+        Err(AuthError::StepUpRequired)
+    ));
+    // An unverified one does not: no code goes to an address nobody confirmed.
+    assert!(
+        auth.available_step_up_factors(&unverified)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let unverified_sess = auth.start_session(&unverified, None).await.unwrap().session;
+    assert!(matches!(
+        auth.start_step_up_email(&unverified_sess, &unverified, "1.1.1.1", None)
+            .await,
+        Err(AuthError::Forbidden(_))
+    ));
+
+    let (email, flow) = auth
+        .start_step_up_email(&sess, &user, "1.1.1.1", Some("es"))
+        .await
+        .unwrap();
+    assert_eq!(email, "ana@example.com");
+    let sent = mailer.last().expect("code sent");
+    assert_eq!(sent.to, "ana@example.com");
+    assert_eq!(sent.purpose, passgate::CodePurpose::StepUp);
+    assert_eq!(sent.locale.as_deref(), Some("es"));
+
+    // The flow belongs to this user and this session.
+    assert!(matches!(
+        auth.finish_step_up_email(&sess, &other, &flow, &sent.code)
+            .await,
+        Err(AuthError::Unauthenticated)
+    ));
+    assert!(matches!(
+        auth.finish_step_up_email(&other_sess, &user, &flow, &sent.code)
+            .await,
+        Err(AuthError::Unauthenticated)
+    ));
+    assert!(matches!(
+        auth.finish_step_up_email(&sess, &user, &flow, "000000")
+            .await,
+        Err(AuthError::InvalidCode)
+    ));
+
+    let res = auth
+        .finish_step_up_email(&sess, &user, &flow, &sent.code)
+        .await
+        .unwrap();
+    assert_ne!(res.session.id, sess.id, "the session rotates");
+    // The code is single-use.
+    assert!(matches!(
+        auth.finish_step_up_email(&res.session, &user, &flow, &sent.code)
+            .await,
+        Err(AuthError::Unauthenticated | AuthError::CodeExpired)
+    ));
+    // The token passes once, on the rotated session.
+    auth.verify_step_up(&res.session, &user, Some(&res.step_up_token))
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.verify_step_up(&res.session, &user, Some(&res.step_up_token))
+            .await,
+        Err(AuthError::StepUpRequired)
+    ));
+
+    // Not configured, it is not offered.
+    let plain = PassGate::new(
+        test_config("https://app.example.com"),
+        store.clone(),
+        mailer.clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        plain
+            .start_step_up_email(&sess, &user, "1.1.1.1", None)
+            .await,
+        Err(AuthError::NotFound)
+    ));
+}
+
+async fn api_keys_on<S: passgate::AuthStore + 'static>(store: Arc<S>) {
+    use passgate::{AuthEvent, Credential, CredentialChange};
+    use std::sync::Mutex;
+
+    let clock = Arc::new(MockClock::from_unix(1_700_000_000));
+    let mut cfg = test_config("https://app.example.com");
+    cfg.api_keys = true;
+    cfg.api_key_prefix = "jbk_".into();
+    let heard: Arc<Mutex<Vec<AuthEvent>>> = Arc::default();
+    let log = heard.clone();
+    let auth = PassGate::new(cfg, store.clone(), Arc::new(MemoryMailer::new()))
+        .unwrap()
+        .with_clock(clock.clone())
+        .on_event(move |e| log.lock().unwrap().push(e.clone()));
+    let ana = store
+        .create_user(Some("ana@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+    let bo = store
+        .create_user(Some("bo@example.com"), None, 1, 1)
+        .await
+        .unwrap();
+
+    // Made, shown once: its prefix, a hint to tell it apart, its scopes in order, no expiry.
+    let scopes = vec!["library:write".to_string(), "library:read".to_string()];
+    let (key, rec) = auth
+        .create_api_key(&ana, " backup script ", &scopes, None)
+        .await
+        .unwrap();
+    assert!(key.starts_with("jbk_") && key.len() > 40, "{key}");
+    assert_eq!(rec.name, "backup script");
+    assert!(key.starts_with(&rec.hint) && rec.hint.len() == 10);
+    assert_eq!(rec.scopes, vec!["library:read", "library:write"]);
+    assert_eq!((rec.expires_at, rec.last_used_at), (0, 0));
+    assert_eq!(
+        heard.lock().unwrap().pop(),
+        Some(AuthEvent::CredentialChanged {
+            user_id: ana.id,
+            credential: Credential::ApiKey,
+            change: CredentialChange::Added,
+            credential_id: Some(rec.id),
+        })
+    );
+
+    // It acts for Ana, within its scopes; its use noted, at most once a minute.
+    let (found, user) = auth.authenticate_api_key(&key).await.unwrap();
+    assert_eq!((found.id, user.id), (rec.id, ana.id));
+    assert!(found.allows("library:read") && !found.allows("people:write"));
+    assert_eq!(found.last_used_at, clock.now_unix());
+    clock.advance(Duration::from_secs(30));
+    auth.authenticate_api_key(&key).await.unwrap();
+    assert_eq!(
+        auth.list_api_keys(&ana).await.unwrap()[0].last_used_at,
+        clock.now_unix() - 30
+    );
+    // A key never shows in a list; nor in its record.
+    assert!(!format!("{:?}", auth.list_api_keys(&ana).await.unwrap()).contains(&key));
+
+    // Wrong, foreign-prefixed or altered keys do not work.
+    for bad in [
+        "jbk_nope".to_string(),
+        key.replacen("jbk_", "pgk_", 1),
+        format!("{key}x"),
+    ] {
+        assert!(matches!(
+            auth.authenticate_api_key(&bad).await,
+            Err(AuthError::Unauthenticated)
+        ));
+    }
+
+    // One with no scopes reaches whatever its user may; one with a lifetime ends.
+    let (full, full_rec) = auth
+        .create_api_key(&ana, "phone", &[], Some(Duration::from_secs(3600)))
+        .await
+        .unwrap();
+    assert!(full_rec.allows("anything") && full_rec.expires_at == clock.now_unix() + 3600);
+    clock.advance(Duration::from_secs(3601));
+    assert!(matches!(
+        auth.authenticate_api_key(&full).await,
+        Err(AuthError::Unauthenticated)
+    ));
+
+    // Bad names and scopes are refused.
+    for (name, scopes) in [
+        ("", vec![]),
+        ("x", vec!["Library".to_string()]),
+        ("x", vec!["a b".to_string()]),
+    ] {
+        assert!(matches!(
+            auth.create_api_key(&ana, name, &scopes, None).await,
+            Err(AuthError::InvalidInput(_))
+        ));
+    }
+
+    // Bo cannot revoke Ana's key; Ana can, and it stops working.
+    assert!(matches!(
+        auth.revoke_api_key(&bo, rec.id).await,
+        Err(AuthError::NotFound)
+    ));
+    assert!(auth.list_api_keys(&bo).await.unwrap().is_empty());
+    auth.revoke_api_key(&ana, rec.id).await.unwrap();
+    assert!(matches!(
+        auth.authenticate_api_key(&key).await,
+        Err(AuthError::Unauthenticated)
+    ));
+    assert_eq!(auth.list_api_keys(&ana).await.unwrap().len(), 1);
+
+    // Forgetting a user takes their keys too.
+    let (bo_key, _) = auth.create_api_key(&bo, "cli", &[], None).await.unwrap();
+    auth.forget_user(bo.id).await.unwrap();
+    assert!(auth.authenticate_api_key(&bo_key).await.is_err());
+
+    // With API keys off, none is made or works.
+    let mut off = test_config("https://app.example.com");
+    off.api_key_prefix = "jbk_".into();
+    let plain = PassGate::new(off, store.clone(), Arc::new(MemoryMailer::new())).unwrap();
+    assert!(matches!(
+        plain.create_api_key(&ana, "x", &[], None).await,
+        Err(AuthError::NotFound)
+    ));
+    let (live, _) = auth.create_api_key(&ana, "live", &[], None).await.unwrap();
+    assert!(plain.authenticate_api_key(&live).await.is_err());
+}
+
+#[tokio::test]
+async fn api_keys_made_used_and_revoked() {
+    api_keys_on(Arc::new(MemoryStore::new())).await;
+    #[cfg(feature = "sqlite")]
+    {
+        let sqlite = passgate::SqliteStore::open_in_memory().unwrap();
+        api_keys_on(Arc::new(passgate::Stores::new(
+            MemoryStore::new(),
+            sqlite.clone(),
+            sqlite,
+        )))
+        .await;
+    }
+}
+
+#[test]
+fn api_key_prefix_is_checked() {
+    let mut cfg = test_config("https://app.example.com");
+    for bad in ["", "Bad_", "a-b", "seventeen_chars__"] {
+        cfg.api_key_prefix = bad.into();
+        assert!(cfg.validate().is_err(), "{bad}");
+    }
+    cfg.api_key_prefix = "jb_live_".into();
+    cfg.validate().unwrap();
 }

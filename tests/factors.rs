@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use passgate::totp::{TOTP_PERIOD_SECS, base32_decode, totp_at_step};
 use passgate::{
-    AuthConfig, AuthError, AuthStore, Clock, Factor, LoginOutcome, MemoryMailer, MemoryStore,
-    MockClock, PassGate, PasswordSignupOutcome,
+    AuthConfig, AuthError, Clock, CredentialStore, Factor, LoginOutcome, MemoryMailer, MemoryStore,
+    MockClock, PassGate, PasswordSignupOutcome, UserStore,
 };
 
 fn base_config(url: &str) -> AuthConfig {
@@ -35,6 +35,7 @@ async fn password_signup_email_verification_and_username_login() {
             Some("alice"),
             "short",
             "1.2.3.4",
+            None,
             None
         )
         .await,
@@ -48,6 +49,7 @@ async fn password_signup_email_verification_and_username_login() {
             Some("Alice_01"),
             "correct-horse-battery-staple",
             "1.2.3.4",
+            None,
             None,
         )
         .await
@@ -89,7 +91,7 @@ async fn password_signup_email_verification_and_username_login() {
     assert_eq!(started.user.email, "alice@example.com");
     assert_eq!(started.user.username.as_deref(), Some("alice_01"));
     assert!(started.user.email_verified());
-    assert!(started.user.has_password);
+    assert!(auth.credentials_of(&started.user).await.unwrap().password);
 
     // Login with email OR username both succeed.
     assert!(matches!(
@@ -130,6 +132,7 @@ async fn password_signup_email_verification_and_username_login() {
             "another-strong-password-42",
             "1.2.3.4",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -142,7 +145,10 @@ async fn password_signup_email_verification_and_username_login() {
     }
 
     // Email OTP login using username resolves the user's email and sends OTP there.
-    let (target_email, flow_cookie) = auth.start_email_login("alice_01", "9.9.9.9").await.unwrap();
+    let (target_email, flow_cookie) = auth
+        .start_email_login("alice_01", "9.9.9.9", None)
+        .await
+        .unwrap();
     assert_eq!(target_email, "alice@example.com");
     let code = mailer.all().last().unwrap().code.clone();
     let otp_session = auth
@@ -176,6 +182,7 @@ async fn password_plus_totp_2fa_recovery_and_totp_step_up() {
             None,
             "super-secure-passphrase-1",
             "1.1.1.1",
+            None,
             None,
         )
         .await
@@ -323,7 +330,12 @@ async fn standalone_totp_without_user_plus_email_2fa_and_collision_rejection() {
 
     // Provision a user and enroll TOTP.
     let user = store
-        .ensure_user("dave@example.com", clock.now_unix())
+        .create_user(
+            Some("dave@example.com"),
+            None,
+            clock.now_unix(),
+            clock.now_unix(),
+        )
         .await
         .unwrap();
     let sess = auth.start_session(&user, None).await.unwrap();
@@ -353,7 +365,10 @@ async fn standalone_totp_without_user_plus_email_2fa_and_collision_rejection() {
     };
 
     // Finish 2FA via Email OTP.
-    let (email, mfa_email_cookie) = auth.start_mfa_email(&mfa_cookie, "2.2.2.2").await.unwrap();
+    let (email, mfa_email_cookie) = auth
+        .start_mfa_email(&mfa_cookie, "2.2.2.2", None)
+        .await
+        .unwrap();
     assert_eq!(email, "dave@example.com");
     let email_code = mailer.all().last().unwrap().code.clone();
     let authed = auth
@@ -365,7 +380,12 @@ async fn standalone_totp_without_user_plus_email_2fa_and_collision_rejection() {
     // Collision test: if a second user has the exact same TOTP secret, standalone
     // TOTP login must reject safely instead of logging into the wrong account.
     let user2 = store
-        .ensure_user("eve@example.com", clock.now_unix())
+        .create_user(
+            Some("eve@example.com"),
+            None,
+            clock.now_unix(),
+            clock.now_unix(),
+        )
         .await
         .unwrap();
     let rec1 = store.totp_by_user(user.id).await.unwrap().unwrap();
@@ -405,12 +425,12 @@ async fn axum_sqlite_password_and_totp_2fa_http_flow() {
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use http_body_util::BodyExt;
-    use passgate::{STEP_UP_HEADER, SqliteStore};
+    use passgate::STEP_UP_HEADER;
     use std::collections::HashMap;
     use tower::ServiceExt;
 
     let clock = Arc::new(MockClock::from_unix(1_700_000_500));
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(sqlite_with_users());
     let mailer = Arc::new(MemoryMailer::default());
 
     let mut cfg = base_config("https://app.example.com");
@@ -635,4 +655,202 @@ async fn axum_sqlite_password_and_totp_2fa_http_flow() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+/// passgate's SQLite store for credentials and sessions, with an in-memory directory of users
+/// standing in for the application's.
+#[cfg(all(feature = "axum", feature = "sqlite"))]
+fn sqlite_with_users()
+-> passgate::Stores<passgate::MemoryStore, passgate::SqliteStore, passgate::SqliteStore> {
+    let sqlite = passgate::SqliteStore::open_in_memory().unwrap();
+    passgate::Stores::new(passgate::MemoryStore::new(), sqlite.clone(), sqlite)
+}
+
+#[tokio::test]
+async fn the_application_hears_of_sign_ins_failures_sessions_and_credentials() {
+    use passgate::{AuthEvent, Credential, CredentialChange, SessionEnd};
+    use std::sync::Mutex;
+
+    let clock = Arc::new(MockClock::from_unix(1_700_000_100));
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = base_config("https://app.example.com");
+    cfg.primary_factors = vec![Factor::Password];
+    cfg.second_factors = vec![Factor::Totp];
+    cfg.step_up_factors = vec![Factor::Totp];
+    cfg.allow_password_signup = true;
+    cfg.require_email_verification = false;
+
+    let heard: Arc<Mutex<Vec<AuthEvent>>> = Arc::default();
+    let log = heard.clone();
+    let auth = PassGate::new(cfg, store.clone(), Arc::new(MemoryMailer::default()))
+        .unwrap()
+        .with_clock(clock.clone())
+        .on_event(move |event| log.lock().unwrap().push(event.clone()));
+    let take = || std::mem::take(&mut *heard.lock().unwrap());
+
+    // A sign-up that signs in at once is a sign-in, with its password.
+    let started = match auth
+        .register_password(
+            Some("dee@example.com"),
+            None,
+            "a-long-enough-passphrase",
+            "1.1.1.1",
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    {
+        PasswordSignupOutcome::Login(LoginOutcome::Authenticated(s)) => s,
+        _ => panic!("expected a direct sign-in"),
+    };
+    let id = started.user.id;
+    assert_eq!(
+        take(),
+        vec![AuthEvent::SignedIn {
+            user_id: id,
+            session_id: started.session.id.clone(),
+            factors: vec![Factor::Password],
+            bearer: false,
+        }]
+    );
+
+    // TOTP added, then the password changed.
+    let setup = auth.begin_totp_setup(&started.user).await.unwrap();
+    let secret = base32_decode(&setup.secret).unwrap();
+    let code =
+        |clock: &MockClock| totp_at_step(&secret, clock.now_unix().div_euclid(TOTP_PERIOD_SECS));
+    let confirmed = auth
+        .confirm_totp_setup(&started.session, &started.user, &code(&clock))
+        .await
+        .unwrap();
+    let (_, sess) = auth
+        .set_password(
+            &confirmed.session,
+            &started.user,
+            Some("a-long-enough-passphrase"),
+            "another-long-passphrase",
+        )
+        .await
+        .unwrap();
+    let changed = |credential, change| AuthEvent::CredentialChanged {
+        user_id: id,
+        credential,
+        change,
+        credential_id: None,
+    };
+    assert_eq!(
+        take(),
+        vec![
+            changed(Credential::Totp, CredentialChange::Added),
+            changed(Credential::Password, CredentialChange::Changed),
+        ]
+    );
+
+    // A wrong password tells of the failure; nobody's account tells of nothing.
+    assert!(
+        auth.login_password("dee@example.com", "wrong-passphrase-123", "1.1.1.1", None)
+            .await
+            .is_err()
+    );
+    assert!(
+        auth.login_password(
+            "nobody@example.com",
+            "wrong-passphrase-123",
+            "1.1.1.1",
+            None
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        take(),
+        vec![AuthEvent::SignInFailed {
+            user_id: id,
+            factor: Factor::Password
+        }]
+    );
+
+    // Password then a wrong TOTP code, then a recovery code: both factors named.
+    let LoginOutcome::MfaRequired { mfa_cookie, .. } = auth
+        .login_password(
+            "dee@example.com",
+            "another-long-passphrase",
+            "1.1.1.1",
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a second factor");
+    };
+    assert!(
+        auth.finish_mfa_totp(&mfa_cookie, "000000", "1.1.1.1", None)
+            .await
+            .is_err()
+    );
+    let second = auth
+        .finish_mfa_totp(&mfa_cookie, &confirmed.recovery_codes[0], "1.1.1.1", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        take(),
+        vec![
+            AuthEvent::SignInFailed {
+                user_id: id,
+                factor: Factor::Totp
+            },
+            changed(Credential::RecoveryCode, CredentialChange::Used),
+            AuthEvent::SignedIn {
+                user_id: id,
+                session_id: second.session.id.clone(),
+                factors: vec![Factor::Password, Factor::Totp],
+                bearer: false,
+            },
+        ]
+    );
+
+    // A step-up, on the rotated session.
+    clock.advance(Duration::from_secs(30));
+    let stepped = auth
+        .step_up_totp(&second.session, &second.user, &code(&clock))
+        .await
+        .unwrap();
+    assert_eq!(
+        take(),
+        vec![AuthEvent::SteppedUp {
+            user_id: id,
+            session_id: stepped.session.id.clone(),
+            factor: Factor::Totp
+        }]
+    );
+
+    // Signing out of one session, then every other revoked; TOTP removed.
+    auth.revoke_session(&stepped.session).await.unwrap();
+    assert_eq!(auth.revoke_all_sessions(id).await.unwrap(), 1);
+    auth.disable_totp(&second.user).await.unwrap();
+    auth.disable_totp(&second.user).await.unwrap(); // none left: nothing to tell
+    assert_eq!(
+        take(),
+        vec![
+            AuthEvent::SessionEnded {
+                user_id: id,
+                session_id: stepped.session.id.clone(),
+                reason: SessionEnd::SignedOut
+            },
+            AuthEvent::SessionEnded {
+                user_id: id,
+                session_id: sess.id.clone(),
+                reason: SessionEnd::Revoked
+            },
+            changed(Credential::Totp, CredentialChange::Removed),
+        ]
+    );
+
+    // As JSON, its kind under "event".
+    let json = serde_json::to_value(changed(Credential::Totp, CredentialChange::Removed)).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"event": "credential_changed", "user_id": id, "credential": "totp", "change": "removed"})
+    );
 }

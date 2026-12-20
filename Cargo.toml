@@ -11,11 +11,9 @@ categories = ["authentication", "web-programming"]
 exclude = ["go/", "go.mod", "go.sum"]
 
 [features]
-default = ["axum", "sqlite"]
+default = ["axum"]
 axum = ["dep:axum", "dep:cookie", "dep:http", "dep:tower"]
 sqlite = ["dep:rusqlite"]
-smtp = ["dep:lettre"]
-mailgun = ["dep:reqwest"]
 
 [dependencies]
 aes-gcm = "0.10"
@@ -34,7 +32,12 @@ subtle = "2.6"
 thiserror = "2"
 url = "2.5"
 uuid = { version = "1", features = ["v4", "serde"] }
-webauthn-rs = { version = "0.6", features = ["resident-key-support", "conditional-ui"] }
+webauthn-rs = { version = "0.6", features = [
+    "resident-key-support",
+    "conditional-ui",
+    # The ceremonies' state is kept in the EphemeralStore, on the server, never sent to a client.
+    "danger-allow-state-serialisation",
+] }
 
 # Optional Axum HTTP adapter
 axum = { version = "0.8", optional = true }
@@ -43,13 +46,9 @@ http = { version = "1", optional = true }
 tower = { version = "0.5", optional = true }
 
 # Optional SQLite store backend
-rusqlite = { version = "0.37", features = ["bundled"], optional = true }
-
-# Optional SMTP mailer (Postfix, STARTTLS, implicit TLS, or plain local relay)
-lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1", "tokio1-rustls-tls"], optional = true }
-
-# Optional Mailgun HTTP API mailer (US & EU regions)
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "form", "charset"], optional = true }
+# A range, so a host that pins a newer rusqlite in the same build resolves one `libsqlite3-sys`
+# (it links `sqlite3`, and Cargo allows a single crate that does).
+rusqlite = { version = ">=0.37, <0.41", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -57,3 +56,7 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 serde_cbor = "0.11"
 tempfile = "3"
+
+[[example]]
+name = "demo"
+required-features = ["axum"]

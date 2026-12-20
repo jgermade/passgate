@@ -11,16 +11,22 @@
 //!
 //! ## Feature flags
 //! - `axum` *(default)*: ready-to-mount [`axum::router`], [`axum::require_user`], and [`axum::require_step_up`] middleware.
-//! - `sqlite` *(default)*: built-in [`store::sqlite::SqliteStore`] backed by bundled SQLite with automatic migrations.
-//! - `smtp`: async [`SmtpMailer`] (Postfix, STARTTLS, implicit TLS, or plain localhost relay) powered by `lettre` + `rustls`.
-//! - `mailgun`: async [`MailgunMailer`] (US & EU regions) powered by `reqwest` + `rustls`.
+//! - `sqlite`: [`store::sqlite::SqliteStore`], passgate's credentials and sessions in bundled
+//!   SQLite with automatic migrations. Storage is behind traits ([`UserStore`],
+//!   [`CredentialStore`], [`SessionStore`]); this is one implementation, not a requirement.
+//!
+//! ## Email
+//! passgate sends one-time codes through a [`Mailer`] the application provides: it neither
+//! writes nor delivers emails itself. See `examples/demo.rs` for a small one.
 
 pub mod clock;
 pub mod config;
 pub mod crypto;
 pub mod dbsc;
 pub mod email;
+pub mod ephemeral;
 pub mod error;
+pub mod events;
 pub mod passkeys;
 pub mod password;
 pub mod service;
@@ -32,26 +38,22 @@ pub mod totp;
 pub mod axum;
 
 pub use clock::{Clock, MockClock, SystemClock};
-pub use config::{AuthConfig, CookieNames, Factor};
+pub use config::{AuthConfig, CookieNames, Factor, Limit, RateLimits};
 pub use dbsc::DbscInstructions;
-pub use email::{
-    EmailCode, EmailTemplate, LogMailer, Mailer, MailerConfig, MemoryMailer, RenderedEmail,
-    SendmailMailer,
-};
+pub use email::{CodePurpose, EmailCode, LogMailer, Mailer, MemoryMailer, SwappableMailer};
+pub use ephemeral::{EphemeralStore, MemoryEphemeral};
 pub use error::{AuthError, Result};
+pub use events::{AuthEvent, Credential, CredentialChange, EventHook, SessionEnd};
 pub use service::{
-    DbscRefreshOutcome, EmailPolicy, LoginOutcome, PassGate, PasswordSignupOutcome, StartedSession,
-    StepUpResult, TotpConfirmResult, TotpSetup,
+    DbscRefreshOutcome, EmailPolicy, LoginOutcome, PassGate, PasswordSignupOutcome, SessionInfo,
+    StartedSession, StepUpResult, TotpConfirmResult, TotpSetup, UserCredentials,
 };
 pub use stepup::STEP_UP_HEADER;
 pub use store::{
-    AuthStore, MemoryStore, PasskeyRecord, Session, TotpRecord, User, normalize_email,
-    normalize_username, validate_username,
+    ApiKeyRecord, AuthStore, CredentialStore, MemoryStore, NewApiKey, PasskeyRecord, Session,
+    SessionStore, Stores, TotpRecord, User, UserStore, normalize_email, normalize_username,
+    validate_username,
 };
 
-#[cfg(feature = "mailgun")]
-pub use email::mailgun::{MailgunConfig, MailgunMailer, MailgunRegion};
-#[cfg(feature = "smtp")]
-pub use email::smtp::{SmtpConfig, SmtpMailer, SmtpTls};
 #[cfg(feature = "sqlite")]
 pub use store::sqlite::SqliteStore;

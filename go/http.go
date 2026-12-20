@@ -88,7 +88,7 @@ func (s *Service) setCookie(w http.ResponseWriter, name, value string, expires t
 		Path:     "/",
 		Expires:  expires,
 		HttpOnly: true,
-		Secure:   s.cfg.Secure(),
+		Secure:   s.conf().Secure(),
 		SameSite: http.SameSiteLaxMode,
 	}
 	if !expires.IsZero() {
@@ -109,13 +109,13 @@ func (s *Service) clearCookie(w http.ResponseWriter, name string) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   s.cfg.Secure(),
+		Secure:   s.conf().Secure(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
 func (s *Service) sameOrigin(r *http.Request) bool {
-	origin := s.cfg.Origin()
+	origin := s.conf().Origin()
 	if o := r.Header.Get("Origin"); o != "" {
 		return o == origin
 	}
@@ -139,11 +139,13 @@ func clientIP(r *http.Request) string {
 	return "unknown"
 }
 
-// RequireSameOrigin rejects cross-origin unauthenticated POST/DELETE requests.
+// RequireSameOrigin rejects cross-origin unauthenticated POST/DELETE requests
+// (a native client's, with Config.BearerSessions, carries no ambient cookie and
+// is let through: see BearerTransport).
 func (s *Service) RequireSameOrigin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-		if !s.sameOrigin(r) {
+		if !s.wantsBearer(r) && !s.sameOrigin(r) {
 			writeError(w, http.StatusForbidden, "Cross-origin request blocked.")
 			return
 		}
@@ -154,9 +156,26 @@ func (s *Service) RequireSameOrigin(next http.Handler) http.Handler {
 // RequireUser authenticates the short-lived session cookie, slides active
 // unbound sessions (re-emitting Set-Cookie), checks Origin + X-CSRF-Token on
 // state-changing methods, and attaches *Authenticated to request context.
+//
+// With Config.BearerSessions, an Authorization: Bearer header is taken instead:
+// a bearer session's token, no cookie read, no Origin or CSRF check (a header the
+// browser never sends by itself).
 func (s *Service) RequireUser(next http.Handler) http.Handler {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token := bearerToken(r); s.conf().BearerSessions && token != "" {
+			sess, user, err := s.AuthenticateBearer(r.Context(), token)
+			if err != nil {
+				s.writeAuthError(w, err)
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+			}
+			ctx := context.WithValue(r.Context(), ctxKey{}, &Authenticated{Session: sess, User: user})
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 		if skipped := r.Header.Get("Secure-Session-Skipped"); skipped != "" {
 			s.log.Warn("passgate: dbsc refresh skipped by browser", "reason", skipped, "path", r.URL.Path, "ip", clientIP(r))
 		}
@@ -208,52 +227,179 @@ func (s *Service) RequireStepUp(next http.Handler) http.Handler {
 	})
 }
 
-// Handler returns a ready-to-mount net/http handler exposing all composable auth
-// endpoints (Email+OTP, Password, TOTP, WebAuthn passkeys, 2FA, step-up, and DBSC).
+// Handlers are passgate's HTTP endpoints, each a plain http.Handler with its
+// guards already in place (same-origin, the signed-in user and CSRF, step-up,
+// BearerTransport for native clients, SessionClient noting where sessions start),
+// to mount on whatever router the application uses, at the paths it wants:
+//
+//	h := svc.Handlers()
+//	r.Post("/auth/login/email", h.EmailLogin.ServeHTTP) // chi
+//	g.POST("/auth/login/email", gin.WrapH(h.EmailLogin)) // gin
+//
+// Routes lists them with passgate's default paths, and Handler mounts those on
+// a net/http mux. Two paths are not free: DBSCRegister and DBSCRefresh must be
+// served at Config's DBSCRegisterPath and DBSCRefreshPath (the browser is told
+// those), and DeletePasskey, RevokeSession and RevokeAPIKey read the ID from the path value "id"
+// where the router sets it (net/http's patterns, chi), otherwise from the
+// path's last segment.
+type Handlers struct {
+	// Same-origin, no session: sign-in, sign-up, email verification.
+	EmailLogin, EmailCancel, CodeLogin, PasswordLogin, TOTPLogin          http.Handler
+	PasskeyLoginOptions, PasskeyLogin                                     http.Handler
+	PasswordRegister, VerifyEmail                                         http.Handler
+	MFATOTP, MFAEmailStart, MFAEmailFinish, MFAPasskeyOptions, MFAPasskey http.Handler
+
+	// The signed-in user (CSRF on state-changing methods).
+	Logout, Account, PasskeyRegisterOptions, TOTPSetup, TOTPConfirm  http.Handler
+	StepUpOptions, StepUp, StepUpTOTP, StepUpEmailStart, StepUpEmail http.Handler
+	Sessions, RevokeSession, RevokeOtherSessions, EmailChangeVerify  http.Handler
+	APIKeys, RevokeAPIKey                                            http.Handler
+
+	// The signed-in user and a recent step-up.
+	PasskeyRegister, DeletePasskey, SetPassword, DeleteTOTP, EmailChange http.Handler
+	CreateAPIKey                                                         http.Handler
+
+	// Device Bound Session Credentials, called by the browser itself.
+	DBSCRegister, DBSCRefresh http.Handler
+}
+
+// Handlers returns passgate's endpoints, guarded, for any router (see Handlers).
+func (s *Service) Handlers() Handlers {
+	t := func(h http.Handler) http.Handler { return s.BearerTransport(s.SessionClient(h)) }
+	sameOrigin := func(fn http.HandlerFunc) http.Handler { return t(s.RequireSameOrigin(fn)) }
+	user := func(fn http.HandlerFunc) http.Handler { return t(s.RequireUser(fn)) }
+	sensitive := func(fn http.HandlerFunc) http.Handler { return t(s.RequireUser(s.RequireStepUp(fn))) }
+	return Handlers{
+		EmailLogin:          sameOrigin(s.handleEmailLogin),
+		EmailCancel:         sameOrigin(s.handleEmailCancel),
+		CodeLogin:           sameOrigin(s.handleCodeLogin),
+		PasswordLogin:       sameOrigin(s.handlePasswordLogin),
+		TOTPLogin:           sameOrigin(s.handleTOTPLogin),
+		PasskeyLoginOptions: sameOrigin(s.handlePasskeyLoginOptions),
+		PasskeyLogin:        sameOrigin(s.handlePasskeyLogin),
+		PasswordRegister:    sameOrigin(s.handlePasswordRegister),
+		VerifyEmail:         sameOrigin(s.handleVerifyEmail),
+		MFATOTP:             sameOrigin(s.handleMFATOTP),
+		MFAEmailStart:       sameOrigin(s.handleMFAEmailStart),
+		MFAEmailFinish:      sameOrigin(s.handleMFAEmailFinish),
+		MFAPasskeyOptions:   sameOrigin(s.handleMFAPasskeyOptions),
+		MFAPasskey:          sameOrigin(s.handleMFAPasskeyFinish),
+
+		Logout:                 user(s.handleLogout),
+		Account:                user(s.handleAccount),
+		PasskeyRegisterOptions: user(s.handlePasskeyRegisterOptions),
+		TOTPSetup:              user(s.handleTOTPSetup),
+		TOTPConfirm:            user(s.handleTOTPConfirm),
+		StepUpOptions:          user(s.handleStepUpOptions),
+		StepUp:                 user(s.handleStepUp),
+		StepUpTOTP:             user(s.handleStepUpTOTP),
+		StepUpEmailStart:       user(s.handleStepUpEmailStart),
+		StepUpEmail:            user(s.handleStepUpEmail),
+		Sessions:               user(s.handleSessions),
+		RevokeSession:          user(s.handleRevokeSession),
+		RevokeOtherSessions:    user(s.handleRevokeOtherSessions),
+		EmailChangeVerify:      user(s.handleEmailChangeVerify),
+		APIKeys:                user(s.handleAPIKeys),
+		RevokeAPIKey:           user(s.handleRevokeAPIKey),
+
+		PasskeyRegister: sensitive(s.handlePasskeyRegister),
+		DeletePasskey:   sensitive(s.handleDeletePasskey),
+		SetPassword:     sensitive(s.handleSetPassword),
+		DeleteTOTP:      sensitive(s.handleDeleteTOTP),
+		EmailChange:     sensitive(s.handleEmailChange),
+		CreateAPIKey:    sensitive(s.handleCreateAPIKey),
+
+		DBSCRegister: t(http.HandlerFunc(s.handleDBSCRegister)),
+		DBSCRefresh:  t(http.HandlerFunc(s.handleDBSCRefresh)),
+	}
+}
+
+// Route is one endpoint at passgate's default path: Method and Path (with
+// "{id}" for a path parameter) and its guarded Handler.
+type Route struct {
+	Method  string
+	Path    string
+	Handler http.Handler
+}
+
+// Routes lists every endpoint at passgate's default paths (the README's
+// "HTTP Endpoints"), to register on any router in a loop:
+//
+//	for _, rt := range svc.Routes() {
+//		r.Method(rt.Method, rt.Path, rt.Handler) // chi
+//	}
+func (s *Service) Routes() []Route {
+	h := s.Handlers()
+	return []Route{
+		{http.MethodPost, "/api/login/email", h.EmailLogin},
+		{http.MethodDelete, "/api/login/email", h.EmailCancel},
+		{http.MethodPost, "/api/login/code", h.CodeLogin},
+		{http.MethodPost, "/api/login/password", h.PasswordLogin},
+		{http.MethodPost, "/api/login/totp", h.TOTPLogin},
+		{http.MethodPost, "/api/login/passkey/options", h.PasskeyLoginOptions},
+		{http.MethodPost, "/api/login/passkey", h.PasskeyLogin},
+
+		{http.MethodPost, "/api/login/2fa/totp", h.MFATOTP},
+		{http.MethodPost, "/api/login/2fa/email", h.MFAEmailStart},
+		{http.MethodPost, "/api/login/2fa/email/verify", h.MFAEmailFinish},
+		{http.MethodPost, "/api/login/2fa/passkey/options", h.MFAPasskeyOptions},
+		{http.MethodPost, "/api/login/2fa/passkey", h.MFAPasskey},
+
+		{http.MethodPost, "/api/register/password", h.PasswordRegister},
+		{http.MethodPost, "/api/verify-email", h.VerifyEmail},
+
+		{http.MethodPost, "/api/logout", h.Logout},
+		{http.MethodGet, "/api/account", h.Account},
+		{http.MethodPost, "/api/account/passkeys/options", h.PasskeyRegisterOptions},
+		{http.MethodPost, "/api/account/passkeys", h.PasskeyRegister},
+		{http.MethodDelete, "/api/account/passkeys/{id}", h.DeletePasskey},
+		{http.MethodPost, "/api/account/password", h.SetPassword},
+		{http.MethodPost, "/api/account/email", h.EmailChange},
+		{http.MethodPost, "/api/account/email/verify", h.EmailChangeVerify},
+		{http.MethodPost, "/api/account/totp/setup", h.TOTPSetup},
+		{http.MethodPost, "/api/account/totp/confirm", h.TOTPConfirm},
+		{http.MethodDelete, "/api/account/totp", h.DeleteTOTP},
+
+		{http.MethodGet, "/api/account/sessions", h.Sessions},
+		{http.MethodDelete, "/api/account/sessions/{id}", h.RevokeSession},
+		{http.MethodPost, "/api/account/sessions/revoke-others", h.RevokeOtherSessions},
+
+		{http.MethodGet, "/api/account/api-keys", h.APIKeys},
+		{http.MethodPost, "/api/account/api-keys", h.CreateAPIKey},
+		{http.MethodDelete, "/api/account/api-keys/{id}", h.RevokeAPIKey},
+
+		{http.MethodPost, "/api/auth/step-up/options", h.StepUpOptions},
+		{http.MethodPost, "/api/auth/step-up", h.StepUp},
+		{http.MethodPost, "/api/auth/step-up/totp", h.StepUpTOTP},
+		{http.MethodPost, "/api/auth/step-up/email", h.StepUpEmailStart},
+		{http.MethodPost, "/api/auth/step-up/email/verify", h.StepUpEmail},
+
+		{http.MethodPost, s.conf().DBSCRegisterPath, h.DBSCRegister},
+		{http.MethodPost, s.conf().DBSCRefreshPath, h.DBSCRefresh},
+	}
+}
+
+// Handler is a shortcut: every Route mounted on a net/http mux, ready to serve.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
-	sameOrigin := func(fn http.HandlerFunc) http.Handler { return s.RequireSameOrigin(fn) }
-	user := func(fn http.HandlerFunc) http.Handler { return s.RequireUser(fn) }
-	sensitive := func(fn http.HandlerFunc) http.Handler { return s.RequireUser(s.RequireStepUp(fn)) }
-
-	mux.Handle("POST /api/login/email", sameOrigin(s.handleEmailLogin))
-	mux.Handle("DELETE /api/login/email", sameOrigin(s.handleEmailCancel))
-	mux.Handle("POST /api/login/code", sameOrigin(s.handleCodeLogin))
-	mux.Handle("POST /api/login/password", sameOrigin(s.handlePasswordLogin))
-	mux.Handle("POST /api/login/totp", sameOrigin(s.handleTOTPLogin))
-	mux.Handle("POST /api/login/passkey/options", sameOrigin(s.handlePasskeyLoginOptions))
-	mux.Handle("POST /api/login/passkey", sameOrigin(s.handlePasskeyLogin))
-
-	mux.Handle("POST /api/login/2fa/totp", sameOrigin(s.handleMFATOTP))
-	mux.Handle("POST /api/login/2fa/email", sameOrigin(s.handleMFAEmailStart))
-	mux.Handle("POST /api/login/2fa/email/verify", sameOrigin(s.handleMFAEmailFinish))
-	mux.Handle("POST /api/login/2fa/passkey/options", sameOrigin(s.handleMFAPasskeyOptions))
-	mux.Handle("POST /api/login/2fa/passkey", sameOrigin(s.handleMFAPasskeyFinish))
-
-	mux.Handle("POST /api/register/password", sameOrigin(s.handlePasswordRegister))
-	mux.Handle("POST /api/verify-email", sameOrigin(s.handleVerifyEmail))
-
-	mux.Handle("POST /api/logout", user(s.handleLogout))
-	mux.Handle("GET /api/account", user(s.handleAccount))
-	mux.Handle("POST /api/account/passkeys/options", user(s.handlePasskeyRegisterOptions))
-	mux.Handle("POST /api/account/passkeys", sensitive(s.handlePasskeyRegister))
-	mux.Handle("DELETE /api/account/passkeys/{id}", sensitive(s.handleDeletePasskey))
-	mux.Handle("POST /api/account/password", sensitive(s.handleSetPassword))
-	mux.Handle("POST /api/account/totp/setup", user(s.handleTOTPSetup))
-	mux.Handle("POST /api/account/totp/confirm", user(s.handleTOTPConfirm))
-	mux.Handle("DELETE /api/account/totp", sensitive(s.handleDeleteTOTP))
-
-	mux.Handle("POST /api/auth/step-up/options", user(s.handleStepUpOptions))
-	mux.Handle("POST /api/auth/step-up", user(s.handleStepUp))
-	mux.Handle("POST /api/auth/step-up/totp", user(s.handleStepUpTOTP))
-
-	mux.HandleFunc("POST "+s.cfg.DBSCRegisterPath, s.handleDBSCRegister)
-	mux.HandleFunc("POST "+s.cfg.DBSCRefreshPath, s.handleDBSCRefresh)
+	for _, rt := range s.Routes() {
+		mux.Handle(rt.Method+" "+rt.Path, rt.Handler)
+	}
 	return mux
 }
 
+// pathID is a path parameter: the router's path value where it sets one
+// (net/http patterns, chi), else the path's last segment.
+func pathID(r *http.Request, name string) string {
+	if v := r.PathValue(name); v != "" {
+		return v
+	}
+	path := strings.TrimSuffix(r.URL.Path, "/")
+	return path[strings.LastIndex(path, "/")+1:]
+}
+
 func (s *Service) writeStartedSession(w http.ResponseWriter, started *StartedSession) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	if started.DBSCRegistrationHeader != "" {
 		w.Header().Set("Secure-Session-Registration", started.DBSCRegistrationHeader)
 	}
@@ -266,7 +412,7 @@ func (s *Service) writeStartedSession(w http.ResponseWriter, started *StartedSes
 
 func (s *Service) writeLoginOutcome(w http.ResponseWriter, outcome *LoginOutcome) {
 	if outcome.MFARequired {
-		s.setCookie(w, s.cfg.CookieNames().MFA, outcome.MFACookie, s.now().Add(s.cfg.MFAFlowTTL))
+		s.setCookie(w, s.conf().CookieNames().MFA, outcome.MFACookie, s.now().Add(s.conf().MFAFlowTTL))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"mfa_required": true,
 			"methods":      outcome.Methods,
@@ -281,6 +427,7 @@ func (s *Service) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 		Email      string `json:"email"`
 		Identifier string `json:"identifier"`
 		Username   string `json:"username"`
+		Locale     string `json:"locale"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
@@ -293,22 +440,22 @@ func (s *Service) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 	if ident == "" {
 		ident = strings.TrimSpace(req.Username)
 	}
-	email, flowCookie, err := s.StartEmailLogin(r.Context(), ident, clientIP(r))
+	email, flowCookie, err := s.StartEmailLogin(r.Context(), ident, clientIP(r), localeOf(req.Locale, r))
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().EmailLogin, flowCookie, s.now().Add(s.cfg.EmailCodeTTL))
+	s.setCookie(w, s.conf().CookieNames().EmailLogin, flowCookie, s.now().Add(s.conf().EmailCodeTTL))
 	writeJSON(w, http.StatusOK, map[string]string{"email": email})
 }
 
 func (s *Service) handleEmailCancel(w http.ResponseWriter, _ *http.Request) {
-	s.clearCookie(w, s.cfg.CookieNames().EmailLogin)
+	s.clearCookie(w, s.conf().CookieNames().EmailLogin)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Service) handleCodeLogin(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	fc, err := r.Cookie(names.EmailLogin)
 	if err != nil || fc.Value == "" {
 		s.writeAuthError(w, ErrCodeExpired)
@@ -356,7 +503,7 @@ func (s *Service) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 		ident = strings.TrimSpace(req.Username)
 	}
 	prevTok := ""
-	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
+	if sc, err := r.Cookie(s.conf().CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
 	outcome, err := s.LoginPassword(r.Context(), ident, req.Password, clientIP(r), prevTok)
@@ -376,7 +523,7 @@ func (s *Service) handleTOTPLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prevTok := ""
-	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
+	if sc, err := r.Cookie(s.conf().CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
 	outcome, err := s.LoginTOTP(r.Context(), req.Code, clientIP(r), prevTok)
@@ -392,22 +539,23 @@ func (s *Service) handlePasswordRegister(w http.ResponseWriter, r *http.Request)
 		Email    string `json:"email"`
 		Username string `json:"username"`
 		Password string `json:"password"`
+		Locale   string `json:"locale"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
 		return
 	}
 	prevTok := ""
-	if sc, err := r.Cookie(s.cfg.CookieNames().Session); err == nil {
+	if sc, err := r.Cookie(s.conf().CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
-	out, err := s.RegisterPassword(r.Context(), req.Email, req.Username, req.Password, clientIP(r), prevTok)
+	out, err := s.RegisterPassword(r.Context(), req.Email, req.Username, req.Password, clientIP(r), localeOf(req.Locale, r), prevTok)
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
 	}
 	if out.VerificationRequired {
-		s.setCookie(w, s.cfg.CookieNames().EmailVerify, out.VerifyCookie, s.now().Add(s.cfg.EmailCodeTTL))
+		s.setCookie(w, s.conf().CookieNames().EmailVerify, out.VerifyCookie, s.now().Add(s.conf().EmailCodeTTL))
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"verification_required": true,
 			"email":                 out.Email,
@@ -418,7 +566,7 @@ func (s *Service) handlePasswordRegister(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Service) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	vc, err := r.Cookie(names.EmailVerify)
 	if err != nil || vc.Value == "" {
 		s.writeAuthError(w, ErrCodeExpired)
@@ -448,7 +596,7 @@ func (s *Service) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
@@ -475,23 +623,23 @@ func (s *Service) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMFAEmailStart(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
 		return
 	}
-	email, flowCookie, err := s.StartMFAEmail(r.Context(), mc.Value, clientIP(r))
+	email, flowCookie, err := s.StartMFAEmail(r.Context(), mc.Value, clientIP(r), localeOf("", r))
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, names.EmailLogin, flowCookie, s.now().Add(s.cfg.EmailCodeTTL))
+	s.setCookie(w, names.EmailLogin, flowCookie, s.now().Add(s.conf().EmailCodeTTL))
 	writeJSON(w, http.StatusOK, map[string]string{"email": email})
 }
 
 func (s *Service) handleMFAEmailFinish(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
@@ -527,7 +675,7 @@ func (s *Service) handleMFAEmailFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMFAPasskeyOptions(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
@@ -538,12 +686,12 @@ func (s *Service) handleMFAPasskeyOptions(w http.ResponseWriter, r *http.Request
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, names.Passkey, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	s.setCookie(w, names.Passkey, cookie, s.now().Add(s.conf().PasskeyCeremonyTTL))
 	writeJSON(w, http.StatusOK, opts)
 }
 
 func (s *Service) handleMFAPasskeyFinish(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	mc, err := r.Cookie(names.MFA)
 	if err != nil || mc.Value == "" {
 		s.writeAuthError(w, ErrUnauthenticated)
@@ -574,12 +722,12 @@ func (s *Service) handlePasskeyLoginOptions(w http.ResponseWriter, _ *http.Reque
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Passkey, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	s.setCookie(w, s.conf().CookieNames().Passkey, cookie, s.now().Add(s.conf().PasskeyCeremonyTTL))
 	writeJSON(w, http.StatusOK, opts)
 }
 
 func (s *Service) handlePasskeyLogin(w http.ResponseWriter, r *http.Request) {
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	pc, err := r.Cookie(names.Passkey)
 	s.clearCookie(w, names.Passkey)
 	if err != nil || pc.Value == "" {
@@ -606,7 +754,7 @@ func (s *Service) handlePasskeyLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
 	_ = s.RevokeSession(r.Context(), a.Session)
-	s.clearCookie(w, s.cfg.CookieNames().Session)
+	s.clearCookie(w, s.conf().CookieNames().Session)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -628,8 +776,14 @@ func (s *Service) handleAccount(w http.ResponseWriter, r *http.Request) {
 	if stepUpMethods == nil {
 		stepUpMethods = []Factor{}
 	}
+	creds, err := s.CredentialsOf(r.Context(), a.User)
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":            a.User,
+		"credentials":     creds,
 		"csrf":            a.Session.CSRFToken,
 		"device_bound":    a.Session.DeviceBound(),
 		"passkeys":        passkeys,
@@ -652,9 +806,57 @@ func (s *Service) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Session, newTok, rotated.ExpiresAt)
+	s.setCookie(w, s.conf().CookieNames().Session, newTok, rotated.ExpiresAt)
 	w.Header().Set(csrfHeader, rotated.CSRFToken)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf": rotated.CSRFToken})
+}
+
+func (s *Service) handleEmailChange(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	var req struct {
+		Email  string `json:"email"`
+		Locale string `json:"locale"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	email, flowCookie, err := s.StartEmailChange(r.Context(), a.User, req.Email, clientIP(r), localeOf(req.Locale, r))
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.conf().CookieNames().EmailChange, flowCookie, s.now().Add(s.conf().EmailCodeTTL))
+	writeJSON(w, http.StatusOK, map[string]any{"email": email})
+}
+
+func (s *Service) handleEmailChangeVerify(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	names := s.conf().CookieNames()
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	fc, err := r.Cookie(names.EmailChange)
+	if err != nil || fc.Value == "" {
+		s.writeAuthError(w, ErrCodeExpired)
+		return
+	}
+	newTok, rotated, user, err := s.FinishEmailChange(r.Context(), a.Session, a.User, fc.Value, req.Code)
+	if err != nil {
+		if errors.Is(err, ErrCodeExpired) || errors.Is(err, ErrConflict) {
+			s.clearCookie(w, names.EmailChange)
+		}
+		s.writeAuthError(w, err)
+		return
+	}
+	s.clearCookie(w, names.EmailChange)
+	s.setCookie(w, names.Session, newTok, rotated.ExpiresAt)
+	w.Header().Set(csrfHeader, rotated.CSRFToken)
+	writeJSON(w, http.StatusOK, map[string]any{"user": user, "csrf": rotated.CSRFToken})
 }
 
 func (s *Service) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
@@ -681,7 +883,7 @@ func (s *Service) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
+	s.setCookie(w, s.conf().CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
 	w.Header().Set(csrfHeader, res.Session.CSRFToken)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"totp_enabled":   true,
@@ -713,7 +915,50 @@ func (s *Service) handleStepUpTOTP(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
+	s.setCookie(w, s.conf().CookieNames().Session, res.CookieToken, res.Session.ExpiresAt)
+	w.Header().Set(csrfHeader, res.Session.CSRFToken)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"step_up_token": res.StepUpToken,
+		"csrf":          res.Session.CSRFToken,
+	})
+}
+
+func (s *Service) handleStepUpEmailStart(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	email, flowCookie, err := s.StartStepUpEmail(r.Context(), a.Session, a.User, clientIP(r), localeOf("", r))
+	if err != nil {
+		s.writeAuthError(w, err)
+		return
+	}
+	s.setCookie(w, s.conf().CookieNames().StepUpEmail, flowCookie, s.now().Add(s.conf().EmailCodeTTL))
+	writeJSON(w, http.StatusOK, map[string]any{"email": email})
+}
+
+func (s *Service) handleStepUpEmail(w http.ResponseWriter, r *http.Request) {
+	a := CurrentAuth(r)
+	names := s.conf().CookieNames()
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
+		return
+	}
+	fc, err := r.Cookie(names.StepUpEmail)
+	if err != nil || fc.Value == "" {
+		s.writeAuthError(w, ErrCodeExpired)
+		return
+	}
+	res, err := s.FinishStepUpEmail(r.Context(), a.Session, a.User, fc.Value, req.Code)
+	if err != nil {
+		if errors.Is(err, ErrCodeExpired) {
+			s.clearCookie(w, names.StepUpEmail)
+		}
+		s.writeAuthError(w, err)
+		return
+	}
+	s.clearCookie(w, names.StepUpEmail)
+	s.setCookie(w, names.Session, res.CookieToken, res.Session.ExpiresAt)
 	w.Header().Set(csrfHeader, res.Session.CSRFToken)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"step_up_token": res.StepUpToken,
@@ -728,13 +973,13 @@ func (s *Service) handlePasskeyRegisterOptions(w http.ResponseWriter, r *http.Re
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().Passkey, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	s.setCookie(w, s.conf().CookieNames().Passkey, cookie, s.now().Add(s.conf().PasskeyCeremonyTTL))
 	writeJSON(w, http.StatusOK, opts)
 }
 
 func (s *Service) handlePasskeyRegister(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	pc, err := r.Cookie(names.Passkey)
 	s.clearCookie(w, names.Passkey)
 	if err != nil || pc.Value == "" {
@@ -758,7 +1003,7 @@ func (s *Service) handlePasskeyRegister(w http.ResponseWriter, r *http.Request) 
 
 func (s *Service) handleDeletePasskey(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, err := strconv.ParseInt(pathID(r, "id"), 10, 64)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid passkey ID.")
 		return
@@ -777,13 +1022,13 @@ func (s *Service) handleStepUpOptions(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, err)
 		return
 	}
-	s.setCookie(w, s.cfg.CookieNames().StepUp, cookie, s.now().Add(s.cfg.PasskeyCeremonyTTL))
+	s.setCookie(w, s.conf().CookieNames().StepUp, cookie, s.now().Add(s.conf().PasskeyCeremonyTTL))
 	writeJSON(w, http.StatusOK, opts)
 }
 
 func (s *Service) handleStepUp(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	sc, err := r.Cookie(names.StepUp)
 	s.clearCookie(w, names.StepUp)
 	if err != nil || sc.Value == "" {
@@ -810,7 +1055,7 @@ func (s *Service) handleStepUp(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleDBSCRegister(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	c, err := r.Cookie(names.Session)
 	if err != nil || c.Value == "" {
 		writeJSON(w, http.StatusUnauthorized, TerminateDBSCInstructions())
@@ -828,7 +1073,7 @@ func (s *Service) handleDBSCRegister(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleDBSCRefresh(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	names := s.cfg.CookieNames()
+	names := s.conf().CookieNames()
 	outcome := s.DBSCRefresh(r.Context(), r.Header.Get("Sec-Secure-Session-Id"), r.Header.Get("Secure-Session-Response"))
 	switch outcome.Kind {
 	case DBSCRefreshChallenge:
@@ -842,4 +1087,36 @@ func (s *Service) handleDBSCRefresh(w http.ResponseWriter, r *http.Request) {
 		s.clearCookie(w, names.Session)
 		writeJSON(w, http.StatusUnauthorized, outcome.Instructions)
 	}
+}
+
+// localeOf is the language a request asked in: the body's "locale" when it gave
+// one, else the first tag of Accept-Language. Only a well-formed tag (letters,
+// digits and hyphens, at most 35 characters) is passed on to the Mailer.
+func localeOf(fromBody string, r *http.Request) string {
+	if tag := strings.TrimSpace(fromBody); tag != "" {
+		if validLocale(tag) {
+			return tag
+		}
+		return ""
+	}
+	header := r.Header.Get("Accept-Language")
+	first, _, _ := strings.Cut(header, ",")
+	tag, _, _ := strings.Cut(first, ";")
+	tag = strings.TrimSpace(tag)
+	if tag == "*" || !validLocale(tag) {
+		return ""
+	}
+	return tag
+}
+
+func validLocale(tag string) bool {
+	if tag == "" || len(tag) > 35 {
+		return false
+	}
+	for _, c := range tag {
+		if !(c == '-' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
 }

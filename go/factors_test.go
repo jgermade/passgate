@@ -34,12 +34,12 @@ func TestPasswordSignupEmailVerificationAndUsernameLogin(t *testing.T) {
 	}
 
 	// Weak password rejected.
-	if _, err := svc.RegisterPassword(ctx, "alice@example.com", "alice", "short", "1.2.3.4", ""); !errors.Is(err, passgate.ErrInvalidInput) {
+	if _, err := svc.RegisterPassword(ctx, "alice@example.com", "alice", "short", "1.2.3.4", "", ""); !errors.Is(err, passgate.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for weak password, got %v", err)
 	}
 
 	// Sign up with email + username + password -> requires email ownership OTP.
-	signup, err := svc.RegisterPassword(ctx, "Alice@Example.com", "Alice_01", "correct-horse-battery-staple", "1.2.3.4", "")
+	signup, err := svc.RegisterPassword(ctx, "Alice@Example.com", "Alice_01", "correct-horse-battery-staple", "1.2.3.4", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestPasswordSignupEmailVerificationAndUsernameLogin(t *testing.T) {
 	}
 
 	// Username-only signup (no email) works immediately without email verification.
-	unameOnly, err := svc.RegisterPassword(ctx, "", "bob_ops", "another-strong-password-42", "1.2.3.4", "")
+	unameOnly, err := svc.RegisterPassword(ctx, "", "bob_ops", "another-strong-password-42", "1.2.3.4", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestPasswordSignupEmailVerificationAndUsernameLogin(t *testing.T) {
 	}
 
 	// Email OTP login using username resolves the user's email and sends OTP there.
-	targetEmail, flowCookie, err := svc.StartEmailLogin(ctx, "alice_01", "9.9.9.9")
+	targetEmail, flowCookie, err := svc.StartEmailLogin(ctx, "alice_01", "9.9.9.9", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestPasswordPlusTOTP2FARecoveryAndStepUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	signup, err := svc.RegisterPassword(ctx, "carol@example.com", "", "super-secure-passphrase-1", "1.1.1.1", "")
+	signup, err := svc.RegisterPassword(ctx, "carol@example.com", "", "super-secure-passphrase-1", "1.1.1.1", "", "")
 	if err != nil || signup.Login == nil || signup.Login.Session == nil {
 		t.Fatalf("signup failed: %v %+v", err, signup)
 	}
@@ -242,7 +242,7 @@ func TestStandaloneTOTPWithoutUserPlusEmail2FAAndCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	user, err := store.EnsureUser(ctx, "dave@example.com", now)
+	user, err := store.CreateUser(ctx, "dave@example.com", "", now.Unix(), now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestStandaloneTOTPWithoutUserPlusEmail2FAAndCollision(t *testing.T) {
 		t.Fatalf("expected EmailOTP 2FA, got %+v", out)
 	}
 
-	email, mfaEmailCookie, err := svc.StartMFAEmail(ctx, out.MFACookie, "2.2.2.2")
+	email, mfaEmailCookie, err := svc.StartMFAEmail(ctx, out.MFACookie, "2.2.2.2", "")
 	if err != nil || email != "dave@example.com" {
 		t.Fatalf("StartMFAEmail failed: %v %q", err, email)
 	}
@@ -282,7 +282,7 @@ func TestStandaloneTOTPWithoutUserPlusEmail2FAAndCollision(t *testing.T) {
 	}
 
 	// Collision test: two users with the same TOTP secret -> standalone TOTP rejects safely.
-	user2, _ := store.EnsureUser(ctx, "eve@example.com", now)
+	user2, _ := store.CreateUser(ctx, "eve@example.com", "", now.Unix(), now)
 	rec1, _ := store.TOTPByUser(ctx, user.ID)
 	_ = store.SetTOTPPending(ctx, user2.ID, rec1.SecretEnc)
 	_ = store.ConfirmTOTP(ctx, user2.ID, now.Unix(), step1, nil)
@@ -306,11 +306,12 @@ func TestStandaloneTOTPWithoutUserPlusEmail2FAAndCollision(t *testing.T) {
 
 func TestHTTPSQLitePasswordAndTOTP2FAFlow(t *testing.T) {
 	now := time.Unix(1_700_000_500, 0)
-	store, err := sqlite.OpenInMemory()
+	sq, err := sqlite.OpenInMemory()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
+	defer func() { _ = sq.Close() }()
+	store := passgate.Stores{UserStore: passgate.NewMemoryStore(), CredentialStore: sq, SessionStore: sq}
 	mailer := &passgate.MemoryMailer{}
 
 	cfg := passgate.DefaultConfig("https://app.example.com", "PassGate Test", bytes.Repeat([]byte{0xCD}, 32))

@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -11,6 +10,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::crypto::hash_token;
+use crate::ephemeral::EphemeralStore;
 use crate::error::{AuthError, Result};
 
 type HmacSha1 = Hmac<Sha1>;
@@ -234,51 +234,61 @@ pub fn decrypt_secret(app_secret: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
         .map_err(|_| AuthError::Store("failed to decrypt TOTP secret".into()))
 }
 
-/// Sliding-window rate limiter for password and TOTP login attempts.
+/// Sliding-window limit on failed password and TOTP attempts, counted in the [`EphemeralStore`]
+/// under its own prefix.
 pub struct AttemptLimiter {
-    window_secs: i64,
-    max_attempts: usize,
-    hits: Mutex<HashMap<String, Vec<i64>>>,
+    prefix: &'static str,
+    window_secs: AtomicI64,
+    max_attempts: AtomicUsize,
 }
 
 impl AttemptLimiter {
-    pub fn new(max_attempts: usize, window_secs: i64) -> Self {
+    /// A limit of `max_attempts` failures per `window_secs`, its keys under `prefix`.
+    pub fn new(prefix: &'static str, max_attempts: usize, window_secs: i64) -> Self {
         Self {
-            window_secs,
-            max_attempts,
-            hits: Mutex::new(HashMap::new()),
+            prefix,
+            window_secs: AtomicI64::new(window_secs),
+            max_attempts: AtomicUsize::new(max_attempts),
         }
     }
 
-    /// Returns `true` if `key` is currently under the failure threshold.
-    pub fn is_allowed(&self, key: &str, now_unix: i64) -> bool {
-        let mut map = self.hits.lock().expect("limiter lock poisoned");
-        let cutoff = now_unix - self.window_secs;
-        let Some(entries) = map.get_mut(key) else {
-            return true;
-        };
-        entries.retain(|&t| t > cutoff);
-        entries.len() < self.max_attempts
+    /// Change the limit; attempts already counted keep counting.
+    pub fn set_limit(&self, max_attempts: usize, window_secs: i64) {
+        self.max_attempts.store(max_attempts, Ordering::Relaxed);
+        self.window_secs.store(window_secs, Ordering::Relaxed);
+    }
+
+    fn key(&self, key: &str) -> String {
+        format!("{}{key}", self.prefix)
+    }
+
+    /// Whether `key` is currently under the failure threshold.
+    pub async fn is_allowed(
+        &self,
+        eph: &dyn EphemeralStore,
+        key: &str,
+        now_unix: i64,
+    ) -> Result<bool> {
+        let window = self.window_secs.load(Ordering::Relaxed);
+        Ok(eph.hits(&self.key(key), now_unix, window).await?
+            < self.max_attempts.load(Ordering::Relaxed))
     }
 
     /// Record a failed attempt for `key`.
-    pub fn record_failure(&self, key: &str, now_unix: i64) {
-        let mut map = self.hits.lock().expect("limiter lock poisoned");
-        let cutoff = now_unix - self.window_secs;
-        if map.len() > 2048 {
-            map.retain(|_, v| {
-                v.retain(|&t| t > cutoff);
-                !v.is_empty()
-            });
-        }
-        let entries = map.entry(key.to_string()).or_default();
-        entries.retain(|&t| t > cutoff);
-        entries.push(now_unix);
+    pub async fn record_failure(
+        &self,
+        eph: &dyn EphemeralStore,
+        key: &str,
+        now_unix: i64,
+    ) -> Result<()> {
+        let window = self.window_secs.load(Ordering::Relaxed);
+        eph.hit(&self.key(key), now_unix, window, usize::MAX)
+            .await?;
+        Ok(())
     }
 
-    /// Reset failure counter for `key` on successful authentication.
-    pub fn reset(&self, key: &str) {
-        let mut map = self.hits.lock().expect("limiter lock poisoned");
-        map.remove(key);
+    /// Reset the failure count for `key` on successful authentication.
+    pub async fn reset(&self, eph: &dyn EphemeralStore, key: &str) -> Result<()> {
+        eph.clear(&self.key(key)).await
     }
 }

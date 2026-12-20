@@ -307,7 +307,7 @@ func TestEmailOTPLoginAndAntiEnumeration(t *testing.T) {
 	}
 
 	// Disallowed email returns identical shape without sending an email.
-	email, flowDenied, err := svc.StartEmailLogin(ctx, "intruder@evil.org", "1.2.3.4")
+	email, flowDenied, err := svc.StartEmailLogin(ctx, "intruder@evil.org", "1.2.3.4", "")
 	if err != nil || email != "intruder@evil.org" {
 		t.Fatalf("disallowed start = %q, %v", email, err)
 	}
@@ -319,7 +319,7 @@ func TestEmailOTPLoginAndAntiEnumeration(t *testing.T) {
 	}
 
 	// Allowed address receives a 6-digit OTP; wrong code fails; right code works once.
-	_, flow, err := svc.StartEmailLogin(ctx, "Alice@Example.com", "1.2.3.4")
+	_, flow, err := svc.StartEmailLogin(ctx, "Alice@Example.com", "1.2.3.4", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +356,7 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			u, _ := store.EnsureUser(ctx, "alice@example.com", clk.Now())
+			u, _ := store.CreateUser(ctx, "alice@example.com", "", clk.Now().Unix(), clk.Now())
 			started, err := svc.StartSession(ctx, u, "")
 			if err != nil {
 				t.Fatal(err)
@@ -436,7 +436,7 @@ func TestDBSCLifecycleGraceWindowCachedChallengeAndRevocation(t *testing.T) {
 			if term := svc.DBSCRefresh(ctx, dbscID, replayProof); term.Kind != passgate.DBSCRefreshTerminated {
 				t.Fatalf("excessive stale retries not terminated: %+v", term)
 			}
-			if _, _, err := store.SessionByDBSCID(ctx, dbscID, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
+			if _, err := store.SessionByDBSCID(ctx, dbscID, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
 				t.Fatalf("session survived revocation: %v", err)
 			}
 		})
@@ -455,7 +455,7 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, _ := store.EnsureUser(ctx, "alice@example.com", clk.Now())
+	u, _ := store.CreateUser(ctx, "alice@example.com", "", clk.Now().Unix(), clk.Now())
 
 	// Idle non-DBSC session expires after 10m of inactivity.
 	idle, _ := svc.StartSession(ctx, u, "")
@@ -494,7 +494,7 @@ func TestNonDBSCSlidingAbsoluteCapAndStolenCookieRevocation(t *testing.T) {
 	if badOut.Kind != passgate.DBSCRefreshTerminated {
 		t.Fatalf("wrong key not terminated: %+v", badOut)
 	}
-	if _, _, err := store.SessionByDBSCID(ctx, inst.SessionIdentifier, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
+	if _, err := store.SessionByDBSCID(ctx, inst.SessionIdentifier, clk.Now()); !errors.Is(err, passgate.ErrNotFound) {
 		t.Fatalf("DBSC key survived wrong-key attempt: %v", err)
 	}
 }
