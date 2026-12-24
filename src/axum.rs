@@ -44,6 +44,7 @@ use cookie::{Cookie, SameSite};
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
+use crate::config::AuthConfig;
 use crate::crypto::ct_eq;
 use crate::dbsc::DbscInstructions;
 use crate::email::Mailer;
@@ -172,23 +173,31 @@ fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn build_set_cookie(name: &str, value: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
+fn same_site(cfg: &AuthConfig) -> SameSite {
+    if cfg.same_site_strict {
+        SameSite::Strict
+    } else {
+        SameSite::Lax
+    }
+}
+
+fn build_set_cookie(name: &str, value: &str, max_age_secs: i64, cfg: &AuthConfig) -> HeaderValue {
     let cookie = Cookie::build((name.to_string(), value.to_string()))
         .path("/")
         .http_only(true)
-        .secure(secure)
-        .same_site(SameSite::Lax)
+        .secure(cfg.secure())
+        .same_site(same_site(cfg))
         .max_age(CookieDuration::seconds(max_age_secs.max(1)))
         .build();
     HeaderValue::from_str(&cookie.to_string()).expect("valid Set-Cookie header")
 }
 
-fn build_clear_cookie(name: &str, secure: bool) -> HeaderValue {
+fn build_clear_cookie(name: &str, cfg: &AuthConfig) -> HeaderValue {
     let cookie = Cookie::build((name.to_string(), String::new()))
         .path("/")
         .http_only(true)
-        .secure(secure)
-        .same_site(SameSite::Lax)
+        .secure(cfg.secure())
+        .same_site(same_site(cfg))
         .max_age(CookieDuration::seconds(0))
         .build();
     HeaderValue::from_str(&cookie.to_string()).expect("valid clear Set-Cookie header")
@@ -570,7 +579,7 @@ where
             let mut resp = map_error(err);
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_clear_cookie(&names.session, auth.config().secure()),
+                build_clear_cookie(&names.session, &auth.config()),
             );
             return resp;
         }
@@ -601,7 +610,7 @@ where
     if let Some(max_age) = extended_max_age {
         resp.headers_mut().append(
             SET_COOKIE,
-            build_set_cookie(&names.session, &token, max_age, auth.config().secure()),
+            build_set_cookie(&names.session, &token, max_age, &auth.config()),
         );
     }
     resp
@@ -729,7 +738,7 @@ fn started_session_response<S: AuthStore, M: Mailer>(
             &names.session,
             &started.cookie_token,
             max_age,
-            auth.config().secure(),
+            &auth.config(),
         ),
     );
     if let Some(reg_hdr) = started.dbsc_registration_header
@@ -765,7 +774,7 @@ fn login_outcome_response<S: AuthStore, M: Mailer>(
                     &names.mfa,
                     &mfa_cookie,
                     auth.config().mfa_flow_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -819,7 +828,7 @@ pub async fn handle_email_login<S: AuthStore, M: Mailer>(
                     &names.email_login,
                     &flow_cookie,
                     auth.config().email_code_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -836,7 +845,7 @@ pub async fn handle_email_cancel<S: AuthStore, M: Mailer>(
     let mut resp = StatusCode::NO_CONTENT.into_response();
     resp.headers_mut().append(
         SET_COOKIE,
-        build_clear_cookie(&names.email_login, auth.config().secure()),
+        build_clear_cookie(&names.email_login, &auth.config()),
     );
     resp
 }
@@ -866,7 +875,7 @@ pub async fn handle_code_login<S: AuthStore, M: Mailer>(
             let mut resp = login_outcome_response(&auth, outcome);
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_clear_cookie(&names.email_login, auth.config().secure()),
+                build_clear_cookie(&names.email_login, &auth.config()),
             );
             resp
         }
@@ -874,7 +883,7 @@ pub async fn handle_code_login<S: AuthStore, M: Mailer>(
             let mut resp = map_error(err);
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_clear_cookie(&names.email_login, auth.config().secure()),
+                build_clear_cookie(&names.email_login, &auth.config()),
             );
             resp
         }
@@ -996,7 +1005,7 @@ pub async fn handle_password_register<S: AuthStore, M: Mailer>(
                     &names.email_verify,
                     &verify_cookie,
                     auth.config().email_code_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -1025,7 +1034,7 @@ pub async fn handle_verify_email<S: AuthStore, M: Mailer>(
             let mut resp = login_outcome_response(&auth, outcome);
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_clear_cookie(&names.email_verify, auth.config().secure()),
+                build_clear_cookie(&names.email_verify, &auth.config()),
             );
             resp
         }
@@ -1033,7 +1042,7 @@ pub async fn handle_verify_email<S: AuthStore, M: Mailer>(
             let mut resp = map_error(err);
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_clear_cookie(&names.email_verify, auth.config().secure()),
+                build_clear_cookie(&names.email_verify, &auth.config()),
             );
             resp
         }
@@ -1059,10 +1068,8 @@ pub async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
     {
         Ok(started) => {
             let mut resp = started_session_response(&auth, started);
-            resp.headers_mut().append(
-                SET_COOKIE,
-                build_clear_cookie(&names.mfa, auth.config().secure()),
-            );
+            resp.headers_mut()
+                .append(SET_COOKIE, build_clear_cookie(&names.mfa, &auth.config()));
             resp
         }
         Err(err) => map_error(err),
@@ -1092,7 +1099,7 @@ pub async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
                     &names.email_login,
                     &mfa_email_cookie,
                     auth.config().email_code_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -1128,19 +1135,17 @@ pub async fn handle_mfa_email_finish<S: AuthStore, M: Mailer>(
             let mut resp = started_session_response(&auth, started);
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_clear_cookie(&names.email_login, auth.config().secure()),
+                build_clear_cookie(&names.email_login, &auth.config()),
             );
-            resp.headers_mut().append(
-                SET_COOKIE,
-                build_clear_cookie(&names.mfa, auth.config().secure()),
-            );
+            resp.headers_mut()
+                .append(SET_COOKIE, build_clear_cookie(&names.mfa, &auth.config()));
             resp
         }
         Err(err @ AuthError::CodeExpired) => {
             let mut resp = map_error(err);
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_clear_cookie(&names.email_login, auth.config().secure()),
+                build_clear_cookie(&names.email_login, &auth.config()),
             );
             resp
         }
@@ -1166,7 +1171,7 @@ pub async fn handle_mfa_passkey_options<S: AuthStore, M: Mailer>(
                     &names.passkey,
                     &ceremony_cookie,
                     auth.config().passkey_ceremony_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -1200,17 +1205,15 @@ pub async fn handle_mfa_passkey_finish<S: AuthStore, M: Mailer>(
     {
         Ok(started) => {
             let mut resp = started_session_response(&auth, started);
-            resp.headers_mut().append(
-                SET_COOKIE,
-                build_clear_cookie(&names.mfa, auth.config().secure()),
-            );
+            resp.headers_mut()
+                .append(SET_COOKIE, build_clear_cookie(&names.mfa, &auth.config()));
             resp
         }
         Err(err) => map_error(err),
     };
     resp.headers_mut().append(
         SET_COOKIE,
-        build_clear_cookie(&names.passkey, auth.config().secure()),
+        build_clear_cookie(&names.passkey, &auth.config()),
     );
     resp
 }
@@ -1229,7 +1232,7 @@ pub async fn handle_passkey_login_options<S: AuthStore, M: Mailer>(
                     &names.passkey,
                     &ceremony_cookie,
                     auth.config().passkey_ceremony_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -1258,7 +1261,7 @@ pub async fn handle_passkey_login<S: AuthStore, M: Mailer>(
     };
     resp.headers_mut().append(
         SET_COOKIE,
-        build_clear_cookie(&names.passkey, auth.config().secure()),
+        build_clear_cookie(&names.passkey, &auth.config()),
     );
     resp
 }
@@ -1273,7 +1276,7 @@ pub async fn handle_logout<S: AuthStore, M: Mailer>(
     let mut resp = StatusCode::NO_CONTENT.into_response();
     resp.headers_mut().append(
         SET_COOKIE,
-        build_clear_cookie(&names.session, auth.config().secure()),
+        build_clear_cookie(&names.session, &auth.config()),
     );
     resp
 }
@@ -1360,7 +1363,7 @@ pub async fn handle_set_password<S: AuthStore, M: Mailer>(
             let max_age = rotated.expires_at - auth.now_unix();
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_set_cookie(&names.session, &new_cookie, max_age, auth.config().secure()),
+                build_set_cookie(&names.session, &new_cookie, max_age, &auth.config()),
             );
             if let Ok(val) = HeaderValue::from_str(&rotated.csrf_token) {
                 resp.headers_mut()
@@ -1406,7 +1409,7 @@ pub async fn handle_email_change<S: AuthStore, M: Mailer>(
                     &names.email_change,
                     &flow_cookie,
                     auth.config().email_code_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -1424,7 +1427,7 @@ pub async fn handle_email_change_verify<S: AuthStore, M: Mailer>(
     Json(req): Json<CodeLoginReq>,
 ) -> Response {
     let names = auth.config().cookie_names();
-    let secure = auth.config().secure();
+    let cfg = auth.config();
     let Some(flow_cookie) = read_cookie(&headers, &names.email_change) else {
         return map_error(AuthError::CodeExpired);
     };
@@ -1441,9 +1444,9 @@ pub async fn handle_email_change_verify<S: AuthStore, M: Mailer>(
             let h = resp.headers_mut();
             h.append(
                 SET_COOKIE,
-                build_set_cookie(&names.session, &new_cookie, max_age, secure),
+                build_set_cookie(&names.session, &new_cookie, max_age, &cfg),
             );
-            h.append(SET_COOKIE, build_clear_cookie(&names.email_change, secure));
+            h.append(SET_COOKIE, build_clear_cookie(&names.email_change, &cfg));
             if let Ok(val) = HeaderValue::from_str(&rotated.csrf_token) {
                 h.insert(HeaderName::from_static("x-csrf-token"), val);
             }
@@ -1452,7 +1455,7 @@ pub async fn handle_email_change_verify<S: AuthStore, M: Mailer>(
         Err(err @ (AuthError::CodeExpired | AuthError::Conflict)) => {
             let mut resp = map_error(err);
             resp.headers_mut()
-                .append(SET_COOKIE, build_clear_cookie(&names.email_change, secure));
+                .append(SET_COOKIE, build_clear_cookie(&names.email_change, &cfg));
             resp
         }
         Err(err) => map_error(err),
@@ -1493,12 +1496,7 @@ pub async fn handle_totp_confirm<S: AuthStore, M: Mailer>(
             let max_age = res.session.expires_at - auth.now_unix();
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_set_cookie(
-                    &names.session,
-                    &res.cookie_token,
-                    max_age,
-                    auth.config().secure(),
-                ),
+                build_set_cookie(&names.session, &res.cookie_token, max_age, &auth.config()),
             );
             if let Ok(val) = HeaderValue::from_str(&res.session.csrf_token) {
                 resp.headers_mut()
@@ -1543,12 +1541,7 @@ pub async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
             let max_age = res.session.expires_at - auth.now_unix();
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_set_cookie(
-                    &names.session,
-                    &res.cookie_token,
-                    max_age,
-                    auth.config().secure(),
-                ),
+                build_set_cookie(&names.session, &res.cookie_token, max_age, &auth.config()),
             );
             if let Ok(val) = HeaderValue::from_str(&res.session.csrf_token) {
                 resp.headers_mut()
@@ -1582,7 +1575,7 @@ pub async fn handle_step_up_email_start<S: AuthStore, M: Mailer>(
                     &names.step_up_email,
                     &flow_cookie,
                     auth.config().email_code_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -1600,7 +1593,7 @@ pub async fn handle_step_up_email<S: AuthStore, M: Mailer>(
     Json(req): Json<CodeLoginReq>,
 ) -> Response {
     let names = auth.config().cookie_names();
-    let secure = auth.config().secure();
+    let cfg = auth.config();
     let Some(flow_cookie) = read_cookie(&headers, &names.step_up_email) else {
         return map_error(AuthError::CodeExpired);
     };
@@ -1620,9 +1613,9 @@ pub async fn handle_step_up_email<S: AuthStore, M: Mailer>(
             let h = resp.headers_mut();
             h.append(
                 SET_COOKIE,
-                build_set_cookie(&names.session, &res.cookie_token, max_age, secure),
+                build_set_cookie(&names.session, &res.cookie_token, max_age, &cfg),
             );
-            h.append(SET_COOKIE, build_clear_cookie(&names.step_up_email, secure));
+            h.append(SET_COOKIE, build_clear_cookie(&names.step_up_email, &cfg));
             if let Ok(val) = HeaderValue::from_str(&res.session.csrf_token) {
                 h.insert(HeaderName::from_static("x-csrf-token"), val);
             }
@@ -1631,7 +1624,7 @@ pub async fn handle_step_up_email<S: AuthStore, M: Mailer>(
         Err(err @ AuthError::CodeExpired) => {
             let mut resp = map_error(err);
             resp.headers_mut()
-                .append(SET_COOKIE, build_clear_cookie(&names.step_up_email, secure));
+                .append(SET_COOKIE, build_clear_cookie(&names.step_up_email, &cfg));
             resp
         }
         Err(err) => map_error(err),
@@ -1653,7 +1646,7 @@ pub async fn handle_passkey_register_options<S: AuthStore, M: Mailer>(
                     &names.passkey,
                     &ceremony_cookie,
                     auth.config().passkey_ceremony_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -1696,7 +1689,7 @@ pub async fn handle_passkey_register<S: AuthStore, M: Mailer>(
             let max_age = rotated.expires_at - auth.now_unix();
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_set_cookie(&names.session, &new_cookie, max_age, auth.config().secure()),
+                build_set_cookie(&names.session, &new_cookie, max_age, &auth.config()),
             );
             if let Ok(val) = HeaderValue::from_str(&rotated.csrf_token) {
                 resp.headers_mut()
@@ -1708,7 +1701,7 @@ pub async fn handle_passkey_register<S: AuthStore, M: Mailer>(
     };
     resp.headers_mut().append(
         SET_COOKIE,
-        build_clear_cookie(&names.passkey, auth.config().secure()),
+        build_clear_cookie(&names.passkey, &auth.config()),
     );
     resp
 }
@@ -1754,10 +1747,7 @@ pub async fn handle_revoke_session<S: AuthStore, M: Mailer>(
     if id == authed.session.id && !authed.session.bearer {
         resp.headers_mut().append(
             SET_COOKIE,
-            build_clear_cookie(
-                &auth.config().cookie_names().session,
-                auth.config().secure(),
-            ),
+            build_clear_cookie(&auth.config().cookie_names().session, &auth.config()),
         );
     }
     resp
@@ -1853,7 +1843,7 @@ pub async fn handle_step_up_options<S: AuthStore, M: Mailer>(
                     &names.step_up,
                     &ceremony_cookie,
                     auth.config().passkey_ceremony_ttl.as_secs() as i64,
-                    auth.config().secure(),
+                    &auth.config(),
                 ),
             );
             resp
@@ -1888,12 +1878,7 @@ pub async fn handle_step_up<S: AuthStore, M: Mailer>(
             let max_age = res.session.expires_at - auth.now_unix();
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_set_cookie(
-                    &names.session,
-                    &res.cookie_token,
-                    max_age,
-                    auth.config().secure(),
-                ),
+                build_set_cookie(&names.session, &res.cookie_token, max_age, &auth.config()),
             );
             if let Ok(val) = HeaderValue::from_str(&res.session.csrf_token) {
                 resp.headers_mut()
@@ -1905,7 +1890,7 @@ pub async fn handle_step_up<S: AuthStore, M: Mailer>(
     };
     resp.headers_mut().append(
         SET_COOKIE,
-        build_clear_cookie(&names.step_up, auth.config().secure()),
+        build_clear_cookie(&names.step_up, &auth.config()),
     );
     resp
 }
@@ -1939,7 +1924,7 @@ pub async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
             let max_age = sess.expires_at - auth.now_unix();
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_set_cookie(&names.session, &new_cookie, max_age, auth.config().secure()),
+                build_set_cookie(&names.session, &new_cookie, max_age, &auth.config()),
             );
             resp
         }
@@ -1947,7 +1932,7 @@ pub async fn handle_dbsc_register<S: AuthStore, M: Mailer>(
             let mut resp = map_error(err);
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_clear_cookie(&names.session, auth.config().secure()),
+                build_clear_cookie(&names.session, &auth.config()),
             );
             resp
         }
@@ -1996,12 +1981,7 @@ pub async fn handle_dbsc_refresh<S: AuthStore, M: Mailer>(
             let max_age = session.expires_at - auth.now_unix();
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_set_cookie(
-                    &names.session,
-                    &cookie_token,
-                    max_age,
-                    auth.config().secure(),
-                ),
+                build_set_cookie(&names.session, &cookie_token, max_age, &auth.config()),
             );
             resp
         }
@@ -2013,7 +1993,7 @@ pub async fn handle_dbsc_refresh<S: AuthStore, M: Mailer>(
             );
             resp.headers_mut().append(
                 SET_COOKIE,
-                build_clear_cookie(&names.session, auth.config().secure()),
+                build_clear_cookie(&names.session, &auth.config()),
             );
             resp
         }

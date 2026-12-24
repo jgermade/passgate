@@ -81,6 +81,13 @@ func (s *Service) writeAuthError(w http.ResponseWriter, err error) {
 	}
 }
 
+func (s *Service) sameSite() http.SameSite {
+	if s.conf().SameSiteStrict {
+		return http.SameSiteStrictMode
+	}
+	return http.SameSiteLaxMode
+}
+
 func (s *Service) setCookie(w http.ResponseWriter, name, value string, expires time.Time) {
 	c := &http.Cookie{
 		Name:     name,
@@ -89,7 +96,7 @@ func (s *Service) setCookie(w http.ResponseWriter, name, value string, expires t
 		Expires:  expires,
 		HttpOnly: true,
 		Secure:   s.conf().Secure(),
-		SameSite: http.SameSiteLaxMode,
+		SameSite: s.sameSite(),
 	}
 	if !expires.IsZero() {
 		d := expires.Sub(s.now())
@@ -110,7 +117,7 @@ func (s *Service) clearCookie(w http.ResponseWriter, name string) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		Secure:   s.conf().Secure(),
-		SameSite: http.SameSiteLaxMode,
+		SameSite: s.sameSite(),
 	})
 }
 

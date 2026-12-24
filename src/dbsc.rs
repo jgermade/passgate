@@ -183,11 +183,16 @@ pub struct DbscCredential {
 impl DbscInstructions {
     /// Build active DBSC session instructions for `sess`.
     pub fn active(cfg: &AuthConfig, sess: &Session) -> Self {
-        let attributes = if cfg.secure() {
-            "HttpOnly; Secure; SameSite=Lax; Path=/"
-        } else {
-            "HttpOnly; SameSite=Lax; Path=/"
-        };
+        // They must match the session cookie's own attributes.
+        let attributes = format!(
+            "HttpOnly; {}SameSite={}; Path=/",
+            if cfg.secure() { "Secure; " } else { "" },
+            if cfg.same_site_strict {
+                "Strict"
+            } else {
+                "Lax"
+            }
+        );
         Self {
             session_identifier: sess.dbsc_id.clone(),
             refresh_url: Some(cfg.dbsc_refresh_path.clone()),
@@ -199,7 +204,7 @@ impl DbscInstructions {
             credentials: Some(vec![DbscCredential {
                 cred_type: "cookie".to_string(),
                 name: cfg.cookie_names().session,
-                attributes: attributes.to_string(),
+                attributes,
             }]),
             allowed_refresh_initiators: cfg.dbsc_allowed_refresh_initiators.clone(),
             continue_session: None,

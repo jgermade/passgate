@@ -60,9 +60,14 @@ type DBSCInstructions struct {
 
 // ActiveDBSCInstructions builds active W3C DBSC instructions for sess.
 func ActiveDBSCInstructions(cfg Config, sess *Session) DBSCInstructions {
-	attrs := "HttpOnly; SameSite=Lax; Path=/"
+	// They must match the session cookie's own attributes.
+	sameSite := "Lax"
+	if cfg.SameSiteStrict {
+		sameSite = "Strict"
+	}
+	attrs := "HttpOnly; SameSite=" + sameSite + "; Path=/"
 	if cfg.Secure() {
-		attrs = "HttpOnly; Secure; SameSite=Lax; Path=/"
+		attrs = "HttpOnly; Secure; SameSite=" + sameSite + "; Path=/"
 	}
 	var initiators []string
 	if len(cfg.DBSCAllowedRefreshInitiators) > 0 {

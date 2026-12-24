@@ -1413,3 +1413,64 @@ async fn api_keys_over_http() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+/// `same_site_strict` covers every cookie, cleared ones too, and DBSC's instructions, which have
+/// to describe the session cookie exactly.
+#[tokio::test]
+async fn strict_cookies() {
+    let mut cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x77; 32]).unwrap();
+    cfg.same_site_strict = true;
+    let mailer = Arc::new(MemoryMailer::new());
+    let auth = Arc::new(PassGate::new(cfg, Arc::new(sqlite_with_users()), mailer.clone()).unwrap());
+    let app = passgate::axum::router(auth.clone());
+
+    let mut jar = CookieJar::default();
+    let mut seen = 0;
+    let mut all_strict = |headers: &axum::http::HeaderMap| {
+        for cookie in headers.get_all(SET_COOKIE) {
+            let cookie = cookie.to_str().unwrap();
+            assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+            seen += 1;
+        }
+    };
+    let send = |uri: &str, cookies: String, body: String| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(ORIGIN, ORIGIN_URL)
+            .header(COOKIE, cookies)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let email = r#"{"email":"alice@example.com"}"#.to_string();
+    let resp = app
+        .clone()
+        .oneshot(send("/api/login/email", String::new(), email))
+        .await
+        .unwrap();
+    all_strict(resp.headers());
+    jar.absorb(resp.headers());
+    let code = mailer.last().expect("otp sent").code;
+    let resp = app
+        .clone()
+        .oneshot(send(
+            "/api/login/code",
+            jar.header_value(),
+            format!(r#"{{"code":"{code}"}}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    all_strict(resp.headers());
+    assert!(seen >= 3, "the code's cookie, its removal and the session");
+
+    jar.absorb(resp.headers());
+    let token = jar.get("__Host-passgate").expect("a session");
+    let (session, _) = auth.authenticate_cookie(token).await.unwrap();
+    let credentials = passgate::DbscInstructions::active(&auth.config(), &session).credentials;
+    assert_eq!(
+        credentials.unwrap()[0].attributes,
+        "HttpOnly; Secure; SameSite=Strict; Path=/"
+    );
+}

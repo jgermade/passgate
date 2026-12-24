@@ -101,6 +101,10 @@ pub struct AuthConfig {
     pub min_password_len: usize,
     /// Optional issuer label embedded in `otpauth://` TOTP URIs (defaults to `rp_name`).
     pub totp_issuer: Option<String>,
+    /// Send every cookie with `SameSite=Strict` instead of `SameSite=Lax` (default `false`).
+    /// The browser then leaves them out of navigations that start on another site: someone who
+    /// follows a link to the application looks signed out until its own page makes a request.
+    pub same_site_strict: bool,
     /// Whether DBSC scope sets `include_site: true` (default `false` — host-only origin scope).
     pub dbsc_include_site: bool,
     /// Optional host patterns allowed to initiate cross-origin DBSC refreshes
@@ -215,6 +219,7 @@ impl AuthConfig {
             require_email_verification: true,
             min_password_len: 12,
             totp_issuer: None,
+            same_site_strict: false,
             dbsc_include_site: false,
             dbsc_allowed_refresh_initiators: Vec::new(),
             dbsc_register_path: "/auth/dbsc/register".to_string(),

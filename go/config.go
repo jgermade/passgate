@@ -122,6 +122,11 @@ type Config struct {
 	// TOTPIssuer optionally overrides the issuer label in otpauth:// URIs (defaults to RPName).
 	TOTPIssuer string
 
+	// SameSiteStrict sends every cookie with SameSite=Strict instead of SameSite=Lax
+	// (default false). The browser then leaves them out of navigations that start on
+	// another site: someone who follows a link to the application looks signed out until
+	// its own page makes a request.
+	SameSiteStrict bool
 	// DBSCIncludeSite controls DBSC scope.include_site (default false — host-only origin).
 	DBSCIncludeSite bool
 	// DBSCAllowedRefreshInitiators lists host patterns permitted to trigger
