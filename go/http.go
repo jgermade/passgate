@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -130,20 +132,56 @@ func (s *Service) sameOrigin(r *http.Request) bool {
 	return ref == origin || strings.HasPrefix(ref, origin+"/")
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
-			return ip
+// ClientIP is the client's address, for the limits per IP and the list of sessions: what
+// passgate's handlers use, and yours can pass to the Service's methods. It is where the
+// connection comes from (r.RemoteAddr) unless that is one of Config.TrustedProxies: each proxy
+// adds to X-Forwarded-For, at the end, the address it saw, so the client is the last one that is
+// not a trusted proxy. What is before it, the client wrote. A Unix socket counts as loopback.
+func (s *Service) ClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if host == "" || host == "@" {
+		host = "127.0.0.1"
+	}
+	client, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	client = client.Unmap().WithZone("")
+	networks := s.conf().trustedNetworks()
+	trusted := func(ip netip.Addr) bool {
+		return slices.ContainsFunc(networks, func(n netip.Prefix) bool { return n.Contains(ip) })
+	}
+	if !trusted(client) {
+		return client.String()
+	}
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for _, hop := range slices.Backward(hops) {
+		ip, ok := parseHop(strings.TrimSpace(hop))
+		if !ok {
+			break
+		}
+		client = ip
+		if !trusted(ip) {
+			break
 		}
 	}
-	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && h != "" {
-		return h
+	return client.String()
+}
+
+// parseHop reads an address in X-Forwarded-For; some proxies add the port.
+func parseHop(hop string) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(hop)
+	if err != nil {
+		withPort, err := netip.ParseAddrPort(hop)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		ip = withPort.Addr()
 	}
-	if r.RemoteAddr != "" {
-		return r.RemoteAddr
-	}
-	return "unknown"
+	return ip.Unmap().WithZone(""), true
 }
 
 // RequireSameOrigin rejects cross-origin unauthenticated POST/DELETE requests
@@ -184,7 +222,7 @@ func (s *Service) RequireUser(next http.Handler) http.Handler {
 			return
 		}
 		if skipped := r.Header.Get("Secure-Session-Skipped"); skipped != "" {
-			s.log.Warn("passgate: dbsc refresh skipped by browser", "reason", skipped, "path", r.URL.Path, "ip", clientIP(r))
+			s.log.Warn("passgate: dbsc refresh skipped by browser", "reason", skipped, "path", r.URL.Path, "ip", s.ClientIP(r))
 		}
 		c, err := r.Cookie(names.Session)
 		if err != nil || c.Value == "" {
@@ -447,7 +485,7 @@ func (s *Service) handleEmailLogin(w http.ResponseWriter, r *http.Request) {
 	if ident == "" {
 		ident = strings.TrimSpace(req.Username)
 	}
-	email, flowCookie, err := s.StartEmailLogin(r.Context(), ident, clientIP(r), localeOf(req.Locale, r))
+	email, flowCookie, err := s.StartEmailLogin(r.Context(), ident, s.ClientIP(r), localeOf(req.Locale, r))
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -513,7 +551,7 @@ func (s *Service) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 	if sc, err := r.Cookie(s.conf().CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
-	outcome, err := s.LoginPassword(r.Context(), ident, req.Password, clientIP(r), prevTok)
+	outcome, err := s.LoginPassword(r.Context(), ident, req.Password, s.ClientIP(r), prevTok)
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -533,7 +571,7 @@ func (s *Service) handleTOTPLogin(w http.ResponseWriter, r *http.Request) {
 	if sc, err := r.Cookie(s.conf().CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
-	outcome, err := s.LoginTOTP(r.Context(), req.Code, clientIP(r), prevTok)
+	outcome, err := s.LoginTOTP(r.Context(), req.Code, s.ClientIP(r), prevTok)
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -556,7 +594,7 @@ func (s *Service) handlePasswordRegister(w http.ResponseWriter, r *http.Request)
 	if sc, err := r.Cookie(s.conf().CookieNames().Session); err == nil {
 		prevTok = sc.Value
 	}
-	out, err := s.RegisterPassword(r.Context(), req.Email, req.Username, req.Password, clientIP(r), localeOf(req.Locale, r), prevTok)
+	out, err := s.RegisterPassword(r.Context(), req.Email, req.Username, req.Password, s.ClientIP(r), localeOf(req.Locale, r), prevTok)
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -620,7 +658,7 @@ func (s *Service) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 	if sc, err := r.Cookie(names.Session); err == nil {
 		prevTok = sc.Value
 	}
-	started, err := s.FinishMFATOTP(r.Context(), mc.Value, req.Code, clientIP(r), prevTok)
+	started, err := s.FinishMFATOTP(r.Context(), mc.Value, req.Code, s.ClientIP(r), prevTok)
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -636,7 +674,7 @@ func (s *Service) handleMFAEmailStart(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, ErrUnauthenticated)
 		return
 	}
-	email, flowCookie, err := s.StartMFAEmail(r.Context(), mc.Value, clientIP(r), localeOf("", r))
+	email, flowCookie, err := s.StartMFAEmail(r.Context(), mc.Value, s.ClientIP(r), localeOf("", r))
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -828,7 +866,7 @@ func (s *Service) handleEmailChange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid JSON request body.")
 		return
 	}
-	email, flowCookie, err := s.StartEmailChange(r.Context(), a.User, req.Email, clientIP(r), localeOf(req.Locale, r))
+	email, flowCookie, err := s.StartEmailChange(r.Context(), a.User, req.Email, s.ClientIP(r), localeOf(req.Locale, r))
 	if err != nil {
 		s.writeAuthError(w, err)
 		return
@@ -932,7 +970,7 @@ func (s *Service) handleStepUpTOTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleStepUpEmailStart(w http.ResponseWriter, r *http.Request) {
 	a := CurrentAuth(r)
-	email, flowCookie, err := s.StartStepUpEmail(r.Context(), a.Session, a.User, clientIP(r), localeOf("", r))
+	email, flowCookie, err := s.StartStepUpEmail(r.Context(), a.Session, a.User, s.ClientIP(r), localeOf("", r))
 	if err != nil {
 		s.writeAuthError(w, err)
 		return

@@ -31,7 +31,8 @@ func TestSessionsListedAndRevoked(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Origin", origin)
 		req.Header.Set("User-Agent", d.ua)
-		req.Header.Set("X-Forwarded-For", "203.0.113.9")
+		req.RemoteAddr = "127.0.0.1:4711"
+		req.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.9")
 		if d.csrf != "" {
 			req.Header.Set("X-CSRF-Token", d.csrf)
 		}

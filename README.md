@@ -100,6 +100,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .merge(sensitive_app_routes);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
+    // With each connection's address, for the limits per IP.
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -401,6 +403,17 @@ keys a user, 32 scopes a key.
 | Failed TOTP codes per IP and per user | 5 per 15 min |
 
 In Go a zero field takes its default.
+
+**The client's IP.** The limits per IP count the address the connection comes from. Behind a
+reverse proxy that is the proxy's, and the client's is in `X-Forwarded-For`, which passgate
+believes only from `trusted_proxies` / `TrustedProxies`: IPs or CIDR ranges, by default loopback
+(a proxy on the same machine). **If yours runs elsewhere, another container included, list it**:
+otherwise all its clients share one limit. List only addresses that no client can connect from,
+or they can forge the header. In Rust, serve with
+`into_make_service_with_connect_info::<SocketAddr>()`, as in the quickstart: without it no
+address is known, and every client shares one limit. Behind a proxy that names the client in
+another header, set the address in a middleware of yours (`ConnectInfo` / `r.RemoteAddr`).
+Handlers of your own get it from the `ClientIp` extractor / `Service.ClientIP`.
 
 **Emails in your words and language.** Each code a `Mailer` receives says what it is for
 (`purpose`: sign-in, second factor, verifying a new account's address, confirming a changed

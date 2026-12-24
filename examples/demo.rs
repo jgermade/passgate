@@ -91,6 +91,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let app = passgate::axum::router(auth);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
     println!("passgate demo on http://localhost:3000");
+    // With each connection's address, for the limits per IP.
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app).await?;
     Ok(())
 }

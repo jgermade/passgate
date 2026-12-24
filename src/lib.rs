@@ -19,6 +19,7 @@
 //! passgate sends one-time codes through a [`Mailer`] the application provides: it neither
 //! writes nor delivers emails itself. See `examples/demo.rs` for a small one.
 
+mod client_ip;
 pub mod clock;
 pub mod config;
 pub mod crypto;
@@ -37,6 +38,7 @@ pub mod totp;
 #[cfg(feature = "axum")]
 pub mod axum;
 
+pub use client_ip::client_ip;
 pub use clock::{Clock, MockClock, SystemClock};
 pub use config::{AuthConfig, CookieNames, Factor, Limit, RateLimits};
 pub use dbsc::DbscInstructions;

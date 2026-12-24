@@ -2,6 +2,7 @@ package passgate
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -127,6 +128,11 @@ type Config struct {
 	// another site: someone who follows a link to the application looks signed out until
 	// its own page makes a request.
 	SameSiteStrict bool
+	// TrustedProxies are the proxies whose X-Forwarded-For tells the client's address: IPs or
+	// CIDR ranges. Nil is loopback ("127.0.0.0/8", "::1/128"); empty trusts none. From any
+	// other peer the header is ignored, since a client can write it to escape the limits per
+	// IP (see Service.ClientIP).
+	TrustedProxies []string
 	// DBSCIncludeSite controls DBSC scope.include_site (default false — host-only origin).
 	DBSCIncludeSite bool
 	// DBSCAllowedRefreshInitiators lists host patterns permitted to trigger
@@ -285,6 +291,11 @@ func (c *Config) Validate() error {
 	u.Host = strings.ToLower(u.Host)
 	c.parsedURL = u
 
+	for _, entry := range c.TrustedProxies {
+		if _, err := parseNetwork(entry); err != nil {
+			return fmt.Errorf("%w: TrustedProxies: %q is not an IP or a CIDR range", ErrInvalidConfig, entry)
+		}
+	}
 	if len(c.Secret) < 32 {
 		return fmt.Errorf("%w: secret must be at least 32 bytes", ErrInvalidConfig)
 	}
@@ -329,6 +340,34 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+var loopback = []string{"127.0.0.0/8", "::1/128"}
+
+// trustedNetworks are TrustedProxies, already validated.
+func (c Config) trustedNetworks() []netip.Prefix {
+	entries := c.TrustedProxies
+	if entries == nil {
+		entries = loopback
+	}
+	networks := make([]netip.Prefix, 0, len(entries))
+	for _, entry := range entries {
+		if network, err := parseNetwork(entry); err == nil {
+			networks = append(networks, network)
+		}
+	}
+	return networks
+}
+
+func parseNetwork(entry string) (netip.Prefix, error) {
+	if strings.Contains(entry, "/") {
+		return netip.ParsePrefix(entry)
+	}
+	ip, err := netip.ParseAddr(entry)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return netip.PrefixFrom(ip, ip.BitLen()), nil
 }
 
 // AllowsPrimary reports whether f is enabled as a primary login factor.

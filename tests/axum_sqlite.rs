@@ -858,7 +858,8 @@ async fn sessions_listed_and_revoked() {
             .header(COOKIE, jar.header_value())
             .header("x-csrf-token", csrf)
             .header("user-agent", ua)
-            .header("x-forwarded-for", "203.0.113.9")
+            .header("x-forwarded-for", "198.51.100.1, 203.0.113.9")
+            .extension(PROXY)
             .header("content-type", "application/json")
             .body(Body::from(body))
             .unwrap()
@@ -1473,4 +1474,65 @@ async fn strict_cookies() {
         credentials.unwrap()[0].attributes,
         "HttpOnly; Secure; SameSite=Strict; Path=/"
     );
+}
+
+/// The connection of a proxy on the same machine, as
+/// `into_make_service_with_connect_info` tells it.
+const PROXY: axum::extract::ConnectInfo<std::net::SocketAddr> = axum::extract::ConnectInfo(
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4711),
+);
+
+/// Over a real connection: a client cannot escape the limit per IP by writing the header, and
+/// behind a trusted proxy each client has its own.
+#[tokio::test]
+async fn the_limit_per_ip_trusts_only_proxies() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (trusted, want_last) in [(vec![], 429), (vec!["127.0.0.1".to_string()], 401)] {
+        let mut cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x77; 32]).unwrap();
+        cfg.primary_factors = vec![passgate::Factor::Totp];
+        cfg.trusted_proxies = trusted;
+        let auth = PassGate::new(
+            cfg,
+            Arc::new(sqlite_with_users()),
+            Arc::new(MemoryMailer::new()),
+        )
+        .unwrap();
+        let app = passgate::axum::router(Arc::new(auth))
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let attempt = async |forwarded: String| -> u16 {
+            let body = r#"{"code":"000000"}"#;
+            let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "POST /api/login/totp HTTP/1.1\r\nHost: x\r\nOrigin: {ORIGIN_URL}\r\n\
+                 X-Forwarded-For: {forwarded}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            conn.read_to_string(&mut answer).await.unwrap();
+            answer.split(' ').nth(1).unwrap().parse().unwrap()
+        };
+        for i in 0..5 {
+            assert_eq!(attempt(format!("203.0.113.{i}")).await, 401);
+        }
+        assert_eq!(attempt("203.0.113.9".into()).await, want_last);
+        // What the client itself wrote never counts.
+        for i in 0..5 {
+            attempt(format!("198.51.100.{i}, 203.0.113.200")).await;
+        }
+        assert_eq!(attempt("198.51.100.9, 203.0.113.200".into()).await, 429);
+    }
+}
+
+#[test]
+fn trusted_proxies_are_validated() {
+    let mut cfg = AuthConfig::new(ORIGIN_URL, "PassGate App", vec![0x77; 32]).unwrap();
+    cfg.trusted_proxies = vec!["10.0.0.0/8".into(), "proxy".into()];
+    assert!(cfg.validate().is_err());
 }

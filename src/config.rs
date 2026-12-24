@@ -105,6 +105,11 @@ pub struct AuthConfig {
     /// The browser then leaves them out of navigations that start on another site: someone who
     /// follows a link to the application looks signed out until its own page makes a request.
     pub same_site_strict: bool,
+    /// The proxies whose `X-Forwarded-For` tells the client's address: IPs or CIDR ranges
+    /// (default loopback, `["127.0.0.0/8", "::1/128"]`; empty trusts none). From any other peer
+    /// the header is ignored, since a client can write it to escape the limits per IP. The
+    /// `axum` handlers use it ([`crate::client_ip`]).
+    pub trusted_proxies: Vec<String>,
     /// Whether DBSC scope sets `include_site: true` (default `false` — host-only origin scope).
     pub dbsc_include_site: bool,
     /// Optional host patterns allowed to initiate cross-origin DBSC refreshes
@@ -220,6 +225,7 @@ impl AuthConfig {
             min_password_len: 12,
             totp_issuer: None,
             same_site_strict: false,
+            trusted_proxies: vec!["127.0.0.0/8".into(), "::1/128".into()],
             dbsc_include_site: false,
             dbsc_allowed_refresh_initiators: Vec::new(),
             dbsc_register_path: "/auth/dbsc/register".to_string(),
@@ -255,6 +261,15 @@ impl AuthConfig {
             return Err(AuthError::InvalidConfig(
                 "secret must be at least 32 bytes".into(),
             ));
+        }
+        if let Some(entry) = self
+            .trusted_proxies
+            .iter()
+            .find(|entry| crate::client_ip::parse_network(entry).is_none())
+        {
+            return Err(AuthError::InvalidConfig(format!(
+                "trusted_proxies: {entry:?} is not an IP or a CIDR range"
+            )));
         }
         if self.api_key_prefix.is_empty()
             || self.api_key_prefix.len() > 16

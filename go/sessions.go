@@ -146,7 +146,7 @@ func (c *clientNoter) WriteHeader(status int) {
 			continue
 		}
 		if sess, err := c.s.store.SessionByToken(c.r.Context(), ck.Value, c.s.now()); err == nil {
-			_ = c.s.NoteSessionClient(c.r.Context(), sess.ID, clientIP(c.r), c.r.UserAgent())
+			_ = c.s.NoteSessionClient(c.r.Context(), sess.ID, c.s.ClientIP(c.r), c.r.UserAgent())
 		}
 	}
 	c.ResponseWriter.WriteHeader(status)

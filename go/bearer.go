@@ -127,7 +127,7 @@ func (s *Service) writeBearerSession(w http.ResponseWriter, r *http.Request, tok
 		s.writeAuthError(w, err)
 		return
 	}
-	_ = s.NoteSessionClient(r.Context(), started.Session.ID, clientIP(r), r.UserAgent())
+	_ = s.NoteSessionClient(r.Context(), started.Session.ID, s.ClientIP(r), r.UserAgent())
 	body := map[string]any{}
 	if err := json.Unmarshal(rec.body.Bytes(), &body); err != nil {
 		body = map[string]any{}
