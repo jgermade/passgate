@@ -642,6 +642,10 @@ async fn passkey_registration_login_step_up_and_rotation() {
 
     // Register a passkey -> rotates session ID, cookie token, and CSRF while preserving DBSC ID.
     let (opts, reg_cookie) = auth.begin_passkey_register(&user).await.unwrap();
+    // Sign-in names no credential, so it must be a discoverable one.
+    let selection = &serde_json::to_value(&opts).unwrap()["publicKey"]["authenticatorSelection"];
+    assert_eq!(selection["residentKey"], "required");
+    assert_eq!(selection["requireResidentKey"], true);
     let opts_val = serde_json::to_value(&opts).unwrap();
     let mut soft = SoftAuthenticator::new();
     let cred = soft.create(&opts_val, origin);

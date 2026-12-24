@@ -118,10 +118,17 @@ impl PasskeyEngine {
         } else {
             Some(existing.iter().map(|p| p.cred_id().clone()).collect())
         };
-        let (ccr, reg_state) = self
+        let (mut ccr, reg_state) = self
             .webauthn
             .start_passkey_registration(webauthn_id, email, email, exclude)
             .map_err(|e| AuthError::WebAuthn(e.to_string()))?;
+        // Sign-in names no credential, so the browser must be able to find
+        // this one by itself; webauthn-rs asks for the opposite.
+        if let Some(selection) = &mut ccr.public_key.authenticator_selection {
+            selection.require_resident_key = true;
+            selection.resident_key = serde_json::from_value("required".into())
+                .map_err(|e| AuthError::WebAuthn(e.to_string()))?;
+        }
         let id = self
             .insert(
                 eph,
