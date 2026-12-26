@@ -244,7 +244,7 @@ pub trait CredentialStore: Send + Sync {
     /// The Argon2id password hash of `user_id`, if they have a password.
     async fn password_hash(&self, user_id: i64) -> Result<Option<String>>;
 
-    /// Set or replace the Argon2id password hash of `user_id`.
+    /// Set or replace the Argon2id password hash of `user_id`; an empty one removes the password.
     async fn set_password_hash(&self, user_id: i64, password_hash: &str) -> Result<()>;
 
     /// The WebAuthn user handle of `user_id`, if one was given.
@@ -258,6 +258,7 @@ pub trait CredentialStore: Send + Sync {
     async fn user_id_by_webauthn_handle(&self, handle: Uuid) -> Result<i64>;
 
     /// Store or overwrite a pending (unconfirmed) encrypted TOTP secret for `user_id`.
+    /// `Err(AuthError::Conflict)`, and nothing changed, if they have a confirmed one.
     async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()>;
 
     /// Mark `user_id`'s pending TOTP enrollment as confirmed and store recovery code hashes.
@@ -894,8 +895,12 @@ impl CredentialStore for MemoryStore {
 
     async fn set_password_hash(&self, user_id: i64, password_hash: &str) -> Result<()> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
-        st.password_hashes
-            .insert(user_id, password_hash.to_string());
+        if password_hash.is_empty() {
+            st.password_hashes.remove(&user_id);
+        } else {
+            st.password_hashes
+                .insert(user_id, password_hash.to_string());
+        }
         Ok(())
     }
 
@@ -928,6 +933,9 @@ impl CredentialStore for MemoryStore {
 
     async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()> {
         let mut st = self.inner.lock().expect("memory store lock poisoned");
+        if st.totps.get(&user_id).is_some_and(|r| r.confirmed_at > 0) {
+            return Err(AuthError::Conflict);
+        }
         st.totps.insert(
             user_id,
             TotpRecord {

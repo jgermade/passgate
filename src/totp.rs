@@ -162,10 +162,16 @@ pub fn generate_recovery_codes(count: usize) -> (Vec<String>, Vec<String>) {
     let mut plain = Vec::with_capacity(count);
     let mut hashes = Vec::with_capacity(count);
     for _ in 0..count {
-        let mut raw = [0u8; 5]; // 40 bits -> 8 base32 chars
+        let mut raw = [0u8; 10]; // 80 bits -> 16 base32 chars
         OsRng.fill_bytes(&mut raw);
         let b32 = base32_encode(&raw);
-        let code = format!("{}-{}", &b32[..4], &b32[4..8]);
+        let code = format!(
+            "{}-{}-{}-{}",
+            &b32[..4],
+            &b32[4..8],
+            &b32[8..12],
+            &b32[12..]
+        );
         hashes.push(hash_recovery_code(&code));
         plain.push(code);
     }
@@ -262,29 +268,26 @@ impl AttemptLimiter {
         format!("{}{key}", self.prefix)
     }
 
-    /// Whether `key` is currently under the failure threshold.
-    pub async fn is_allowed(
+    /// Count an attempt for `key`, before its secret is checked: attempts made at once cannot
+    /// all pass on the same count. `false` if there were too many already.
+    pub async fn attempt(
         &self,
         eph: &dyn EphemeralStore,
         key: &str,
         now_unix: i64,
     ) -> Result<bool> {
-        let window = self.window_secs.load(Ordering::Relaxed);
-        Ok(eph.hits(&self.key(key), now_unix, window).await?
-            < self.max_attempts.load(Ordering::Relaxed))
+        eph.hit(
+            &self.key(key),
+            now_unix,
+            self.window_secs.load(Ordering::Relaxed),
+            self.max_attempts.load(Ordering::Relaxed),
+        )
+        .await
     }
 
-    /// Record a failed attempt for `key`.
-    pub async fn record_failure(
-        &self,
-        eph: &dyn EphemeralStore,
-        key: &str,
-        now_unix: i64,
-    ) -> Result<()> {
-        let window = self.window_secs.load(Ordering::Relaxed);
-        eph.hit(&self.key(key), now_unix, window, usize::MAX)
-            .await?;
-        Ok(())
+    /// Give back an attempt that was right (or was not made in the end).
+    pub async fn refund(&self, eph: &dyn EphemeralStore, key: &str) -> Result<()> {
+        eph.unhit(&self.key(key)).await
     }
 
     /// Reset the failure count for `key` on successful authentication.

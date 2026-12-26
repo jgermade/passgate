@@ -194,7 +194,27 @@ let auth = PassGate::new(cfg, store, mailer)?.with_ephemeral(Arc::new(sqlite.clo
 ```
 
 The trait has six operations (`put`, `put_new`, `take`, `hits`, `hit`, `clear`), so Redis or a
-SQL table of your own can implement it: `take` and `put_new` must be atomic (`GETDEL`, `SET NX`).
+SQL table of your own can implement it: `take` and `put_new` must be atomic (`GETDEL`, `SET NX`),
+and `hit` should be, as every attempt is counted before its secret is checked. A seventh, optional
+one (`unhit`, Go's `HitReleaser`) gives back the attempts that were right; without it, successful
+password sign-ins count towards the per-IP limit too.
+
+### The client's IP, behind proxies
+
+The per-IP limits read the client's address from `X-Forwarded-For`, so passgate must know how many
+of your proxies stand in front of the application (`trusted_proxies` / `TrustedProxies`, default
+`1`): it takes that many entries from the end.
+
+| In front of the application | `trusted_proxies` | `TrustedProxies` |
+| --- | --- | --- |
+| Nothing: clients connect to it | `0` | `passgate.NoProxies` |
+| One proxy (nginx, Traefik, a load balancer) | `1` | `1` |
+| Two (a CDN such as Cloudflare, then Traefik) | `2` | `2` |
+
+Set too high, a client can write its own address and dodge the limits; too low, every client shares
+one. Each proxy must add to the header, not pass it on as it came. Without the header, the
+connection's address is used: in Rust, serve the router with
+`into_make_service_with_connect_info::<SocketAddr>()`, or every such client counts as one.
 
 ---
 
@@ -432,10 +452,10 @@ Both `passgate::axum::router` (Rust) and `(*passgate.Service).Handler()` / `Rout
 | `POST /api/login/2fa/passkey` | Same-origin + 2FA cookie | Complete passkey 2FA |
 | `POST /api/logout` | User + CSRF | Revoke session and delete stored DBSC public key |
 | `GET /api/account` | User | Return signed-in user, `csrf`, `device_bound`, `passkeys`, `step_up_methods`, and `credentials` (`password`, `totp`, `passkeys`) |
-| `POST /api/account/password` | User + CSRF + Step-Up | Set or change password and rotate session |
+| `POST /api/account/password` | User + CSRF + Step-Up | Set or change password, end the user's other sessions and rotate this one |
 | `POST /api/account/email` | User + CSRF + Step-Up | Start an email change: `{"email"}`; a code goes to the new address (`409` if another account has it) |
 | `POST /api/account/email/verify` | User + CSRF | Finish it with `{"code"}`: the account takes the address, verified, and the session rotates; returns `{"user", "csrf"}` |
-| `POST /api/account/totp/setup` | User + CSRF | Generate new encrypted TOTP secret and `otpauth://` URI |
+| `POST /api/account/totp/setup` | User + CSRF + Step-Up | Generate new encrypted TOTP secret and `otpauth://` URI (`409` with a confirmed TOTP: delete it first) |
 | `POST /api/account/totp/confirm` | User + CSRF | Verify first TOTP code, activate TOTP, rotate session, return 8 recovery codes |
 | `DELETE /api/account/totp` | User + CSRF + Step-Up | Disable TOTP and remove recovery codes |
 | `POST /api/account/passkeys/options` | User + CSRF | Start resident passkey registration |
@@ -484,6 +504,8 @@ Unix seconds.
 - **Stolen cookies replayed from another device:** with DBSC, a copied session cookie stops working after `session_cookie_ttl` (5–10 min) and cannot be refreshed without the non-exportable device private key; any forged proof immediately revokes the session (`401`) and deletes its public key.
 - **Persistence during the short cookie window:** sensitive endpoints protected with `require_step_up` / `RequireStepUp` demand a recent (`2m`), single-use passkey or TOTP confirmation even if the short cookie is valid.
 - **Session fixation & CSRF:** only SHA-256 hashes of tokens are stored; cookies use `__Host-`, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, and `Max-Age`; state changes check both `Origin` and constant-time `X-CSRF-Token`; session IDs rotate on re-login, passkey/TOTP enrollment, password change, and step-up.
+- **Signing up with someone else's address:** a password set on an account whose email nobody had proved is dropped, and its sessions ended, when the address's owner first signs in with a code. An application that creates accounts with passwords itself should mark their email verified.
+- **Guessing codes from many addresses:** TOTP as a second factor is limited by user, whatever IP the attempts come from.
 
 **What `passgate` does not protect against:**
 - **Browser support for DBSC:** currently implemented in Chromium-based browsers (Chrome/Edge with TPM or Secure Enclave). Firefox and Safari fall back to short cookies that slide during active use within the idle (`24h`) and absolute (`7d`) ceilings, without hardware key binding.

@@ -28,13 +28,15 @@
 //! }
 //! ```
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, COOKIE, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -283,6 +285,7 @@ where
         )
         .route("/api/account/password", post(handle_set_password::<S, M>))
         .route("/api/account/email", post(handle_email_change::<S, M>))
+        .route("/api/account/totp/setup", post(handle_totp_setup::<S, M>))
         .route("/api/account/totp", delete(handle_delete_totp::<S, M>))
         .route("/api/account/api-keys", post(handle_create_api_key::<S, M>))
         .layer(middleware::from_fn_with_state(
@@ -297,7 +300,6 @@ where
             "/api/account/passkeys/options",
             post(handle_passkey_register_options::<S, M>),
         )
-        .route("/api/account/totp/setup", post(handle_totp_setup::<S, M>))
         .route(
             "/api/account/totp/confirm",
             post(handle_totp_confirm::<S, M>),
@@ -380,7 +382,7 @@ where
     if !wants_bearer(&auth, req.headers()) {
         return next.run(req).await;
     }
-    let (client_ip, user_agent) = client_of(req.headers());
+    let (client_ip, user_agent) = client_of(&auth, &req);
     let names = auth.config().cookie_names();
     let flow_names = [
         &names.email_login,
@@ -473,13 +475,18 @@ where
 }
 
 /// The client's IP and `User-Agent`, as a session's list shows them.
-fn client_of(headers: &HeaderMap) -> (String, String) {
-    let user_agent = headers
+fn client_of<S: AuthStore, M: Mailer>(auth: &PassGate<S, M>, req: &Request) -> (String, String) {
+    let user_agent = req
+        .headers()
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     (
-        client_ip_from_headers(headers).to_string(),
+        client_ip(
+            req.headers(),
+            req.extensions(),
+            auth.config().trusted_proxies,
+        ),
         user_agent.to_string(),
     )
 }
@@ -496,7 +503,7 @@ where
     S: AuthStore + 'static,
     M: Mailer + 'static,
 {
-    let (client_ip, user_agent) = client_of(req.headers());
+    let (client_ip, user_agent) = client_of(&auth, &req);
     let resp = next.run(req).await;
     let name = auth.config().cookie_names().session;
     let token = resp
@@ -598,7 +605,17 @@ where
         .then(|| session.expires_at - auth.now_unix());
     req.extensions_mut().insert(Authenticated { session, user });
     let mut resp = next.run(req).await;
-    if let Some(max_age) = extended_max_age {
+    // Unless the handler set the session's cookie itself (rotated or cleared): the browser would
+    // keep the last one, the token it has just lost.
+    let own = format!("{}=", names.session);
+    let already_set = resp
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .any(|v| v.as_bytes().starts_with(own.as_bytes()));
+    if let Some(max_age) = extended_max_age
+        && !already_set
+    {
         resp.headers_mut().append(
             SET_COOKIE,
             build_set_cookie(&names.session, &token, max_age, auth.config().secure()),
@@ -700,14 +717,43 @@ fn locale_of(body: Option<&str>, headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-fn client_ip_from_headers(headers: &HeaderMap) -> &str {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next_back())
+/// The client's IP, as the per-IP limits count it: see [`crate::AuthConfig::trusted_proxies`].
+#[derive(Debug, Clone)]
+pub struct ClientIp(pub String);
+
+impl<S: AuthStore, M: Mailer> FromRequestParts<Arc<PassGate<S, M>>> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        auth: &Arc<PassGate<S, M>>,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(client_ip(
+            &parts.headers,
+            &parts.extensions,
+            auth.config().trusted_proxies,
+        )))
+    }
+}
+
+fn client_ip(headers: &HeaderMap, extensions: &Extensions, trusted_proxies: usize) -> String {
+    // Every line of the header: a proxy may add its own instead of extending the client's.
+    let forwarded: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
+        .collect();
+    if trusted_proxies > 0
+        && let Some(ip) = forwarded.iter().nth_back(trusted_proxies - 1)
+        && !ip.is_empty()
+    {
+        return (*ip).to_string();
+    }
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or_else(|| "unknown".into(), |c| c.0.ip().to_canonical().to_string())
 }
 
 fn started_session_response<S: AuthStore, M: Mailer>(
@@ -801,13 +847,13 @@ impl EmailLoginReq {
 /// Start an email (or username) + OTP sign-in: sends the code, sets the flow cookie. Behind [`require_same_origin`].
 pub async fn handle_email_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Json(req): Json<EmailLoginReq>,
 ) -> Response {
-    let client_ip = client_ip_from_headers(&headers);
     let locale = locale_of(req.locale.as_deref(), &headers);
     match auth
-        .start_email_login(req.identifier(), client_ip, locale.as_deref())
+        .start_email_login(req.identifier(), &client_ip, locale.as_deref())
         .await
     {
         Ok((email, flow_cookie)) => {
@@ -909,17 +955,17 @@ impl PasswordLoginReq {
 /// Sign in with email or username and password. Behind [`require_same_origin`].
 pub async fn handle_password_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Json(req): Json<PasswordLoginReq>,
 ) -> Response {
     let names = auth.config().cookie_names();
-    let client_ip = client_ip_from_headers(&headers);
     let prev_session = read_cookie(&headers, &names.session);
     match auth
         .login_password(
             req.identifier(),
             &req.password,
-            client_ip,
+            &client_ip,
             prev_session.as_deref(),
         )
         .await
@@ -932,14 +978,14 @@ pub async fn handle_password_login<S: AuthStore, M: Mailer>(
 /// Standalone TOTP sign-in. Behind [`require_same_origin`].
 pub async fn handle_totp_login<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
 ) -> Response {
     let names = auth.config().cookie_names();
-    let client_ip = client_ip_from_headers(&headers);
     let prev_session = read_cookie(&headers, &names.session);
     match auth
-        .login_totp(&req.code, client_ip, prev_session.as_deref())
+        .login_totp(&req.code, &client_ip, prev_session.as_deref())
         .await
     {
         Ok(outcome) => login_outcome_response(&auth, outcome),
@@ -962,18 +1008,18 @@ pub struct PasswordRegisterReq {
 /// Password sign-up, sending the ownership code when email verification is on. Behind [`require_same_origin`].
 pub async fn handle_password_register<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Json(req): Json<PasswordRegisterReq>,
 ) -> Response {
     let names = auth.config().cookie_names();
-    let client_ip = client_ip_from_headers(&headers);
     let prev_session = read_cookie(&headers, &names.session);
     match auth
         .register_password(
             req.email.as_deref(),
             req.username.as_deref(),
             &req.password,
-            client_ip,
+            &client_ip,
             locale_of(req.locale.as_deref(), &headers).as_deref(),
             prev_session.as_deref(),
         )
@@ -1044,6 +1090,7 @@ pub async fn handle_verify_email<S: AuthStore, M: Mailer>(
 /// Second factor: a TOTP or recovery code. Behind [`require_same_origin`].
 pub async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Json(req): Json<CodeLoginReq>,
 ) -> Response {
@@ -1051,10 +1098,9 @@ pub async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
     let Some(mfa_cookie) = read_cookie(&headers, &names.mfa) else {
         return map_error(AuthError::Unauthenticated);
     };
-    let client_ip = client_ip_from_headers(&headers);
     let prev_session = read_cookie(&headers, &names.session);
     match auth
-        .finish_mfa_totp(&mfa_cookie, &req.code, client_ip, prev_session.as_deref())
+        .finish_mfa_totp(&mfa_cookie, &req.code, &client_ip, prev_session.as_deref())
         .await
     {
         Ok(started) => {
@@ -1072,16 +1118,16 @@ pub async fn handle_mfa_totp<S: AuthStore, M: Mailer>(
 /// Second factor: send a code to the pending user's email. Behind [`require_same_origin`].
 pub async fn handle_mfa_email_start<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> Response {
     let names = auth.config().cookie_names();
     let Some(mfa_cookie) = read_cookie(&headers, &names.mfa) else {
         return map_error(AuthError::Unauthenticated);
     };
-    let client_ip = client_ip_from_headers(&headers);
     let locale = locale_of(None, &headers);
     match auth
-        .start_mfa_email(&mfa_cookie, client_ip, locale.as_deref())
+        .start_mfa_email(&mfa_cookie, &client_ip, locale.as_deref())
         .await
     {
         Ok((email, mfa_email_cookie)) => {
@@ -1388,13 +1434,13 @@ pub struct EmailChangeReq {
 pub async fn handle_email_change<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
     Json(req): Json<EmailChangeReq>,
 ) -> Response {
-    let client_ip = client_ip_from_headers(&headers);
     let locale = locale_of(req.locale.as_deref(), &headers);
     match auth
-        .start_email_change(&authed.user, &req.email, client_ip, locale.as_deref())
+        .start_email_change(&authed.user, &req.email, &client_ip, locale.as_deref())
         .await
     {
         Ok((email, flow_cookie)) => {
@@ -1565,12 +1611,12 @@ pub async fn handle_step_up_totp<S: AuthStore, M: Mailer>(
 pub async fn handle_step_up_email_start<S: AuthStore, M: Mailer>(
     State(auth): State<Arc<PassGate<S, M>>>,
     Extension(authed): Extension<Authenticated>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> Response {
-    let client_ip = client_ip_from_headers(&headers);
     let locale = locale_of(None, &headers);
     match auth
-        .start_step_up_email(&authed.session, &authed.user, client_ip, locale.as_deref())
+        .start_step_up_email(&authed.session, &authed.user, &client_ip, locale.as_deref())
         .await
     {
         Ok((email, flow_cookie)) => {

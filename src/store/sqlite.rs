@@ -426,6 +426,14 @@ impl CredentialStore for SqliteStore {
 
     async fn set_password_hash(&self, user_id: i64, password_hash: &str) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
+        if password_hash.is_empty() {
+            conn.execute(
+                &self.q("DELETE FROM PFX_passwords WHERE user_id = ?1"),
+                params![user_id],
+            )
+            .map_err(map_err)?;
+            return Ok(());
+        }
         conn.execute(
             &self.q("INSERT INTO PFX_passwords (user_id, hash) VALUES (?1, ?2)
                      ON CONFLICT (user_id) DO UPDATE SET hash = excluded.hash"),
@@ -478,17 +486,21 @@ impl CredentialStore for SqliteStore {
 
     async fn set_totp_pending(&self, user_id: i64, secret_enc: &[u8]) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        conn.execute(
+        let n = conn.execute(
             &self.q("INSERT INTO PFX_user_totp (user_id, secret_enc, confirmed_at, last_step, recovery_hashes)
              VALUES (?1, ?2, 0, 0, '[]')
              ON CONFLICT(user_id) DO UPDATE SET
                secret_enc = excluded.secret_enc,
                confirmed_at = 0,
                last_step = 0,
-               recovery_hashes = '[]'"),
+               recovery_hashes = '[]'
+             WHERE PFX_user_totp.confirmed_at = 0"),
             params![user_id, secret_enc],
         )
         .map_err(map_err)?;
+        if n == 0 {
+            return Err(AuthError::Conflict);
+        }
         Ok(())
     }
 
@@ -1390,6 +1402,17 @@ impl EphemeralStore for SqliteStore {
         .map_err(map_err)?;
         conn.execute(
             &self.q("DELETE FROM PFX_ephemeral_hits WHERE key = ?1"),
+            params![key],
+        )
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn unhit(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            &self.q("DELETE FROM PFX_ephemeral_hits WHERE rowid =
+                 (SELECT rowid FROM PFX_ephemeral_hits WHERE key = ?1 ORDER BY at DESC LIMIT 1)"),
             params![key],
         )
         .map_err(map_err)?;

@@ -469,6 +469,10 @@ func (s *Store) PasswordHash(ctx context.Context, userID int64) (string, error) 
 }
 
 func (s *Store) SetPasswordHash(ctx context.Context, userID int64, passwordHash string) error {
+	if passwordHash == "" {
+		_, err := s.exec(ctx, `DELETE FROM PFX_passwords WHERE user_id = ?`, userID)
+		return err
+	}
 	_, err := s.exec(ctx, `INSERT INTO PFX_passwords (user_id, hash) VALUES (?, ?)
 		ON CONFLICT (user_id) DO UPDATE SET hash = excluded.hash`, userID, passwordHash)
 	return err
@@ -499,16 +503,23 @@ func (s *Store) UserIDByWebAuthnHandle(ctx context.Context, handle []byte) (int6
 }
 
 func (s *Store) SetTOTPPending(ctx context.Context, userID int64, secretEnc []byte) error {
-	_, err := s.exec(ctx, `
+	res, err := s.exec(ctx, `
 		INSERT INTO PFX_user_totp (user_id, secret_enc, confirmed_at, last_step, recovery_hashes)
 		VALUES (?, ?, 0, 0, '[]')
 		ON CONFLICT(user_id) DO UPDATE SET
 			secret_enc = excluded.secret_enc,
 			confirmed_at = 0,
 			last_step = 0,
-			recovery_hashes = '[]'`,
+			recovery_hashes = '[]'
+		WHERE PFX_user_totp.confirmed_at = 0`,
 		userID, secretEnc)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return passgate.ErrConflict
+	}
+	return nil
 }
 
 func (s *Store) ConfirmTOTP(ctx context.Context, userID int64, confirmedAt, lastStep int64, recoveryHashes []string) error {
@@ -1130,7 +1141,10 @@ func (s *Store) DeleteAPIKey(ctx context.Context, userID, id int64) error {
 // hitsKept is how long hits are kept at most, whatever window asks for them.
 const hitsKept = 24 * time.Hour
 
-var _ passgate.EphemeralStore = (*Store)(nil)
+var (
+	_ passgate.EphemeralStore = (*Store)(nil)
+	_ passgate.HitReleaser    = (*Store)(nil)
+)
 
 // sweepEphemeral drops what has expired, now and then (one write in 256).
 func (s *Store) sweepEphemeral(ctx context.Context, now time.Time) error {
@@ -1221,6 +1235,13 @@ func (s *Store) Hit(ctx context.Context, key string, now time.Time, window time.
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
+}
+
+// Unhit gives back key's latest hit (passgate.HitReleaser).
+func (s *Store) Unhit(ctx context.Context, key string) error {
+	_, err := s.exec(ctx, `DELETE FROM PFX_ephemeral_hits WHERE rowid =
+		(SELECT rowid FROM PFX_ephemeral_hits WHERE key = ? ORDER BY at DESC LIMIT 1)`, key)
+	return err
 }
 
 // Clear forgets the value and the hits under key (passgate.EphemeralStore).
