@@ -283,6 +283,36 @@ func (s *Service) VerifyEmailOwnership(ctx context.Context, verifyCookie, rawCod
 	return s.completePrimaryFactor(ctx, user, FactorPassword, prevSessionToken)
 }
 
+// useTOTPStep takes a TOTP code's step for this use alone: of two requests with the same code at
+// once, one gets it and the other ErrInvalidCode.
+func (s *Service) useTOTPStep(ctx context.Context, userID, step int64) error {
+	past := time.Unix((step+TOTPSkewSteps+1)*TOTPPeriodSecs, 0)
+	if !s.nonces.use(ctx, fmt.Sprintf("totp:%d:%d", userID, step), s.now(), past) {
+		return ErrInvalidCode
+	}
+	return s.store.UpdateTOTPStep(ctx, userID, step)
+}
+
+// claimUnverifiedAccount verifies an address nobody had proved, once a code proved it. A password
+// set before then is dropped with its sessions, as anyone can sign up with an address that is not
+// theirs and wait for its owner to sign in.
+func (s *Service) claimUnverifiedAccount(ctx context.Context, user *User, now time.Time) (*User, error) {
+	hash, err := s.store.PasswordHash(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	if hash != "" {
+		if err := s.store.SetPasswordHash(ctx, user.ID, ""); err != nil {
+			return nil, err
+		}
+		if _, err := s.RevokeAllSessions(ctx, user.ID); err != nil {
+			return nil, err
+		}
+		s.credentialChanged(ctx, user.ID, CredentialPassword, CredentialRemoved, 0)
+	}
+	return s.store.MarkEmailVerified(ctx, user.ID, now)
+}
+
 // LoginPassword authenticates with email or username + Argon2id password.
 func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, clientIP, prevSessionToken string) (*LoginOutcome, error) {
 	if !s.conf().AllowsPrimary(FactorPassword) {
@@ -296,7 +326,12 @@ func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, cl
 	nowUnix := now.Unix()
 	ipKey := "ip:" + clientIP
 	idKey := "id:" + strings.ToLower(ident)
-	if !s.passwordLimiter.isAllowed(ctx, ipKey, nowUnix) || !s.passwordLimiter.isAllowed(ctx, idKey, nowUnix) {
+	// Counted before the password is checked, given back if it was right.
+	if !s.passwordLimiter.attempt(ctx, ipKey, nowUnix) {
+		return nil, ErrRateLimited
+	}
+	if !s.passwordLimiter.attempt(ctx, idKey, nowUnix) {
+		s.passwordLimiter.refund(ctx, ipKey)
 		return nil, ErrRateLimited
 	}
 
@@ -316,8 +351,6 @@ func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, cl
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			VerifyDummyPassword(password)
-			s.passwordLimiter.recordFailure(ctx, ipKey, nowUnix)
-			s.passwordLimiter.recordFailure(ctx, idKey, nowUnix)
 			return nil, ErrUnauthenticated
 		}
 		return nil, err
@@ -334,18 +367,17 @@ func (s *Service) LoginPassword(ctx context.Context, rawIdentifier, password, cl
 		VerifyDummyPassword(password)
 	}
 	if !valid {
-		s.passwordLimiter.recordFailure(ctx, ipKey, nowUnix)
-		s.passwordLimiter.recordFailure(ctx, idKey, nowUnix)
 		s.signInFailed(ctx, user.ID, FactorPassword)
 		return nil, ErrUnauthenticated
 	}
+	s.passwordLimiter.refund(ctx, ipKey)
+	s.passwordLimiter.reset(ctx, idKey)
 	if user.Disabled || !s.emailPolicyAllows(user) {
 		return nil, fmt.Errorf("%w: account is not allowed", ErrForbidden)
 	}
 	if user.Email != "" && s.conf().RequireEmailVerification && !user.EmailVerified() {
 		return nil, fmt.Errorf("%w: email address must be verified before signing in", ErrForbidden)
 	}
-	s.passwordLimiter.reset(ctx, idKey)
 	return s.completePrimaryFactor(ctx, user, FactorPassword, prevSessionToken)
 }
 
@@ -358,7 +390,7 @@ func (s *Service) LoginTOTP(ctx context.Context, rawCode, clientIP, prevSessionT
 	}
 	nowUnix := s.now().Unix()
 	ipKey := "totp-ip:" + clientIP
-	if !s.totpLimiter.isAllowed(ctx, ipKey, nowUnix) {
+	if !s.totpLimiter.attempt(ctx, ipKey, nowUnix) {
 		return nil, ErrRateLimited
 	}
 
@@ -397,10 +429,9 @@ func (s *Service) LoginTOTP(ctx context.Context, rawCode, clientIP, prevSessionT
 		}
 	}
 	if matchCount != 1 {
-		s.totpLimiter.recordFailure(ctx, ipKey, nowUnix)
 		return nil, ErrInvalidCode
 	}
-	if err := s.store.UpdateTOTPStep(ctx, matchedUser.ID, matchedStep); err != nil {
+	if err := s.useTOTPStep(ctx, matchedUser.ID, matchedStep); err != nil {
 		return nil, err
 	}
 	s.totpLimiter.reset(ctx, ipKey)
@@ -414,8 +445,9 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 		return nil, err
 	}
 	nowUnix := s.now().Unix()
-	key := fmt.Sprintf("totp-mfa:%d:%s", flow.UserID, clientIP)
-	if !s.totpLimiter.isAllowed(ctx, key, nowUnix) {
+	// By user, not by address: whoever has the password can try from many.
+	key := fmt.Sprintf("totp-mfa:%d", flow.UserID)
+	if !s.totpLimiter.attempt(ctx, key, nowUnix) {
 		return nil, ErrRateLimited
 	}
 	rec, err := s.store.TOTPByUser(ctx, flow.UserID)
@@ -433,7 +465,7 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 		if err := s.consumeMFANonce(ctx, flow); err != nil {
 			return nil, err
 		}
-		if err := s.store.UpdateTOTPStep(ctx, flow.UserID, step); err != nil {
+		if err := s.useTOTPStep(ctx, flow.UserID, step); err != nil {
 			return nil, err
 		}
 		s.totpLimiter.reset(ctx, key)
@@ -460,7 +492,6 @@ func (s *Service) FinishMFATOTP(ctx context.Context, mfaCookie, rawCode, clientI
 		}
 		return s.signIn(ctx, user, prevSessionToken, flow.Primary, FactorTOTP)
 	}
-	s.totpLimiter.recordFailure(ctx, key, nowUnix)
 	s.signInFailed(ctx, flow.UserID, FactorTOTP)
 	return nil, ErrInvalidCode
 }
@@ -599,7 +630,7 @@ func (s *Service) FinishMFAPasskey(ctx context.Context, mfaCookie, ceremonyCooki
 	return s.signIn(ctx, user, prevSessionToken, flow.Primary, FactorPasskey)
 }
 
-// SetPassword sets or changes user's Argon2id password and rotates the session.
+// SetPassword sets or changes user's Argon2id password, ends their other sessions and rotates this one.
 // If user already has a password, currentPassword must match.
 func (s *Service) SetPassword(ctx context.Context, sess *Session, user *User, currentPassword, newPassword string) (string, *Session, error) {
 	if !s.conf().PasswordEnabled() {
@@ -612,8 +643,15 @@ func (s *Service) SetPassword(ctx context.Context, sess *Session, user *User, cu
 	if err != nil {
 		return "", nil, err
 	}
-	if existing != "" && !VerifyPassword(currentPassword, existing) {
-		return "", nil, fmt.Errorf("%w: current password is incorrect", ErrForbidden)
+	if existing != "" {
+		key := fmt.Sprintf("change:%d", user.ID)
+		if !s.passwordLimiter.attempt(ctx, key, s.now().Unix()) {
+			return "", nil, ErrRateLimited
+		}
+		if !VerifyPassword(currentPassword, existing) {
+			return "", nil, fmt.Errorf("%w: current password is incorrect", ErrForbidden)
+		}
+		s.passwordLimiter.reset(ctx, key)
 	}
 	hash, err := HashPassword(newPassword)
 	if err != nil {
@@ -627,6 +665,9 @@ func (s *Service) SetPassword(ctx context.Context, sess *Session, user *User, cu
 		change = CredentialChanged
 	}
 	s.credentialChanged(ctx, user.ID, CredentialPassword, change, 0)
+	if _, err := s.RevokeOtherSessions(ctx, user, sess); err != nil {
+		return "", nil, err
+	}
 	return s.rotateSession(ctx, sess, s.now())
 }
 
@@ -702,10 +743,17 @@ func (s *Service) FinishEmailChange(ctx context.Context, sess *Session, user *Us
 }
 
 // BeginTOTPSetup generates a fresh TOTP secret, stores it encrypted as pending,
-// and returns the Base32 secret and otpauth:// URI.
+// and returns the Base32 secret and otpauth:// URI. ErrConflict if they have a confirmed one: it
+// is removed first (DisableTOTP). Serve it behind step-up, as the bundled endpoint is: a TOTP
+// added is a factor to sign in and confirm with.
 func (s *Service) BeginTOTPSetup(ctx context.Context, user *User) (*TOTPSetup, error) {
 	if !s.conf().TOTPEnabled() {
 		return nil, ErrNotFound
+	}
+	if has, err := s.hasConfirmedTOTP(ctx, user.ID); err != nil {
+		return nil, err
+	} else if has {
+		return nil, ErrConflict
 	}
 	secret := GenerateTOTPSecret()
 	enc, err := EncryptTOTPSecret(s.conf().Secret, secret)
@@ -786,7 +834,7 @@ func (s *Service) StepUpTOTP(ctx context.Context, sess *Session, user *User, raw
 	now := s.now()
 	nowUnix := now.Unix()
 	key := fmt.Sprintf("totp-stepup:%d", user.ID)
-	if !s.totpLimiter.isAllowed(ctx, key, nowUnix) {
+	if !s.totpLimiter.attempt(ctx, key, nowUnix) {
 		return nil, ErrRateLimited
 	}
 	rec, err := s.store.TOTPByUser(ctx, user.ID)
@@ -802,10 +850,9 @@ func (s *Service) StepUpTOTP(ctx context.Context, sess *Session, user *User, raw
 	}
 	step, ok := VerifyTOTPCode(secret, rawCode, nowUnix, rec.LastStep)
 	if !ok {
-		s.totpLimiter.recordFailure(ctx, key, nowUnix)
 		return nil, ErrInvalidCode
 	}
-	if err := s.store.UpdateTOTPStep(ctx, user.ID, step); err != nil {
+	if err := s.useTOTPStep(ctx, user.ID, step); err != nil {
 		return nil, err
 	}
 	s.totpLimiter.reset(ctx, key)

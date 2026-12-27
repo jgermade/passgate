@@ -303,7 +303,7 @@ func (s *Service) FinishEmailLoginOutcome(ctx context.Context, flowCookie, rawCo
 	u, err := s.store.UserByEmail(ctx, flow.Email)
 	switch {
 	case err == nil && u.EmailVerifiedAt == 0:
-		u, err = s.store.MarkEmailVerified(ctx, u.ID, now)
+		u, err = s.claimUnverifiedAccount(ctx, u, now)
 	case errors.Is(err, ErrNotFound) && !s.conf().DisableAutoCreateUsers:
 		u, err = s.store.CreateUser(ctx, flow.Email, "", now.Unix(), now)
 	case errors.Is(err, ErrNotFound):

@@ -48,7 +48,7 @@ tower = { version = "0.5", optional = true }
 # Optional SQLite store backend
 # A range, so a host that pins a newer rusqlite in the same build resolves one `libsqlite3-sys`
 # (it links `sqlite3`, and Cargo allows a single crate that does).
-rusqlite = { version = ">=0.37, <0.41", features = ["bundled"], optional = true }
+rusqlite = { version = ">=0.37, <0.42", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

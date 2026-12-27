@@ -194,6 +194,7 @@ type UserStore interface {
 type CredentialStore interface {
 	// PasswordHash is the user's Argon2id hash, "" if they have no password.
 	PasswordHash(ctx context.Context, userID int64) (string, error)
+	// SetPasswordHash replaces it; "" removes the password.
 	SetPasswordHash(ctx context.Context, userID int64, passwordHash string) error
 	// WebAuthnHandle is the user's WebAuthn user handle, nil if none was given.
 	WebAuthnHandle(ctx context.Context, userID int64) ([]byte, error)
@@ -203,6 +204,8 @@ type CredentialStore interface {
 	// UserIDByWebAuthnHandle finds whose handle it is; ErrNotFound if nobody's.
 	UserIDByWebAuthnHandle(ctx context.Context, handle []byte) (int64, error)
 
+	// SetTOTPPending keeps a secret to be confirmed, replacing one that was not. ErrConflict,
+	// and nothing changed, if the user has a confirmed one.
 	SetTOTPPending(ctx context.Context, userID int64, secretEnc []byte) error
 	ConfirmTOTP(ctx context.Context, userID int64, confirmedAt, lastStep int64, recoveryHashes []string) error
 	TOTPByUser(ctx context.Context, userID int64) (*TOTPRecord, error)
@@ -531,6 +534,9 @@ func (m *MemoryStore) UserIDByWebAuthnHandle(_ context.Context, handle []byte) (
 func (m *MemoryStore) SetTOTPPending(_ context.Context, userID int64, secretEnc []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if rec, ok := m.totps[userID]; ok && rec.ConfirmedAt > 0 {
+		return ErrConflict
+	}
 	m.totps[userID] = &TOTPRecord{
 		UserID:    userID,
 		SecretEnc: append([]byte(nil), secretEnc...),

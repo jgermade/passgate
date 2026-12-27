@@ -134,17 +134,17 @@ func OTPAuthURI(issuer, account string, secret []byte) string {
 }
 
 // GenerateRecoveryCodes generates count human-friendly single-use recovery codes
-// (XXXX-XXXX) and their SHA-256 hex digests for storage.
+// (XXXX-XXXX-XXXX-XXXX) and their SHA-256 hex digests for storage.
 func GenerateRecoveryCodes(count int) (plain, hashes []string) {
 	plain = make([]string, 0, count)
 	hashes = make([]string, 0, count)
 	for i := 0; i < count; i++ {
-		var raw [5]byte
+		var raw [10]byte // 80 bits: 16 base32 characters
 		if _, err := rand.Read(raw[:]); err != nil {
 			panic("passgate: crypto/rand failed: " + err.Error())
 		}
 		b32 := Base32Encode(raw[:])
-		code := b32[:4] + "-" + b32[4:8]
+		code := b32[:4] + "-" + b32[4:8] + "-" + b32[8:12] + "-" + b32[12:]
 		plain = append(plain, code)
 		hashes = append(hashes, HashRecoveryCode(code))
 	}
@@ -240,20 +240,24 @@ func (l *attemptLimiter) limit() (int, time.Duration) {
 	return l.maxAttempts, time.Duration(l.windowSecs) * time.Second
 }
 
-func (l *attemptLimiter) isAllowed(ctx context.Context, key string, nowUnix int64) bool {
+// attempt counts an attempt for key, before its secret is checked: attempts made at once cannot
+// all pass on the same count. false if there were too many already.
+func (l *attemptLimiter) attempt(ctx context.Context, key string, nowUnix int64) bool {
 	max, window := l.limit()
-	n, err := l.store.Hits(ctx, l.prefix+key, time.Unix(nowUnix, 0), window)
+	ok, err := l.store.Hit(ctx, l.prefix+key, time.Unix(nowUnix, 0), window, max)
 	if err != nil {
 		l.failed("attempts", err)
 		return false
 	}
-	return n < max
+	return ok
 }
 
-func (l *attemptLimiter) recordFailure(ctx context.Context, key string, nowUnix int64) {
-	_, window := l.limit()
-	if _, err := l.store.Hit(ctx, l.prefix+key, time.Unix(nowUnix, 0), window, noLimit); err != nil {
-		l.failed("attempts", err)
+// refund gives back an attempt that was right (or was not made in the end).
+func (l *attemptLimiter) refund(ctx context.Context, key string) {
+	if r, ok := l.store.(HitReleaser); ok {
+		if err := r.Unhit(ctx, l.prefix+key); err != nil {
+			l.failed("attempts", err)
+		}
 	}
 }
 

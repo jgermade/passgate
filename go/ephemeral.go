@@ -18,6 +18,8 @@ import (
 // makes Take and PutNew atomic (one caller gets the value; one caller keeps the key), as GETDEL
 // and SET NX are in Redis. Hit may count a few concurrent hits past max.
 //
+// A store may also have Unhit (see HitReleaser).
+//
 // If a call fails, passgate fails closed: the limit refuses, the code or nonce does not count,
 // and the error is logged.
 type EphemeralStore interface {
@@ -35,6 +37,13 @@ type EphemeralStore interface {
 	Hit(ctx context.Context, key string, now time.Time, window time.Duration, max int) (bool, error)
 	// Clear forgets the value and the hits under key.
 	Clear(ctx context.Context, key string) error
+}
+
+// HitReleaser is an EphemeralStore that can give back one hit of key, the latest: an attempt is
+// counted before its secret is checked, and a right one is given back. With a store that cannot,
+// successful sign-ins count towards the per-IP limit too.
+type HitReleaser interface {
+	Unhit(ctx context.Context, key string) error
 }
 
 // WithEphemeralStore keeps short-lived state in store instead of this process's memory: one
@@ -162,6 +171,16 @@ func (m *MemoryEphemeral) Clear(_ context.Context, key string) error {
 	defer m.mu.Unlock()
 	delete(m.values, key)
 	delete(m.hits, key)
+	return nil
+}
+
+// Unhit gives back key's latest hit (HitReleaser).
+func (m *MemoryEphemeral) Unhit(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n := len(m.hits[key]); n > 0 {
+		m.hits[key] = m.hits[key][:n-1]
+	}
 	return nil
 }
 

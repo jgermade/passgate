@@ -125,6 +125,13 @@ pub struct AuthConfig {
     /// What every API key starts with (default `"pgk_"`), so one is told at a glance and found
     /// by secret scanners: 1 to 16 of `a-z`, `0-9` and `_`.
     pub api_key_prefix: String,
+    /// How many proxies of yours stand in front of the application, each adding the address it
+    /// was called from to `X-Forwarded-For` (default `1`). The client's IP, which the per-IP
+    /// limits count by, is read that many entries from the end: with fewer than there are, every
+    /// client shares a proxy's address; with more, a client can write its own. `0`: the header is
+    /// ignored and the connection's address is used, which axum gives when served with
+    /// `into_make_service_with_connect_info::<SocketAddr>()`.
+    pub trusted_proxies: usize,
     /// Attempt limits (defaults: 5 codes per address per 15 min, 20 per IP per hour, 5 guesses
     /// per code, 10 failed passwords and 5 failed TOTP codes per 15 min).
     pub rate_limits: RateLimits,
@@ -223,6 +230,7 @@ impl AuthConfig {
             auto_create_users: true,
             api_keys: false,
             api_key_prefix: "pgk_".to_string(),
+            trusted_proxies: 1,
             rate_limits: RateLimits::default(),
         };
         cfg.validate()?;

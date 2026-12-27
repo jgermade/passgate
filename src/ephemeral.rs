@@ -49,6 +49,13 @@ pub trait EphemeralStore: Send + Sync + 'static {
 
     /// Forget the value and the hits under `key`.
     async fn clear(&self, key: &str) -> Result<()>;
+
+    /// Give back one hit of `key`, the latest: an attempt is counted before its secret is
+    /// checked, and a right one is given back. A store without it (the default does nothing)
+    /// counts successful sign-ins towards the per-IP limit too.
+    async fn unhit(&self, _key: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -76,6 +83,9 @@ impl<T: EphemeralStore + ?Sized> EphemeralStore for std::sync::Arc<T> {
     }
     async fn clear(&self, key: &str) -> Result<()> {
         (**self).clear(key).await
+    }
+    async fn unhit(&self, key: &str) -> Result<()> {
+        (**self).unhit(key).await
     }
 }
 
@@ -179,6 +189,13 @@ impl EphemeralStore for MemoryEphemeral {
         let mut st = self.state();
         st.values.remove(key);
         st.hits.remove(key);
+        Ok(())
+    }
+
+    async fn unhit(&self, key: &str) -> Result<()> {
+        if let Some(list) = self.state().hits.get_mut(key) {
+            list.pop();
+        }
         Ok(())
     }
 }

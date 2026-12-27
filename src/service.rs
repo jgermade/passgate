@@ -29,8 +29,9 @@ use crate::store::{
     ApiKeyRecord, AuthStore, NewApiKey, PasskeyRecord, Session, User, validate_username,
 };
 use crate::totp::{
-    AttemptLimiter, TOTP_RECOVERY_CODE_COUNT, base32_encode, decrypt_secret, encrypt_secret,
-    generate_recovery_codes, generate_secret, hash_recovery_code, otpauth_uri, verify_totp_code,
+    AttemptLimiter, TOTP_PERIOD_SECS, TOTP_RECOVERY_CODE_COUNT, TOTP_SKEW_STEPS, base32_encode,
+    decrypt_secret, encrypt_secret, generate_recovery_codes, generate_secret, hash_recovery_code,
+    otpauth_uri, verify_totp_code,
 };
 
 /// The most API keys one user may keep.
@@ -220,6 +221,7 @@ pub struct PassGate<S: AuthStore, M: Mailer> {
     allow_email: EmailPolicy,
     hook: EventHook,
     mfa_nonces: NonceSet,
+    totp_steps: NonceSet,
     eph: Arc<dyn EphemeralStore>,
     password_limiter: AttemptLimiter,
     totp_limiter: AttemptLimiter,
@@ -251,6 +253,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             allow_email: Arc::new(|_| true),
             hook: Arc::new(|_| {}),
             mfa_nonces: NonceSet::new("nonce:mfa:"),
+            totp_steps: NonceSet::new("nonce:totp:"),
             eph: Arc::new(MemoryEphemeral::new()),
             password_limiter: AttemptLimiter::new(
                 "fail:pw:",
@@ -459,7 +462,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                         && !self.store.passkeys_by_user(user.id).await?.is_empty()
                 }
                 Factor::EmailOtp => !user.email.is_empty(),
-                Factor::Password => self.store.password_hash(user.id).await?.is_some(),
+                Factor::Password => self.password_of(user.id).await?.is_some(),
             };
             if available {
                 out.push(f);
@@ -538,6 +541,47 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             return Err(AuthError::Unauthenticated);
         }
         Ok(())
+    }
+
+    /// The user's password hash (an empty one is none).
+    async fn password_of(&self, user_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .store
+            .password_hash(user_id)
+            .await?
+            .filter(|h| !h.is_empty()))
+    }
+
+    /// A code proved an address nobody had: verify it. A password set before then is dropped
+    /// with its sessions, as anyone can sign up with an address that is not theirs and wait for
+    /// its owner to sign in.
+    async fn claim_unverified_account(&self, user: &User, now: i64) -> Result<User> {
+        if self.password_of(user.id).await?.is_some() {
+            self.store.set_password_hash(user.id, "").await?;
+            self.revoke_all_sessions(user.id).await?;
+            self.credential_changed(
+                user.id,
+                Credential::Password,
+                CredentialChange::Removed,
+                None,
+            );
+        }
+        self.store.mark_email_verified(user.id, now).await
+    }
+
+    /// Take a TOTP code's step for this use alone: of two requests with the same code at once,
+    /// one gets it.
+    async fn use_totp_step(&self, user_id: i64, step: i64, now: i64) -> Result<bool> {
+        let past = (step + TOTP_SKEW_STEPS + 1) * TOTP_PERIOD_SECS;
+        if !self
+            .totp_steps
+            .use_once(&*self.eph, &format!("{user_id}:{step}"), now, past)
+            .await?
+        {
+            return Ok(false);
+        }
+        self.store.update_totp_step(user_id, step).await?;
+        Ok(true)
     }
 
     // --- Email / Username + OTP Primary Login ---
@@ -663,10 +707,11 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         if flow.email.is_empty() || !(self.allow_email)(&flow.email) {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
-        // The code proved the address: an existing account's email is verified by it, and an
+        // The code proved the address: an existing account's email is verified by it (losing a
+        // password someone set without proving it), and an
         // unknown address gets an account when the application lets passgate make them.
         let user = match self.store.user_by_email(&flow.email).await {
-            Ok(u) if u.email_verified_at == 0 => self.store.mark_email_verified(u.id, now).await?,
+            Ok(u) if u.email_verified_at == 0 => self.claim_unverified_account(&u, now).await?,
             Ok(u) => u,
             Err(AuthError::NotFound) if self.cfg().auto_create_users => {
                 self.store
@@ -877,15 +922,20 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         let now = self.now_unix();
         let ip_key = format!("ip:{client_ip}");
         let id_key = format!("id:{}", ident.to_lowercase());
+        // Counted before the password is checked, given back if it was right.
         if !self
             .password_limiter
-            .is_allowed(&*self.eph, &ip_key, now)
+            .attempt(&*self.eph, &ip_key, now)
             .await?
-            || !self
-                .password_limiter
-                .is_allowed(&*self.eph, &id_key, now)
-                .await?
         {
+            return Err(AuthError::RateLimited);
+        }
+        if !self
+            .password_limiter
+            .attempt(&*self.eph, &id_key, now)
+            .await?
+        {
+            self.password_limiter.refund(&*self.eph, &ip_key).await?;
             return Err(AuthError::RateLimited);
         }
 
@@ -903,16 +953,10 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
         let Some(user) = user_opt else {
             verify_dummy_password(password);
-            self.password_limiter
-                .record_failure(&*self.eph, &ip_key, now)
-                .await?;
-            self.password_limiter
-                .record_failure(&*self.eph, &id_key, now)
-                .await?;
             return Err(AuthError::Unauthenticated);
         };
 
-        let hash_opt = self.store.password_hash(user.id).await?;
+        let hash_opt = self.password_of(user.id).await?;
         let valid = match hash_opt {
             Some(ref h) => verify_password(password, h),
             None => {
@@ -921,15 +965,11 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             }
         };
         if !valid {
-            self.password_limiter
-                .record_failure(&*self.eph, &ip_key, now)
-                .await?;
-            self.password_limiter
-                .record_failure(&*self.eph, &id_key, now)
-                .await?;
             self.sign_in_failed(user.id, Factor::Password);
             return Err(AuthError::Unauthenticated);
         }
+        self.password_limiter.refund(&*self.eph, &ip_key).await?;
+        self.password_limiter.reset(&*self.eph, &id_key).await?;
         if user.disabled || !self.email_policy_allows(&user) {
             return Err(AuthError::Forbidden("account is not allowed".into()));
         }
@@ -939,7 +979,6 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 "email address must be verified before signing in".into(),
             ));
         }
-        self.password_limiter.reset(&*self.eph, &id_key).await?;
         self.complete_primary_factor(&user, Factor::Password, previous_session_token)
             .await
     }
@@ -963,11 +1002,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
         let now = self.now_unix();
         let ip_key = format!("totp-ip:{client_ip}");
-        if !self
-            .totp_limiter
-            .is_allowed(&*self.eph, &ip_key, now)
-            .await?
-        {
+        if !self.totp_limiter.attempt(&*self.eph, &ip_key, now).await? {
             return Err(AuthError::RateLimited);
         }
 
@@ -995,13 +1030,12 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
 
         if match_count != 1 {
-            self.totp_limiter
-                .record_failure(&*self.eph, &ip_key, now)
-                .await?;
             return Err(AuthError::InvalidCode);
         }
         let (user, step) = matched.expect("match_count == 1");
-        self.store.update_totp_step(user.id, step).await?;
+        if !self.use_totp_step(user.id, step, now).await? {
+            return Err(AuthError::InvalidCode);
+        }
         self.totp_limiter.reset(&*self.eph, &ip_key).await?;
         self.complete_primary_factor(&user, Factor::Totp, previous_session_token)
             .await
@@ -1014,13 +1048,14 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         &self,
         mfa_cookie: &str,
         raw_code: &str,
-        client_ip: &str,
+        _client_ip: &str,
         previous_session_token: Option<&str>,
     ) -> Result<StartedSession> {
         let flow = self.verify_mfa_flow(mfa_cookie, Factor::Totp)?;
         let now = self.now_unix();
-        let key = format!("totp-mfa:{}:{}", flow.user_id, client_ip);
-        if !self.totp_limiter.is_allowed(&*self.eph, &key, now).await? {
+        // By user, not by address: whoever has the password can try from many.
+        let key = format!("totp-mfa:{}", flow.user_id);
+        if !self.totp_limiter.attempt(&*self.eph, &key, now).await? {
             return Err(AuthError::RateLimited);
         }
 
@@ -1034,7 +1069,9 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
         if let Some(step) = verify_totp_code(&secret, raw_code, now, rec.last_step) {
             self.consume_mfa_nonce(&flow).await?;
-            self.store.update_totp_step(flow.user_id, step).await?;
+            if !self.use_totp_step(flow.user_id, step, now).await? {
+                return Err(AuthError::InvalidCode);
+            }
             self.totp_limiter.reset(&*self.eph, &key).await?;
             let user = self.store.user_by_id(flow.user_id).await?;
             return self
@@ -1071,9 +1108,6 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
                 .await;
         }
 
-        self.totp_limiter
-            .record_failure(&*self.eph, &key, now)
-            .await?;
         self.sign_in_failed(flow.user_id, Factor::Totp);
         Err(AuthError::InvalidCode)
     }
@@ -1228,7 +1262,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
 
     // --- Account Password & TOTP Management ---
 
-    /// Set or change the signed-in user's password and rotate the session.
+    /// Set or change the signed-in user's password, end their other sessions and rotate this one.
     /// When `user.has_password` is true, `current_password` must match.
     pub async fn set_password(
         &self,
@@ -1241,12 +1275,21 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             return Err(AuthError::NotFound);
         }
         validate_password(new_password, self.cfg().min_password_len)?;
-        let existing = self.store.password_hash(user.id).await?;
+        let existing = self.password_of(user.id).await?;
         if let Some(ref existing_hash) = existing {
             let supplied = current_password.unwrap_or_default();
+            let key = format!("change:{}", user.id);
+            if !self
+                .password_limiter
+                .attempt(&*self.eph, &key, self.now_unix())
+                .await?
+            {
+                return Err(AuthError::RateLimited);
+            }
             if !verify_password(supplied, existing_hash) {
                 return Err(AuthError::Forbidden("current password is incorrect".into()));
             }
+            self.password_limiter.reset(&*self.eph, &key).await?;
         }
         let hash = hash_password(new_password)?;
         self.store.set_password_hash(user.id, &hash).await?;
@@ -1256,6 +1299,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
             CredentialChange::Added
         };
         self.credential_changed(user.id, Credential::Password, change, None);
+        self.revoke_other_sessions(user, sess).await?;
         let now = self.now_unix();
         self.rotate_session_inner(sess, now).await
     }
@@ -1362,10 +1406,15 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     }
 
     /// Generate a fresh TOTP secret for `user`, persist it encrypted as pending,
-    /// and return `{ secret, otpauth_url }`.
+    /// and return `{ secret, otpauth_url }`. `Err(AuthError::Conflict)` if they have a confirmed
+    /// one: it is removed first ([`disable_totp`](Self::disable_totp)). Serve it behind step-up,
+    /// as the bundled endpoint is: a TOTP added is a factor to sign in and confirm with.
     pub async fn begin_totp_setup(&self, user: &User) -> Result<TotpSetup> {
         if !self.cfg().totp_enabled() {
             return Err(AuthError::NotFound);
+        }
+        if self.has_confirmed_totp(user.id).await? {
+            return Err(AuthError::Conflict);
         }
         let secret = generate_secret();
         let enc = encrypt_secret(&self.cfg().secret, &secret)?;
@@ -1641,7 +1690,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
     /// Which credentials `user` has, for an account page: a password, TOTP, how many passkeys.
     pub async fn credentials_of(&self, user: &User) -> Result<UserCredentials> {
         Ok(UserCredentials {
-            password: self.store.password_hash(user.id).await?.is_some(),
+            password: self.password_of(user.id).await?.is_some(),
             totp: self.has_confirmed_totp(user.id).await?,
             passkeys: self.store.passkeys_by_user(user.id).await?.len(),
         })
@@ -2293,7 +2342,7 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
         let now = self.now_unix();
         let key = format!("totp-stepup:{}", user.id);
-        if !self.totp_limiter.is_allowed(&*self.eph, &key, now).await? {
+        if !self.totp_limiter.attempt(&*self.eph, &key, now).await? {
             return Err(AuthError::RateLimited);
         }
         let Some(rec) = self.store.totp_by_user(user.id).await? else {
@@ -2308,12 +2357,11 @@ impl<S: AuthStore, M: Mailer> PassGate<S, M> {
         }
         let secret = decrypt_secret(&self.cfg().secret, &rec.secret_enc)?;
         let Some(step) = verify_totp_code(&secret, raw_code, now, rec.last_step) else {
-            self.totp_limiter
-                .record_failure(&*self.eph, &key, now)
-                .await?;
             return Err(AuthError::InvalidCode);
         };
-        self.store.update_totp_step(user.id, step).await?;
+        if !self.use_totp_step(user.id, step, now).await? {
+            return Err(AuthError::InvalidCode);
+        }
         self.totp_limiter.reset(&*self.eph, &key).await?;
         let (cookie_token, rotated) = self.rotate_session_inner(sess, now).await?;
         let step_up_token = self

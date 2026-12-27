@@ -92,6 +92,14 @@ type Config struct {
 	// told at a glance and found by secret scanners: 1 to 16 of a-z, 0-9 and _.
 	APIKeyPrefix string
 
+	// TrustedProxies is how many proxies of yours stand in front of the application,
+	// each adding the address it was called from to X-Forwarded-For (default 1). The
+	// client's IP, which the per-IP limits count by, is read that many entries from the
+	// end: with fewer than there are, every client shares a proxy's address; with more, a
+	// client can write its own. NoProxies: the header is ignored and the connection's
+	// address is used.
+	TrustedProxies int
+
 	// RateLimits are the attempt limits; a zero field takes its default.
 	RateLimits RateLimits
 
@@ -228,6 +236,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.MFAFlowTTL == 0 {
 		c.MFAFlowTTL = 5 * time.Minute
+	}
+	if c.TrustedProxies == 0 {
+		c.TrustedProxies = 1
 	}
 	if c.APIKeyPrefix == "" {
 		c.APIKeyPrefix = "pgk_"
@@ -424,3 +435,6 @@ func (c Config) CookieNames() CookieNames {
 		StepUpEmail: prefix + base + "-stepup-email",
 	}
 }
+
+// NoProxies is Config.TrustedProxies for an application clients connect to directly.
+const NoProxies = -1
