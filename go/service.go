@@ -664,8 +664,7 @@ func (s *Service) FinishPasskeyLoginOutcome(ctx context.Context, ceremonyCookie 
 	}
 	now := s.now()
 	var pc passkeyCeremony
-	if err := s.signer.verify("passkey-login", ceremonyCookie, now, &pc); err != nil ||
-		!s.nonces.use(ctx, "passkey-login:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
+	if err := s.signer.verify("passkey-login", ceremonyCookie, now, &pc); err != nil {
 		return nil, fmt.Errorf("%w: passkey login ceremony expired", ErrWebAuthn)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.conf().Origin(), bytes.NewReader(assertionJSON))
@@ -692,6 +691,10 @@ func (s *Service) FinishPasskeyLoginOutcome(ctx context.Context, ceremonyCookie 
 	}
 	if !cred.Flags.UserVerified {
 		return nil, fmt.Errorf("%w: user verification required", ErrWebAuthn)
+	}
+	// Only now, so that strangers cannot fill the store with nonces.
+	if !s.nonces.use(ctx, "passkey-login:"+pc.Session.Challenge, now, now.Add(s.conf().PasskeyCeremonyTTL)) {
+		return nil, fmt.Errorf("%w: passkey login ceremony expired", ErrWebAuthn)
 	}
 	if data, err := json.Marshal(cred); err == nil {
 		_ = s.store.UpdatePasskey(ctx, cred.ID, data, now)

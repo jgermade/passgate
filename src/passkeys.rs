@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,10 @@ use crate::config::AuthConfig;
 use crate::crypto::random_token;
 use crate::ephemeral::EphemeralStore;
 use crate::error::{AuthError, Result};
+
+/// Passkey sign-ins pending at once. Anyone can start one, and each keeps about 1.6 KB in the
+/// [`EphemeralStore`] until it is finished or expires.
+const MAX_PENDING_LOGINS: usize = 10_000;
 
 /// Signed cookie binding a WebAuthn ceremony to the browser that started it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +51,9 @@ enum CeremonyState {
 pub struct PasskeyEngine {
     webauthn: Webauthn,
     ttl: Duration,
+    /// The last sign-ins started, oldest first: past [`MAX_PENDING_LOGINS`] the oldest is
+    /// forgotten, so that a flood cannot fill the store.
+    logins: Mutex<VecDeque<String>>,
 }
 
 impl PasskeyEngine {
@@ -59,6 +68,7 @@ impl PasskeyEngine {
         Ok(Self {
             webauthn,
             ttl: cfg.passkey_ceremony_ttl,
+            logins: Mutex::default(),
         })
     }
 
@@ -108,10 +118,17 @@ impl PasskeyEngine {
         } else {
             Some(existing.iter().map(|p| p.cred_id().clone()).collect())
         };
-        let (ccr, reg_state) = self
+        let (mut ccr, reg_state) = self
             .webauthn
             .start_passkey_registration(webauthn_id, email, email, exclude)
             .map_err(|e| AuthError::WebAuthn(e.to_string()))?;
+        // Sign-in names no credential, so the browser must be able to find
+        // this one by itself; webauthn-rs asks for the opposite.
+        if let Some(selection) = &mut ccr.public_key.authenticator_selection {
+            selection.require_resident_key = true;
+            selection.resident_key = serde_json::from_value("required".into())
+                .map_err(|e| AuthError::WebAuthn(e.to_string()))?;
+        }
         let id = self
             .insert(
                 eph,
@@ -178,6 +195,16 @@ impl PasskeyEngine {
                 now_unix,
             )
             .await?;
+        let oldest = {
+            let mut logins = self.logins.lock().unwrap_or_else(|e| e.into_inner());
+            logins.push_back(id.clone());
+            (logins.len() > MAX_PENDING_LOGINS)
+                .then(|| logins.pop_front())
+                .flatten()
+        };
+        if let Some(oldest) = oldest {
+            eph.clear(&ceremony_key(&oldest)).await?;
+        }
         Ok((rcr, CeremonyCookie { id, user_id: None }))
     }
 
@@ -320,4 +347,27 @@ fn update_matched_passkey(
 
 fn ceremony_key(id: &str) -> String {
     format!("ceremony:{id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ephemeral::MemoryEphemeral;
+
+    #[tokio::test]
+    async fn a_flood_of_sign_ins_drops_the_oldest() {
+        let cfg = AuthConfig::new("https://app.example.com", "App", vec![1; 32]).unwrap();
+        let engine = PasskeyEngine::new(&cfg).unwrap();
+        let eph = MemoryEphemeral::new();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_PENDING_LOGINS + 2 {
+            ids.push(engine.begin_login(&eph, 0).await.unwrap().1.id);
+        }
+        let mut kept = 0;
+        for id in &ids {
+            kept += usize::from(engine.take(&eph, id, 0).await.unwrap().is_some());
+        }
+        assert_eq!(kept, MAX_PENDING_LOGINS);
+        assert!(engine.take(&eph, &ids[0], 0).await.unwrap().is_none());
+    }
 }
