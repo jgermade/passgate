@@ -7,12 +7,12 @@ conflict, this file wins.
 
 An authentication library with the same features in two languages:
 
-- **Rust crate** (`src/`, `tests/`, `examples/`): framework-agnostic core (`PassGate`), an
+- **Rust crate** (`src/`, `tests/`, `examples/`; edition 2024, Rust 1.89 or newer): framework-agnostic core (`PassGate`), an
   optional Axum layer (feature `axum`, default) and an optional SQLite store (feature `sqlite`).
 - **Go module** (`go/`, `go/sqlite/`, `go/examples/`): the same core (`Service`), `net/http`
   handlers that mount on any router, and a SQLite store (`modernc.org/sqlite`).
 
-Users belong to the application (`UserStore` / `UserStore` interface); passgate keeps
+Users belong to the application (`UserStore`, a trait in Rust and an interface in Go); passgate keeps
 credentials, sessions and short-lived state (`CredentialStore`, `SessionStore`,
 `EphemeralStore`).
 
@@ -26,7 +26,7 @@ credentials, sessions and short-lived state (`CredentialStore`, `SessionStore`,
 
 ## Verification commands
 
-Run all of them before calling a task done (CI runs the same, `.github/workflows/build.yml`):
+Run all of them before calling a task done (CI, `.github/workflows/build.yml`, runs all but `cargo doc`):
 
 ```sh
 # Rust
@@ -45,7 +45,7 @@ go test -race ./...
 
 ## Dependencies
 
-- Ranges, not pins, where a host may share the dependency (`rusqlite = ">=0.37, <0.41"`), so
+- Ranges, not pins, where a host may share the dependency (`rusqlite = ">=0.37, <0.42"`), so
   Cargo resolves one `libsqlite3-sys` with the application. CI tests the oldest and newest in
   range.
 - No new dependency without asking.
@@ -56,9 +56,17 @@ go test -race ./...
   sent by email (hashed with their flow), passwords (Argon2id). TOTP secrets are encrypted with
   the service secret.
 - Comparisons of secrets are constant-time.
+- Attempts are counted **before** the secret is checked and given back when it is right, so
+  requests at once do not pass a limit.
+- Limits on a second factor count by user, not by IP.
+- What anyone can start without signing in keeps a bounded amount in the store, or nothing.
+- A password nobody proved the email for never outlives the owner's first sign-in with a code.
+- A client's IP comes from `X-Forwarded-For` only as far as `trusted_proxies` says.
 - Codes, step-up tokens, DBSC challenges, passkey ceremonies and MFA nonces are single-use.
 - Limits fail closed: if the `EphemeralStore` fails, the attempt is refused.
 - The `secret` cannot change through `reconfigure`.
+- Each attack fixed has a test, in both languages (`tests/security.rs`,
+  `go/security_test.go`).
 
 ## Releases
 

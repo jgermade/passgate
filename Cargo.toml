@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/jgermade/passgate"
 keywords = ["authentication", "passkeys", "webauthn", "dbsc", "axum"]
 categories = ["authentication", "web-programming"]
-exclude = ["go/", "go.mod", "go.sum"]
+exclude = ["go/", "go.mod", "go.sum", "AGENTS.md", "CLAUDE.md", "STACK.md", "RECORD/", "ROADMAP/"]
 
 [features]
 default = ["axum"]
